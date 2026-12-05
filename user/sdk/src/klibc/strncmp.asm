@@ -4,6 +4,29 @@
 	.module kos_strncmp
 	.globl _strncmp
 	.area _CODE
+; ----------------------------------------------------------------------
+; Routine: _strncmp
+; Purpose:
+;   Compare up to n unsigned string bytes, stopping at NUL.
+; Entry:
+;   HL=a,DE=b,n stacked after return under SDCC callee-cleanup ABI.
+; Exit:
+;   DE=signed ordering result,0 for equal prefix; stacked n removed.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Valid readable nonwrapping extents; n0 no dereference. strncmp stops at
+;   NUL; memcmp does not. SUB plus carry-derived high byte gives exact signed16 unsigned-byte difference.
+; ----------------------------------------------------------------------
 _strncmp::
 	push	hl
 	ld	hl,#4

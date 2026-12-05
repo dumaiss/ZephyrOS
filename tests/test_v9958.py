@@ -7,7 +7,7 @@ without executing target code:
   - drivers/include/ioc_protocol.h: the exact native operation values
     (CTRL_WRITE=1 .. RESET=7), the driver's operation order and the
     documented no-I/O validation rules;
-  - platform/zephyr80/public/hardware.{h,inc}: paired ports A0h-A4h, latch
+  - platform/zephyr80mk2/public/hardware.{h,inc}: paired ports A0h-A4h, latch
     bits, required GRAPHIC 6 register values and the bounded bootstrap
     delay count, value-identical between the C and assembly headers;
   - modules/manifests/v9958.json and the packed container: 512-byte
@@ -64,9 +64,9 @@ MANIFEST = os.path.join(ROOT, "drivers", "v9958", "v9958.json")
 PRODUCTION_SYSTEM = os.path.join(ROOT, "systems", "production.json")
 MAIN_C = os.path.join(ROOT, "kernel", "main.c")
 MAKEFILE = os.path.join(ROOT, "Makefile")
-MOD = os.path.join(ROOT, "build", "modules", "v9958.mod")
-FONT_BIN = os.path.join(ROOT, "build", "modules", "v9958-6x8.font")
-MAP = os.path.join(ROOT, "build", "konaos.map")
+MOD = os.path.join(ROOT, "build-mk2", "sys", "modules", "v9958.mod")
+FONT_BIN = os.path.join(ROOT, "build-mk2", "sys", "modules", "v9958-6x8.font")
+MAP = os.path.join(ROOT, "build-mk2", "konaos-mk2.map")
 
 PINNED_FONT_SHA256 = (
     "6db207e0466a05af42894d378261f876da51bb391240e1beda4f1d5f12ec442f"
@@ -217,7 +217,7 @@ class TestFontAsset(unittest.TestCase):
 
     def test_built_font_artifact_matches(self):
         if not os.path.exists(FONT_BIN):
-            self.skipTest("build/modules/v9958-6x8.font missing")
+            self.fail("build/modules/v9958-6x8.font missing")
         data = _read(FONT_BIN, "rb")
         self.assertEqual(len(data), 2048)
         import hashlib
@@ -254,7 +254,7 @@ class TestDriverArtifact(unittest.TestCase):
 
     def test_packed_container_and_the_mapped_font(self):
         if not os.path.exists(MOD):
-            self.skipTest("build/modules/v9958.mod missing; build first")
+            self.fail("build/modules/v9958.mod missing; build first")
         data = _read(MOD, "rb")
         info = modpack.parse_container(data, "v9958.mod")
         # The image carries its host-built publications (`/dev/video`).
@@ -632,13 +632,13 @@ class TestMapcheckRules(unittest.TestCase):
     def test_v9958_symbols_are_module_only(self):
         self.assertIn("_v9958_", mapcheck.STATIC_V9958_PREFIXES)
         with self.assertRaises(mapcheck.MapError):
-            mapcheck.check_symbols({}, {"_v9958_send": 0x2000})
+            mapcheck.check_symbol_exclusions({"_v9958_send": 0x2000})
         with self.assertRaises(mapcheck.MapError):
-            mapcheck.check_symbols({}, {"_v9958_module_init": 0x3000})
+            mapcheck.check_symbol_exclusions({"_v9958_module_init": 0x3000})
 
     def test_production_map_has_no_linked_v9958_symbols(self):
         if not os.path.exists(MAP):
-            self.skipTest("build/konaos.map missing; build first")
+            self.fail("build/konaos.map missing; build first")
         syms = {}
         with open(MAP) as handle:
             for line in handle:

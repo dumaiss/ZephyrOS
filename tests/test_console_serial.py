@@ -28,7 +28,7 @@ by tests/test_console_acceptance.py.
 The serial configuration is a build selection, and its outcome is the
 shell's prompt on the serial lane.
 
-Skipped when the images have not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import json
@@ -59,7 +59,7 @@ DRIVER_SET = (("sio.mod", 1), ("ioc.mod", 5), ("hid.mod", 4),
 
 CONSOLE_DRIVER_OK = b"console: driver OK\r\n"
 SERIAL_SYSINFO = \
-    b"system: abi 01 app 10 os 18 common E000 kernel-bank 07 romfs 02\r\n"
+    b"system: abi 01 app 00 os 00 common E000 kernel-bank 00 romfs 00\r\n"
 # The executive's dispatch counters, one line below the platform rows:
 # nothing unexpected or unclaimed, and the last source dispatched is the
 # timer driver's tick (IRQ_CTC2, 2), the one interrupt the image runs
@@ -88,26 +88,24 @@ class SerialBase(ConsoleReplayBase):
     HOST_SYNC = b"\xaa\x55"
 
     def setUp(self):
-        if type(self) is SerialBase:
-            self.skipTest("abstract serial harness")
         super().setUp()
 
     def driver_plan(self):
         """The nucleus ledger the packer's set report carries for this
         image (tools/modpack.py plan drivers.plan.json)."""
-        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "modules",
+        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "modules",
                             "drivers.plan.json")
         with open(path, "r") as handle:
             return json.load(handle)["nucleus"]
 
     def manifest_names(self):
         """The store manifest tools/systemgen.py wrote for this image."""
-        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "store.json")
+        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "store.json")
         with open(path) as handle:
             return [entry["name"] for entry in json.load(handle)["files"]]
 
     def store_entries(self):
-        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "recovery.romfs")
+        path = os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "recovery.romfs")
         with open(path, "rb") as handle:
             _header, entries = romfspack.parse_image(handle.read())
         return {entry["name"]: entry for entry in entries}
@@ -116,7 +114,6 @@ class SerialBase(ConsoleReplayBase):
                               prompt=SHELL_PROMPT):
         """Step until `prompt` appears on the serial lane."""
         for step in range(limit):
-            self.skip_delay(z)
             z.step()
             if step % 0x1FFF == 0:
                 self.pump(z)
@@ -134,7 +131,6 @@ class SerialBase(ConsoleReplayBase):
         start = len(z.sio_tx)
         z.sio_rx.extend(text)
         for step in range(limit):
-            self.skip_delay(z)
             z.step()
             if step % 0x1FFF == 0:
                 self.pump(z)
@@ -146,7 +142,6 @@ class SerialBase(ConsoleReplayBase):
 
     def wait_serial_count(self, z, expect, count, limit=STEP_LIMIT):
         for step in range(limit):
-            self.skip_delay(z)
             z.step()
             if step % 0x1FFF == 0:
                 if bytes(z.sio_tx).count(expect) >= count:
@@ -234,7 +229,6 @@ class TestRequiredConsoleFailure(SerialBase):
 
     def run_to_halt(self, z, limit=STEP_LIMIT):
         for step in range(limit):
-            self.skip_delay(z)
             z.step()
             if z.halted:
                 return
@@ -274,7 +268,7 @@ class TestRequiredConsoleFailure(SerialBase):
 
         # The boot manifest still lists the console: the store is what is
         # incomplete, which is the failure this image exercises.
-        with open(os.path.join(ROOT, self.IMAGE_SUBDIR, "modules",
+        with open(os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "modules",
                                "drivers.man"), "rb") as handle:
             data = handle.read()
         listed = [data[i:i + 24].split(b"\0")[0].decode()
@@ -292,7 +286,6 @@ class TestRequiredConsoleInitFailure(SerialBase):
 
     def run_to_halt(self, z, limit=STEP_LIMIT):
         for step in range(limit):
-            self.skip_delay(z)
             z.step()
             if z.halted:
                 return
@@ -330,7 +323,7 @@ class TestRequiredConsoleInitFailure(SerialBase):
 
         # The boot manifest lists exactly the refusing image, and the
         # packed container refuses through its init symbol.
-        with open(os.path.join(ROOT, self.IMAGE_SUBDIR, "modules",
+        with open(os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "modules",
                                "drivers.man"), "rb") as handle:
             data = handle.read()
         listed = [data[i:i + 24].split(b"\0")[0].decode()
@@ -338,7 +331,7 @@ class TestRequiredConsoleInitFailure(SerialBase):
         self.assertEqual(listed, ["init_fail.mod"])
         # The packed container carries no endpoint and no publication:
         # the failure is the init status alone.
-        report_path = os.path.join(ROOT, self.IMAGE_SUBDIR, "modules",
+        report_path = os.path.join(ROOT, self.IMAGE_SUBDIR, "sys", "modules",
                                    "init_fail.report.json")
         with open(report_path) as handle:
             report = json.load(handle)

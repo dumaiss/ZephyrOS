@@ -1,26 +1,13 @@
-/* KonaOS far-data SDK demo: the primary half.
- *
- * The smallest complete far-data program: `levels.c` is compiled through
- * the exe_program `DATA1=` option (its `const` table in the area
- * `_DATA1`, its zeroed array in `_DATA1B`, the pair linked at 8000h as
- * one mappable DATA segment) and `fardata_far.c` through `FAR1=` (a
- * `__banked` entry, the container's first row).
- *
- * The program maps its own segment and uses the sources' symbols as plain
- * pointers while the window is open, writes the zeroed half, copies two
- * values out of the table, restores the caller's mapping, and only then
- * makes the banked call - one far window serves far code or far data,
- * never both (architecture 7.2).
+/* Native bound-DATA and CODE-view SDK demo.
+ * levels.c is the DATA segment `levels` in zone `lv` (4000h), and
+ * fardata_far.c is CODE segment `far` in zone `exec` (8000h).
+ * A prepared view exposes the table through ordinary pointers while a
+ * banked call independently enters its CODE view.
  */
 
 #include "kos.h"
+#include "zones.h"
 
-#define SEGMENT 1u
-
-__sfr __at 0x00 latch_port;
-
-/* The DATA1 sources' symbols: 8000h and up, visible while segment 1 is
- * mapped. */
 extern const unsigned char levels[];
 extern unsigned char history[];
 
@@ -30,22 +17,21 @@ extern int fardata_far_sum(int a, int b) __banked;
 
 int main(void)
 {
-	unsigned char before;
-	unsigned char saved = 0u;
-	void *window;
+	struct kos_seg_info info;
+	struct kview v;
 	unsigned int i;
 
 	console_puts("fardata: begin\r\n");
-
-	before = latch_port;
-	window = farmap(SEGMENT, &saved);
-	if (window != (void *)0x8000u) {
-		printf("fardata: FAIL map %d\r\n", (int)saved);
+	if (seginfo(SEG_LEVELS, &info) != 0 || info.kind != KOS_SEG_KIND_DATA ||
+	    info.zone != ZONE_LV ||
+	    xview(info.handle, 0ul, info.size, ZONE_LV, &v) != 0 ||
+	    vopen(&v) != 0) {
+		console_puts("fardata: FAIL view\r\n");
 		return 1;
 	}
-	printf("fardata: window %04x\r\n", (unsigned int)window);
+	printf("fardata: window %04x\r\n", (unsigned int)v.ptr);
 
-	/* The 4 KiB table, read through the open window. */
+	/* The 4 KiB table, read through the open view. */
 	if (levels[0] != 0x10u || levels[3u * 512u] != 0x40u ||
 	    levels[7u * 512u] != 0x80u) {
 		console_puts("fardata: FAIL table\r\n");
@@ -67,21 +53,14 @@ int main(void)
 	}
 	console_puts("fardata: table and history OK\r\n");
 
-	/* Two values copied out of the table, the mapping handed back, then
-	 * the banked call: the far half reads no pointer into the window. */
-	{
-		int a = levels[0];
-		int b = levels[512];
-
-		farunmap(saved);
-		if (latch_port != before) {
-			console_puts("fardata: FAIL latch\r\n");
-			return 1;
-		}
-		printf("fardata: far sum %04x\r\n",
-		       (unsigned int)fardata_far_sum(a, b));
+	/* The banked call runs in the CODE zone while the view stays open
+	 * in the data zone. */
+	printf("fardata: far sum %04x\r\n",
+	       (unsigned int)fardata_far_sum(levels[0], levels[512]));
+	if (vclose(&v) != 0) {
+		console_puts("fardata: FAIL close\r\n");
+		return 1;
 	}
-
 	console_puts("fardata: done\r\n");
 	return 0;
 }

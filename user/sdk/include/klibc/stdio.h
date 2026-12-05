@@ -1,33 +1,6 @@
-/* KonaOS klibc: buffered file streams (the ISO C stdio subset).
- *
- * A program opens a card or store file with `fopen` and reads or writes
- * it through a 512-byte buffer: the FILE is one of a fixed pool of four
- * streams, each with its own buffer, and every call is built on the
- * SDK's `open`/`read`/`write`/`close`/`sync`/`seek` wrappers
- * (kos/fs.h), so the file is a typed handle underneath.
- *
- * The stream calls keep the ISO C signatures and meanings: `fread` and
- * `fwrite` count items, `fgetc` and `fputc` return the byte or EOF, and
- * `feof`/`ferror` report the stream's state.  A call that has no way to
- * report the error through its ISO result returns the negated native
- * error code: `fclose`, `fflush` and `fseek` return 0 on success, the
- * negated code on failure.
- *
- * Buffering and positioning:
- *
- *   - reads pull a 512-byte chunk into the stream's buffer; a read of a
- *     buffer or more goes straight into the caller's memory (one copy);
- *   - writes collect in the buffer and go out when it fills, at
- *     `fclose`, at exit and at `fflush`; a write of a buffer or more
- *     goes out directly after the pending bytes are flushed;
- *   - `fseek` flushes pending writes, discards the read buffer, calls
- *     the SDK `seek` and clears EOF; `ftell` is the logical position -
- *     it accounts for buffered bytes not yet consumed or written;
- *   - `fflush(NULL)` flushes every open stream and the console.
- *
- * A program that never calls `fopen` links none of the stream code and
- * pays nothing for it.  `kos/stream.h` adds the non-ISO measurement
- * helpers (`fmeasure`/`fstats`) and `stream_plan`.
+/**
+ * stdio.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KLIBC_STDIO_H
@@ -47,6 +20,10 @@ typedef unsigned int size_t;
 
 /* The end-of-file and error result of the byte calls. */
 #ifndef EOF
+/**
+ * Negative byte-I/O sentinel for end/error; inspect feof/ferror to
+ * distinguish. It is not a native errno.
+ */
 #define EOF (-1)
 #endif
 
@@ -60,47 +37,122 @@ typedef unsigned int size_t;
  * pointer `fopen` returned. */
 typedef struct kos_stream FILE;
 
-/* Open `path` and return its stream, or NULL: the mode is "r", "w" or
- * "a" with an optional 'b' that is accepted and ignored; the pool being
- * full, a bad mode and a failed open all give NULL. */
+/**
+ * Validate path/mode, accept r/w/a with repeated b suffix, find one
+ * of4free512-byte slots and open FILE. ReturnNULL on any failure; append seeks
+ * END only initially, not per write. Failed append seek attempts close
+ * ignoring result then frees slot. Success initializes state/measurement and
+ * installs exit hook; caller owns FILE until fclose/exit.
+ */
 FILE *fopen(const char *path, const char *mode);
 
-/* Flush, close and free the stream: 0, or the negated error. */
+/**
+ * Require live accessible stream else EINVAL. Attempt push then close even
+ * after push error; return first push error else close result. Free/reset
+ * local slot regardless of either failure, invalidating FILE pointer. Pending
+ * output/remote handle cleanup need not succeed.
+ */
 int fclose(FILE *stream);
 
-/* Read up to `size * nmemb` bytes and return the count of whole items
- * read (< nmemb at end of file). */
+/**
+ * Return whole items read; size0 or nmemb0 returns0 before validation. Require
+ * live read stream and writable ptr covering the full mathematical size*nmemb
+ * extent without target-address wrap (not checked). Invalid nonempty input
+ * returns0 and sets ERR on a live stream. Partial final-item bytes remain
+ * consumed/copied; grouped transfers avoid16-bit intermediate product wrap.
+ */
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
-/* Write `size * nmemb` bytes and return the count of whole items
- * written. */
+
+/**
+ * Return whole items accepted; zero size/count returns0. Require live write
+ * stream and readable full size*nmemb extent without target-address wrap (not
+ * checked). Invalid input returns0 and sets ERR on live stream. Bytes of a
+ * partial item stay accepted; buffered acceptance can precede failed flush, so
+ * full count need not mean successful output.
+ */
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
 
-/* One byte: 0-255, or EOF at end of file or on error (check `feof` and
- * `ferror`). */
+/**
+ * Read one buffered unsigned byte and advance logical pos, refilling when
+ * exhausted. Return EOF on end/error/invalid read stream; live invalid-mode
+ * stream receives sticky ERR. getc delegates to fgetc.
+ */
 int fgetc(FILE *stream);
+/**
+ * Read one buffered unsigned byte and advance logical pos, refilling when
+ * exhausted. Return EOF on end/error/invalid read stream; live invalid-mode
+ * stream receives sticky ERR. getc delegates to fgetc.
+ */
 int getc(FILE *stream);
+/**
+ * Append the low byte to a live write stream, flushing a previously full
+ * buffer first. Return byte0..255 or EOF with sticky ERR on invalid mode/flush
+ * failure. A byte that fills the buffer stays pending until a later push. putc
+ * delegates to fputc.
+ */
 int fputc(int c, FILE *stream);
+/**
+ * Append the low byte to a live write stream, flushing a previously full
+ * buffer first. Return byte0..255 or EOF with sticky ERR on invalid mode/flush
+ * failure. A byte that fills the buffer stays pending until a later push. putc
+ * delegates to fputc.
+ */
 int putc(int c, FILE *stream);
 
-/* One line: at most `size - 1` bytes, the newline kept, always
- * NUL-terminated; NULL at end of file before any byte or on error. */
+/**
+ * Read at most size-1 bytes through fgetc, retaining newline. Require writable
+ * dst for positive size. NULL dst or size<=0 returnsNULL; size1 or zero bytes
+ * read returnsNULL without touching dst. After any byte, append NUL and return
+ * dst even if later EOF/error ends a partial line; inspect stream flags.
+ */
 char *fgets(char *dst, int size, FILE *stream);
-/* Write the string without its terminator: 0, or EOF. */
+
+/**
+ * Require readable nonnull NUL-terminated src: strlen runs before stream
+ * validation. Return0 if fwrite accepts its entire length, otherwise EOF;
+ * buffered acceptance does not imply flush or durable output.
+ */
 int fputs(const char *src, FILE *stream);
 
-/* Flush pending writes: of one stream, or of every stream and the
- * console when `stream` is NULL.  0, or the negated error. */
+/**
+ * For nonnull live stream push pending writes, else EINVAL. NULL tries every
+ * live stream and then console even after errors, returning first negative
+ * result or0. Read buffers remain. Push failure can retain a whole batch after
+ * partial provider progress.
+ */
 int fflush(FILE *stream);
 
-/* Non-zero when the last read hit end of file / when an error was
- * seen. */
+/**
+ * Return whether EOF is set on a nonnull live stream; NULL or handle0 returns
+ * false. Caller supplies an actual accessible FILE pointer; slot macro does
+ * not prove pool membership.
+ */
 int feof(FILE *stream);
+/**
+ * Return sticky ERR on a nonnull live stream; NULL or handle0 returns false.
+ * Only rewind clears ERR independently of closing/reopening; arbitrary
+ * pointers are not validated.
+ */
 int ferror(FILE *stream);
 
-/* Position the stream: `fseek` returns 0 or the negated error,
- * `ftell` the logical position or -1. */
+/**
+ * Require live stream and SET/CUR/END, else EINVAL. Push writes first; on push
+ * error stop. Discard read buffer and clear EOF BEFORE underlying seek; CUR
+ * uses logical pos plus offset as absolute SET. On seek failure set ERR and
+ * retain old pos with buffer already discarded. On success publish returned
+ * position. Signed target arithmetic is not overflow-checked.
+ */
 int fseek(FILE *stream, long offset, int whence);
+/**
+ * Return the live stream logical byte position, accounting for unread or
+ * pending bytes, or-1 for NULL/handle0. Does not seek or query the provider.
+ */
 long ftell(FILE *stream);
+/**
+ * For a live stream, ignore fseek(0,SET) result then clear ERR even on
+ * failure. NULL/handle0 does nothing; it does not guarantee successful
+ * repositioning.
+ */
 void rewind(FILE *stream);
 
 #endif /* KLIBC_STDIO_H */

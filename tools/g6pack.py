@@ -76,10 +76,15 @@ const unsigned char konaos_logo[KONAOS_LOGO_BYTES] = {
 
 
 class G6Error(Exception):
+    """Logo payload shape or pinned-identity refusal; ordinary Exception state."""
     pass
 
 
 def parse_g6(path):
+    """Read path and return 3680 bytes of 80x46 row-major low-nibble pixels.
+
+    Raise G6Error on wrong byte count or any high nibble; I/O errors propagate.
+    The input file closes before validation; no output is written."""
     with open(path, "rb") as handle:
         data = handle.read()
     if len(data) != BYTES:
@@ -93,6 +98,9 @@ def parse_g6(path):
 
 
 def verify(data, path):
+    """Return SHA-256 hex digest of borrowed data if it matches the logo pin.
+
+    path is diagnostic-only. Mismatch raises G6Error; no file read or mutation."""
     digest = hashlib.sha256(data).hexdigest()
     if digest != PINNED_SHA256:
         raise G6Error("%s: SHA-256 %s does not match the pinned reference %s"
@@ -101,11 +109,20 @@ def verify(data, path):
 
 
 def pack(data):
-    """The LMMC dump (one pixel per byte) as GRAPHIC 6 VRAM bytes."""
+    """Return 1840 GRAPHIC 6 bytes, left pixel high nibble and right pixel low.
+
+    Borrowed data must have at least 3680 low-nibble pixel bytes; extra bytes
+    are ignored. No masking/validation; short input raises IndexError and
+    out-of-byte combined values can raise ValueError."""
     return bytes((data[i] << 4) | data[i + 1] for i in range(0, BYTES, 2))
 
 
 def render_source(data):
+    """Return logo.c text from borrowed validated low-nibble pixel bytes.
+
+    Pack pairs and render twelve bytes per C row with the pinned provenance
+    digest. The digest is not recomputed here; verify is caller-owned. No files
+    are written and input remains unchanged."""
     packed = pack(data)
     assert len(packed) == PACKED_BYTES
     rows = []
@@ -116,6 +133,12 @@ def render_source(data):
 
 
 def main(argv):
+    """Run verify or pack for argv including program name; return 0 or arity 2.
+
+    Module usage prints for unsupported commands. G6Error/OSError propagate to
+    the caller. Pack verifies source before writing header then source text; a
+    second write failure can leave only the header updated. No directory creation,
+    atomic replacement or rollback. The actual pack CLI requires the pack token."""
     if len(argv) < 2:
         print(__doc__)
         return 2

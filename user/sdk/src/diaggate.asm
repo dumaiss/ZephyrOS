@@ -1,16 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: recovery/diagnostic gate wrappers (SYS_DIAG_*).
-;
-; Sibling of console.asm.  Each wrapper marshals its argument block
-; through the shared low-window scratch (_kos_scratch) so a program stack
-; anywhere in its bank never violates the argument-block rule.  Bank,
-; range and port validation is the kernel's concern; a rejected request
-; surfaces as a negative result.
-;
-; Scratch use: +0..+7 block or system-info record, +8..+9 destination
-; stash.  The syscall numbers are pinned against abi/kos/diag.h by
-; tests/test_sdk.py.
-; -----------------------------------------------------------------------------
+; diaggate.asm: native SDK entry contracts and ordered implementation below.
 
 	.module kos_diaggate
 
@@ -38,7 +26,29 @@ DIAG_SYSTEM_INFO_SIZE = 13
 
 	.area _CODE
 
-; int diag_mem_read(struct kos_diag_mem_read_args *req);  HL = req.
+; ----------------------------------------------------------------------
+; Routine: _diag_mem_read
+; Purpose:
+;   Marshal recovery byte read in current caller mapping.
+; Entry:
+;   HL=readable four-byte request, current caller mapping and valid stack.
+; Exit:
+;   DE=read byte/write0 or negative errno.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   LDIR request to shared low scratch; Mk2 accepts bank0=current caller map
+;   only, not legacy header max6.
+; ----------------------------------------------------------------------
 _diag_mem_read::
 	ld	de,#_kos_scratch
 	ld	bc,#4
@@ -50,7 +60,29 @@ _diag_mem_read::
 	ex	de,hl
 	ret
 
-; int diag_mem_write(struct kos_diag_mem_write_args *req);  HL = req.
+; ----------------------------------------------------------------------
+; Routine: _diag_mem_write
+; Purpose:
+;   Marshal recovery byte write in current caller mapping.
+; Entry:
+;   HL=readable four-byte request, current caller mapping and valid stack.
+; Exit:
+;   DE=read byte/write0 or negative errno.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   LDIR request to shared low scratch; Mk2 accepts bank0=current caller map
+;   only, not legacy header max6.
+; ----------------------------------------------------------------------
 _diag_mem_write::
 	ld	de,#_kos_scratch
 	ld	bc,#4
@@ -62,7 +94,30 @@ _diag_mem_write::
 	ex	de,hl
 	ret
 
-; int diag_io_in(struct kos_diag_io_in_args *req);  HL = req.
+; ----------------------------------------------------------------------
+; Routine: _diag_io_in
+; Purpose:
+;   Marshal recovery I/O port read.
+; Entry:
+;   HL=readable port request (one/two bytes).
+; Exit:
+;   DE=sampled byte/0 or negative errno.
+; Clobbers:
+;   AF, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   Stage request in shared scratch before RST30. Kernel rejects ports<10h;
+;   accepted port effects are raw recovery access, no exclusive-device
+;   validation.
+; ----------------------------------------------------------------------
 _diag_io_in::
 	ld	a,(hl)
 	ld	(_kos_scratch),a
@@ -73,7 +128,30 @@ _diag_io_in::
 	ex	de,hl
 	ret
 
-; int diag_io_out(struct kos_diag_io_out_args *req);  HL = req.
+; ----------------------------------------------------------------------
+; Routine: _diag_io_out
+; Purpose:
+;   Marshal recovery I/O port write.
+; Entry:
+;   HL=readable port request (one/two bytes).
+; Exit:
+;   DE=sampled byte/0 or negative errno.
+; Clobbers:
+;   AF, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   Stage request in shared scratch before RST30. Kernel rejects ports<10h;
+;   accepted port effects are raw recovery access, no exclusive-device
+;   validation.
+; ----------------------------------------------------------------------
 _diag_io_out::
 	ld	a,(hl)
 	ld	(_kos_scratch),a
@@ -87,7 +165,29 @@ _diag_io_out::
 	ex	de,hl
 	ret
 
-; int diag_bank_info(struct kos_bank_info *out);  HL = out.
+; ----------------------------------------------------------------------
+; Routine: _diag_bank_info
+; Purpose:
+;   Copy Mk2 bank0/mask01 diagnostic compatibility result.
+; Entry:
+;   HL=writable two-byte output; no local pointer validation.
+; Exit:
+;   DE=2 or negative errno; output bank0/mask01 from Mk2.
+; Clobbers:
+;   AF, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   Save output pointer scratch+8. No argument block for query; compatibility
+;   constants6/7F do not match implemented bank0/01.
+; ----------------------------------------------------------------------
 _diag_bank_info::
 	ld	(_kos_scratch+8),hl
 	ld	a,#SYS_DIAG_BANK_INFO
@@ -103,9 +203,30 @@ _diag_bank_info::
 	ld	de,#2
 	ret
 
-; int diag_system_info(struct kos_diag_system_info *out);  HL = out.
-; The record fills scratch bytes 0..12, so the caller's pointer rides
-; above it at +14: the kernel writes the record over the whole request.
+; ----------------------------------------------------------------------
+; Routine: _diag_system_info
+; Purpose:
+;   Copy thirteen-byte system/IRQ snapshot without overwriting output-pointer
+;   stash.
+; Entry:
+;   HL=writable13-byte output; valid permanent stack.
+; Exit:
+;   DE=13 or negative errno.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   Pointer stash scratch+14 is outside returned0..12. No local pointer
+;   validation; singleton scratch requires serialized use.
+; ----------------------------------------------------------------------
 _diag_system_info::
 	ld	(_kos_scratch+14),hl
 	ld	a,#SYS_DIAG_SYSTEM_INFO

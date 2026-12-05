@@ -1,18 +1,17 @@
-/* KonaOS libkos: the sound card client over the SOUND driver.
- *
- * `/dev/sound` (abi/kos/protocol.h, class KOS_CLASS_SOUND).  INFO and
- * RESET are descriptor-less; WRITE carries its {target, value} pairs in
- * one IN descriptor per call, at most KOS_IPC_DESC_MAX bytes each, so a
- * longer sequence is several calls.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * sound.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
 #include "kos/sound.h"
 
+/**
+ * Populate SOUND op/length and IN descriptor in supplied writable request,
+ * then return call result. Source bytes remain stable until reply; length0
+ * means no descriptor. Handle narrows to8bits.
+ */
 static int sound_call(int handle, uint8_t op, const void *buffer,
 		      uint16_t length, struct kos_ipc_request *req)
 {
@@ -27,6 +26,11 @@ static int sound_call(int handle, uint8_t op, const void *buffer,
 	return call((unsigned char)handle, req);
 }
 
+/**
+ *  Bind SOUND with optional exclusive flag, validate type and return owned
+ * handle.
+ * @see user/sdk/include/kos/sound.h for caller contract.
+ */
 int sound_open(unsigned char exclusive)
 {
 	unsigned char type = 0u;
@@ -43,11 +47,21 @@ int sound_open(unsigned char exclusive)
 	return handle;
 }
 
+/**
+ *  Unbind narrowed handle and return result; exclusive driver release attempts
+ * reset.
+ * @see user/sdk/include/kos/sound.h for caller contract.
+ */
 int sound_close(int handle)
 {
 	return unbind((unsigned char)handle);
 }
 
+/**
+ *  Reject null info; send descriptor-free INFO, copy full packed payload only
+ * on nonnegative reply, return0 or negative result.
+ * @see user/sdk/include/kos/sound.h for caller contract.
+ */
 int sound_info(int handle, struct ksound_info *info)
 {
 	struct kos_ipc_request req;
@@ -64,6 +78,11 @@ int sound_info(int handle, struct ksound_info *info)
 	return 0;
 }
 
+/**
+ *  Require readable count write-pairs (NULL accepted when count0); split into
+ * descriptors<=4096bytes.
+ * @see user/sdk/include/kos/sound.h for caller contract.
+ */
 int sound_write(int handle, const struct ksound_write *writes,
 		unsigned int count)
 {
@@ -94,6 +113,10 @@ int sound_write(int handle, const struct ksound_write *writes,
 	return (int)done;
 }
 
+/**
+ *  Send descriptor-free SOUND RESET and return provider result.
+ * @see user/sdk/include/kos/sound.h for caller contract.
+ */
 int sound_reset(int handle)
 {
 	struct kos_ipc_request req;

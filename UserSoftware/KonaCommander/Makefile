@@ -1,8 +1,7 @@
 # KonaCommander for KonaOS.  The first build unpacks the standalone SDK from
 # the sibling ZephyrOS checkout and then re-enters this makefile.
 
-KOS_SDK_ARCHIVE ?= ../../build/kos-sdk-0.2.0.tar.gz
-KOS_SDK_ROOT ?= build/kos-sdk-0.2.0
+include ../sdk.mk
 KOS_SDK_HASH := $(shell sha256sum "$(KOS_SDK_ARCHIVE)" 2>/dev/null | cut -c1-64)
 KOS_SDK_STORED_HASH := $(shell sed -n '1p' build/.kos-sdk-sha256 2>/dev/null)
 KOS_SDK_READY := $(and $(wildcard $(KOS_SDK_ROOT)/mk/kos.mk),$(filter $(KOS_SDK_HASH),$(KOS_SDK_STORED_HASH)))
@@ -43,10 +42,24 @@ EXE_CFLAGS += --opt-code-size --max-allocs-per-node 50000
 # The program is larger than its bank, so the SDK places it (sdk.md 3);
 # a PLACE= option makes it placed.  libtui's mouse member is resident in
 # every placed program (the SDK declares it reached through a function
-# pointer); the pin only states it.
-KC_PLACE := PLACE=libtui.lib(tui_mouse.rel)=resident
+# pointer); the pin only states it.  The keyboard path (tui_key and the
+# key decoder under it) is resident too, so a key reaches the UI in the
+# home zone with no crossing.  The PC-protocol client (kc_remote.c) and the
+# frame codec (kc_protocol.c) are cold code (a few calls per file
+# operation, each a serial round trip of milliseconds) and so is the number
+# formatting only printf reaches: they take the far segment.  The serial
+# link (kc_serial.c) stays resident: it polls the port while the PC is
+# sending.  The pins leave the resident zone room for a one-line change.
+# On Zephyr-80 Mk2 resident is permanent and the far segment is the CODE
+# segment `cold` of a CODE zone over pages 4-5, beside `ui`, which takes
+# what the placer moves out of permanent code.
+KC_PIN_RESIDENT := libtui.lib(tui_mouse.rel)=permanent:libtui.lib(tui_key.rel)=permanent:libkos.lib(key.rel)=permanent
+KC_PIN_FAR := kc_remote.c=cold:kc_protocol.c=cold:libkos.lib(itoa.rel)=cold:libkos.lib(ltoa.rel)=cold:libkos.lib(ultoa.rel)=cold
+KC_ZONES := ZONES=exec=4+2/code
+KC_OVERLAYS := OVERLAYS=ui@exec:cold@exec
+KC_PLACE := PLACE=$(KC_PIN_RESIDENT):$(KC_PIN_FAR)
 
-$(eval $(call exe_program,kc,src,main.c kc_protocol.c kc_serial.c kc_remote.c kc_ui.c,STACK=896,LIBS=tui_widgets:tui,$(KC_PLACE)))
+$(eval $(call exe_program,kc,src,main.c kc_protocol.c kc_serial.c kc_remote.c kc_ui.c,STACK=896,LIBS=tui_widgets:tui,$(KC_PLACE),$(KC_ZONES),$(KC_OVERLAYS)))
 
 .PHONY: all clean test
 .DEFAULT_GOAL := all

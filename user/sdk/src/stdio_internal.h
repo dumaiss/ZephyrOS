@@ -1,10 +1,6 @@
-/* KonaOS libkos internal: the stream layout and the core stream calls.
- *
- * `klibc/stdio.h` declares the FILE type and the ISO entry points; the
- * pool, the refill and the flush live in `klibc/stdio.c` and the entry
- * points divide into one archive member per function group (fread.c:
- * reading, fwrite.c: writing, fseek.c: positioning, feof.c: state).
- * This header is private to user/sdk/src and is never installed.
+/**
+ * stdio_internal.h: native SDK implementation/contracts. Public declarations
+ * own caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SRC_STDIO_INTERNAL_H
@@ -24,13 +20,14 @@
  * (kos/ipc.h), so a direct read or write is chunked to it. */
 #define KOS_STREAM_IO_MAX 4096u
 
-/* One stream.  `handle` is 0 for a free slot (a bound handle is never
- * 0); `count`/`next` are the valid bytes and the next byte's index for a
- * reader and the buffered bytes for a writer; `pos` is the logical file
- * position, so a read's position is ahead of the SDK handle's by the
- * bytes sitting in the buffer, and a writer's behind it by the same.
- * The timing fields are `kos/stream.h`'s: a stream without `fmeasure`
- * never reads the clock. */
+/**
+ * SDK-private four-slot pool record:handle0 means free,read/write mode,sticky
+ * EOF/ERR,DIRTY write state,count/next,logical pos and512-byte buffer. Reader
+ * logical pos trails provider by unread bytes; writer logical pos leads
+ * provider by pending bytes. Partial push failure retains original batch
+ * despite provider progress. Timer handle borrowed; fopen/fclose own slot
+ * lifetime and mutable state, no general reentrancy.
+ */
 struct kos_stream {
 	int handle;
 	unsigned char mode;
@@ -46,25 +43,44 @@ struct kos_stream {
 	char buf[KOS_STREAM_BUF_SIZE];
 };
 
-/* The pool. */
+/**
+ * stdio.c-owned four-slot program-lifetime FILE pool,each512-byte buffer;
+ * handle0free. fopen reserves/initializes and fclose clears even after error.
+ * FILE pointers are borrowed slot references and become invalid for caller use
+ * after close/reuse; no recursive/interrupt-safe state guarantee.
+ */
 extern struct kos_stream kos_streams[KOS_STREAM_MAX];
 
-/* The open stream `f` names, or NULL: every entry point starts with
- * this. */
+/**
+ * Check only nonnull pointer and nonzero handle; DOES NOT validate pool
+ * membership or pointer address. f may be evaluated up to three times, so pass
+ * a stable side-effect-free actual FILE pointer.
+ */
 #define KOS_STREAM_SLOT(f) \
 	(((f) != (FILE *)0 && (f)->handle != 0) ? (f) : (FILE *)0)
 
-/* Read the next chunk into the stream's buffer (the one place a read
- * touches the file).  Returns the bytes read, 0 at end of file, or the
- * negated error with the stream's error flag set. */
+/**
+ * Read512bytes into live stream buffer without advancing logical pos. Set ERR
+ * on negative, EOF/count0 on zero, otherwise publish count/next0. Optional
+ * timer measures even failed/EOF reads; failed first timestamp may cause end-0
+ * sample, sums/counters wrap. Caller consumes old buffer before refill.
+ */
 int kos_stream_refill(struct kos_stream *s);
 
-/* Write the stream's buffered bytes out.  Returns 0, or the negated
- * error with the stream's error flag set. */
+/**
+ * For DIRTY stream, repeatedly write from local done offset until complete,
+ * then clear count/DIRTY. On nonpositive result set ERR and return
+ * negative/EIO, retaining ORIGINAL full buffer/count/DIRTY despite prior
+ * writes; later retry can resend prefix. Require live stream and stable
+ * buffered bytes; no logical pos change.
+ */
 int kos_stream_push(struct kos_stream *s);
 
-/* Flush the console and every open stream: the exit path's flush (the
- * console client calls it through its hook). */
+/**
+ * Exit hook: attempt push on every live stream, ignoring results. Console is
+ * flushed separately by kos_exit_flush; this helper does not close streams or
+ * prove delivery.
+ */
 void kos_stdio_flush_all(void);
 
 #endif /* KOS_SRC_STDIO_INTERNAL_H */

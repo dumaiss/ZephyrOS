@@ -1,50 +1,73 @@
-/* Fixed-source, one-owner IRQ registry and revision-13 dispatcher. */
+/* Fixed-source native IRQ registry and dispatcher. */
 #include "irq_types.h"
 #include "platform.h"
 
 #include "irq_private.h"
 
+/**
+ * Common byte set by the assembly source stub/gate, read by the nonnested ISR
+ * dispatcher. Valid logical source ids are below IRQ_SOURCE_COUNT.
+ */
 extern volatile uint8_t irq_active_source;
+/**
+ * Linked _CODE end marker, not a byte to read. Registry validation uses its
+ * address as the exclusive fixed-code upper bound; code_end.asm must be linked
+ * last.
+ */
 extern uint8_t irq_kernel_code_end;
-/* Exclusive end of the linked cold-half code (kernel/memory/bank7_end.asm
- * and the derived build/geometry/bank7_end.inc). */
-extern uint8_t __kernel_code_end[];
 
+/**
+ * IRQ executive-owned fixed-core callback table. NULL means unclaimed; claim
+ * publishes context before handler under IRQ lock; dispatch runs nonnested
+ * with IRQs masked.
+ */
 static irq_handler_t handlers[IRQ_SOURCE_COUNT];
+/**
+ * Borrowed callback contexts paired with handlers. The registrant keeps each
+ * context live until release and any synchronous handler has returned;
+ * executive does not allocate or free it.
+ */
 static void *contexts[IRQ_SOURCE_COUNT];
-static const void *owners[IRQ_SOURCE_COUNT];
-static uint16_t claim_serial[IRQ_SOURCE_COUNT];
-static uint16_t next_claim_serial;
-static const void *current_owner;
+/**
+ * Wrapping 16-bit count of out-of-range source ids, owned by ISR dispatch;
+ * init clears and diagnostics snapshot under IRQ lock.
+ */
 static uint16_t unexpected;
+/**
+ * Wrapping 16-bit count of valid sources with no handler; increments before
+ * platform quiesce. Diagnostics snapshot under IRQ lock.
+ */
 static uint16_t unclaimed;
+/**
+ * Most recent dispatcher source id, including invalid ids; initialized to
+ * IRQ_SOURCE_COUNT sentinel.
+ */
 static irq_source_t last_source;
 
-/* A handler address is valid when it lies inside linked nucleus code.
- * Nucleus code is the fixed core (2000h up to the linked fixed code end)
- * plus the cold-half code area (6000h up to the linked cold code end,
- * below the driver arena); the IRQ gate dispatches with P = 0, so both
- * are addressable.  A bank-6 resident driver never registers its own
- * address here: it hands the nucleus an in-image handler through the
- * driver API, and the nucleus's trampoline (fixed core) is what this
- * registry holds (architecture 5.2, driver IRQ upcall). */
+/**
+ * Accept a non-NULL callback address in [KOS_NUCLEUS_BASE,
+ * &irq_kernel_code_end). This is a range check, not an instruction-boundary or
+ * signature proof. A driver registers the fixed IPC trampoline, which owns
+ * domain mapping.
+ */
 static uint8_t handler_is_valid(irq_handler_t handler)
 {
 	uint16_t address = (uint16_t)handler;
 
 	if (handler != (irq_handler_t)0) {
-		if (address >= KOS_BANK7_BASE &&
+		if (address >= KOS_NUCLEUS_BASE &&
 		    address < (uint16_t)&irq_kernel_code_end) {
-			return 1;
-		}
-		if (address >= KOS_REV13_WINDOW_BASE &&
-		    address < (uint16_t)__kernel_code_end) {
 			return 1;
 		}
 	}
 	return 0;
 }
 
+/**
+ * Clear callback/context registry and diagnostics before irq_arch_init
+ * publishes IM2 and enables IRQs. Initialization requires system mapping and
+ * exclusive startup ownership; it is not a preserve-IFF operation.
+ */
 void irq_init(void)
 {
 	uint8_t source;
@@ -52,17 +75,18 @@ void irq_init(void)
 	for (source = 0; source < IRQ_SOURCE_COUNT; ++source) {
 		handlers[source] = (irq_handler_t)0;
 		contexts[source] = (void *)0;
-		owners[source] = (const void *)0;
-		claim_serial[source] = 0;
 	}
-	next_claim_serial = 1;
-	current_owner = (const void *)0;
 	unexpected = 0;
 	unclaimed = 0;
 	last_source = IRQ_SOURCE_COUNT;
 	irq_arch_init();
 }
 
+/**
+ * Validate source and fixed-code callback before locking. Publish context
+ * before callback while IRQs are masked; occupied slots return IRQ_EBUSY
+ * without mutation. Restore the sampled IFF token after either locked path.
+ */
 int irq_claim(irq_source_t source, irq_handler_t handler, void *context)
 {
 	uint8_t enabled;
@@ -77,13 +101,16 @@ int irq_claim(irq_source_t source, irq_handler_t handler, void *context)
 	} else {
 		contexts[source] = context;
 		handlers[source] = handler;
-		owners[source] = current_owner;
-		claim_serial[source] = next_claim_serial++;
 	}
 	irq_arch_unlock(enabled);
 	return result;
 }
 
+/**
+ * Validate source, then clear callback and context together under saved-IFF
+ * IRQ lock. Missing registrations return IRQ_ENOENT. Does not stop hardware or
+ * free the borrowed context.
+ */
 int irq_release(irq_source_t source)
 {
 	uint8_t enabled;
@@ -98,54 +125,17 @@ int irq_release(irq_source_t source)
 	} else {
 		handlers[source] = (irq_handler_t)0;
 		contexts[source] = (void *)0;
-		owners[source] = (const void *)0;
-		claim_serial[source] = 0;
 	}
 	irq_arch_unlock(enabled);
 	return result;
 }
 
-irq_checkpoint_t irq_registry_checkpoint(void)
-{
-	uint8_t enabled = irq_arch_lock();
-	irq_checkpoint_t checkpoint = next_claim_serial;
-
-	irq_arch_unlock(enabled);
-	return checkpoint;
-}
-
-int irq_registry_rollback(irq_checkpoint_t checkpoint)
-{
-	uint8_t source;
-	uint8_t enabled = irq_arch_lock();
-	int removed = 0;
-
-	for (source = 0; source < IRQ_SOURCE_COUNT; ++source) {
-		/* Wrap-safe "claimed at or after checkpoint" comparison. */
-		if (handlers[source] != (irq_handler_t)0 &&
-		    (uint16_t)(claim_serial[source] - checkpoint) < 0x8000u) {
-			handlers[source] = (irq_handler_t)0;
-			contexts[source] = (void *)0;
-			owners[source] = (const void *)0;
-			claim_serial[source] = 0;
-			++removed;
-		}
-	}
-	irq_arch_unlock(enabled);
-	return removed;
-}
-
-void irq_registry_set_owner(const void *owner)
-{
-	current_owner = owner;
-}
-
-const void *irq_registry_owner(void)
-{
-	return current_owner;
-}
-
-/* Called only by the common assembly gate, in mode 11 on the ISR stack. */
+/**
+ * Assembly-only system-context ISR on irq_isr_stack with IRQs masked. Record
+ * source; invalid ids count as unexpected, unclaimed sources count and
+ * quiesce, otherwise call the borrowed handler synchronously. Handler must
+ * preserve nonnesting and restore any temporary mapping.
+ */
 void irq_dispatch(void)
 {
 	irq_source_t source = irq_active_source;
@@ -165,16 +155,12 @@ void irq_dispatch(void)
 	handler(contexts[source]);
 }
 
-uint16_t irq_unexpected_count(void) { return unexpected; }
-uint16_t irq_unclaimed_count(void) { return unclaimed; }
-irq_source_t irq_last_source(void) { return last_source; }
-
-/* Copy the three dispatch counters into a five-byte record - unexpected,
- * unclaimed (little-endian) and the last source - for the diagnostic
- * syscall that publishes them.  The copy lives here, in the fixed core,
- * so the cold-half syscall body only has to call it, and it snapshots
- * with interrupts masked: the counters are written on the ISR stack, and
- * a record must not carry a half-updated pair. */
+/**
+ * Copy two wrapping 16-bit counters little-endian followed by last_source
+ * while IRQs are masked. Caller supplies five writable bytes outside mappings
+ * a callback can hide; the lock prevents torn counter pairs and restores prior
+ * IFF.
+ */
 void irq_diag_counters(uint8_t *out)
 {
 	uint16_t snapshot;

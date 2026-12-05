@@ -1,306 +1,219 @@
 #!/usr/bin/env python3
-"""Validator CLI tests: every rejection class must fail with a nonzero exit
-status and an actionable diagnostic.
-
-Fixtures are small, deterministic map/IHX files generated into a temporary
-directory and fed to tools/mapcheck.py and tools/pack_image.py as real
-command-line invocations.
-"""
-
+"""Native validator CLIs reject malformed maps, HEX and recovery stores."""
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import ihx
 
-from maptools import make_map  # noqa: E402  (shared synthetic map builder)
-
-MAPCHECK = os.path.join(ROOT, "tools", "mapcheck.py")
-PACK_IMAGE = os.path.join(ROOT, "tools", "pack_image.py")
-
-GATE = 0xE0A8  # kos_syscall_entry address used by the valid IHX fixture
-IRQ_FF = 0xE130
+MEMORY = ROOT / "platform/zephyr80mk2/private/memory.inc"
+RESIDENCY = ROOT / "config/residency-mk2.json"
+BUILD = ROOT / "build-mk2"
 
 
-def minimal_romfs(size=16):
-    """A structurally plausible recovery stream (the packer only checks
-    the size; romfspack owns content validation)."""
-    header = bytearray(16)
-    header[0:4] = b"KRFS"
-    header[4] = 1
-    header[5] = 36
-    header[12:16] = size.to_bytes(4, "little")
-    return bytes(header) + b"\x00" * (size - 16)
+def record(addr, data, kind=0):
+    raw = bytes([len(data), addr >> 8, addr & 255, kind]) + bytes(data)
+    return ":" + raw.hex().upper() + "%02X" % (-sum(raw) & 255)
 
 
-def ihx_record(addr, data):
-    length = len(data)
-    body = bytes([length, (addr >> 8) & 0xFF, addr & 0xFF, 0x00]) + bytes(data)
-    checksum = (-sum(body)) & 0xFF
-    return ":%s%02X" % (body.hex().upper(), checksum)
+def encode(mem):
+    lines, upper = [], None
+    for addr, value in sorted(mem.items()):
+        if addr >> 16 != upper:
+            upper = addr >> 16
+            lines.append(record(0, [upper >> 8, upper & 255], 4))
+        lines.append(record(addr & 65535, [value]))
+    return "\n".join(lines + [":00000001FF"]) + "\n"
 
 
-def valid_ihx():
-    return "\n".join([
-        ihx_record(0x0000, [0xF3, 0x00, 0xC3, 0x00, 0xE0]),   # reset copier
-        ihx_record(0x0030, [0xC3, GATE & 0xFF, (GATE >> 8) & 0xFF]),  # RST 30h
-        ihx_record(0x2000, [0xC3, 0x30, 0x20]),               # kernel
-        ihx_record(0xE000, [0xC9]),                           # common
-        ihx_record(0xEEFE, [0xD3, 0x00]),                     # trampoline
-        ihx_record(0xEF00, [0xED, 0xB0, 0x08, 0xD3, 0x00,
-                            0xC3, 0xF0, 0xE0]),               # stub
-        ihx_record(0xFDFF, [IRQ_FF & 0xFF, IRQ_FF >> 8]),     # FFh guard
-        ":00000001FF",
-    ]) + "\n"
-
-
-def insert_before_eof(ihx, record):
-    return ihx.replace(":00000001FF", record + "\n:00000001FF")
-
-
-class ValidatorCLIBase(unittest.TestCase):
+class NativeCLI(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="kosval-")
-        self.map_path = os.path.join(self.tmp, "fixture.map")
-        self.ihx_path = os.path.join(self.tmp, "fixture.ihx")
-        self.write_map(make_map())
-        self.write_ihx(valid_ihx())
-        with open(os.path.join(self.tmp, "recovery.romfs"), "wb") as fh:
-            fh.write(minimal_romfs())
+        self.tmp = tempfile.TemporaryDirectory(prefix="native-cli-")
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.map = (BUILD / "konaos-mk2.map").read_text()
+        self.hex = (BUILD / "konaos-mk2.ihx").read_text()
+        self.store = (BUILD / "sys/recovery.romfs").read_bytes()
+        self.output = self.directory / "image.bin"
 
-    def write_map(self, text):
-        with open(self.map_path, "w") as fh:
-            fh.write(text)
+    def symbol(self, name, value=None):
+        pattern = r"^\s*[0-9A-Fa-f]{8}\s+" + re.escape(name) + r"\s+.*$"
+        replacement = "" if value is None else "     %08X  %s fixture" % (value, name)
+        self.map, count = re.subn(pattern, replacement, self.map, flags=re.M)
+        self.assertEqual(count, 1, name)
 
-    def write_ihx(self, text):
-        with open(self.ihx_path, "w") as fh:
-            fh.write(text)
+    def byte(self, addr, value):
+        mem = ihx.parse_ihx(self.hex, top=0x20000)
+        if value is None:
+            mem.pop(addr)
+        else:
+            mem[addr] = value
+        self.hex = encode(mem)
 
-    def run_tool(self, tool, *args):
-        result = subprocess.run(
-            [sys.executable, tool] + list(args),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        return result
+    def run_tool(self, tool, explicit_board=True):
+        map_path, hex_path, store = (self.directory / n for n in ("fixture.map", "fixture.ihx", "recovery.romfs"))
+        map_path.write_text(self.map)
+        hex_path.write_text(self.hex)
+        if self.store is not None:
+            store.write_bytes(self.store)
+        if tool == "mapcheck":
+            args = ["mk2", str(map_path), str(RESIDENCY), str(MEMORY), "--objdir", str(BUILD), "--drivers", str(BUILD / "sys/modules/drivers.plan.json")]
+        else:
+            args = [str(hex_path), str(map_path), str(store), str(self.output), str(MEMORY)]
+            if explicit_board:
+                args = ["--board", "mk2"] + args
+        return subprocess.run([sys.executable, str(ROOT / "tools" / (tool + ".py"))] + args, text=True, capture_output=True)
 
-    def assert_fails_with(self, tool, args, pattern):
-        result = self.run_tool(tool, *args)
-        self.assertNotEqual(result.returncode, 0,
-                            "expected %s to fail on %r" % (os.path.basename(tool), args))
-        self.assertRegex(result.stderr, pattern,
-                         "diagnostic %r missing in: %s" % (pattern, result.stderr))
-        return result
+    def rejects(self, pattern, tool="pack_image"):
+        result = self.run_tool(tool)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stderr, pattern)
+        self.assertFalse(self.output.exists())
 
 
-class TestValidatorCLISuccess(unittest.TestCase):
+class TestValidatorCLISuccess(NativeCLI):
     def test_valid_map_passes_mapcheck(self):
-        with tempfile.TemporaryDirectory(prefix="kosval-") as tmp:
-            map_path = os.path.join(tmp, "ok.map")
-            open(map_path, "w").write(make_map())
-            result = subprocess.run(
-                [sys.executable, MAPCHECK, map_path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("mapcheck: OK", result.stdout)
+        result = self.run_tool("mapcheck")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mk2 OK", result.stdout)
 
     def test_valid_image_passes_packer(self):
-        with tempfile.TemporaryDirectory(prefix="kosval-") as tmp:
-            map_path = os.path.join(tmp, "ok.map")
-            ihx_path = os.path.join(tmp, "ok.ihx")
-            open(map_path, "w").write(make_map())
-            open(ihx_path, "w").write(valid_ihx())
-            open(os.path.join(tmp, "recovery.romfs"), "wb").write(
-                minimal_romfs())
-            result = subprocess.run(
-                [sys.executable, PACK_IMAGE, ihx_path, map_path, tmp],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("524288 bytes", result.stdout)
-            self.assertIn("romfs 16 bytes", result.stdout)
+        result = self.run_tool("pack_image")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), (BUILD / "konaos-mk2.bin").read_bytes())
+        self.assertIn("524288 bytes", result.stdout)
+        self.assertIn("ROM pages 08h-", result.stdout)
+
+    def test_default_packer_selects_native(self):
+        result = self.run_tool("pack_image", explicit_board=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.read_bytes(), (BUILD / "konaos-mk2.bin").read_bytes())
 
 
-class TestMapcheckRejections(ValidatorCLIBase):
-    def check(self, text, pattern):
-        self.write_map(text)
-        return self.assert_fails_with(
-            MAPCHECK, (self.map_path,), pattern)
-
-    def test_reset_copier_overlaps_vector(self):
-        self.check(make_map(areas={"_RESET0": (0x0000, 0x31)}),
-                   r"RST 30h")
-
-    def test_reset_end_reaches_vector(self):
-        self.check(make_map(symbols={"_reset_end": 0x0031}),
-                   r"exceeds the 0030h RST 30h reservation")
-
-    def test_vector_area_absent(self):
-        self.check(make_map(areas={"_PAGE_ZERO0": None}),
-                   r"no _PAGE_ZERO area")
-
-    def test_vector_wrong_address(self):
-        self.check(make_map(symbols={"_kos_rst30_vector": 0x0040,
-                                     "_kos_rst30_end": 0x0043}),
-                   r"expected 0030h")
-
-    def test_vector_wrong_size(self):
-        self.check(make_map(symbols={"_kos_rst30_end": 0x0035}),
-                   r"exactly 3")
-
-    def test_bank7_section_leaves_region(self):
-        self.check(make_map(areas={"_CODE": (0xBF00, 0x200)},
-                            symbols={"s__CODE": 0xBF00, "l__CODE": 0x200}),
-                   r"outside 2000h-5FFFh")
-
-    def test_bank7_section_in_forbidden_arena(self):
-        # The arena sits in the cold half between the cold code and the
-        # cold runtime data; a section that reaches into it is rejected as
-        # outside the fixed core.
-        self.check(make_map(areas={"_CODE": (0xA100, 0x100)},
-                            symbols={"s__CODE": 0xA100, "l__CODE": 0x100}),
-                   r"overlaps the driver arena|outside 2000h-5FFFh")
-
+class TestMapcheckRejections(NativeCLI):
     def test_common_section_leaves_region(self):
-        self.check(make_map(symbols={"s__COMMON": 0xDF00}),
-                   r"outside E000h-FCFFh")
+        self.symbol("s__COMMON", 0xDF00)
+        self.rejects("common code|outside the common region", "mapcheck")
+
+    def test_common_section_overlaps_reserved_memory(self):
+        self.symbol("s__COMMON_DATA", 0xEF00)
+        self.rejects("reserved common memory", "mapcheck")
 
     def test_common_section_overlaps_stack(self):
-        self.check(make_map(areas={"_COMMON_DATA": (0xE100, 0x1E10)}),
-                   r"overlaps the common stack")
+        self.symbol("l__COMMON", 0x900)
+        self.rejects("overlaps common data/stack", "mapcheck")
 
     def test_gate_not_in_common(self):
-        self.check(make_map(symbols={"kos_syscall_entry": 0x3000}),
-                   r"kos_syscall_entry .* not in the common region")
-
-    def test_dispatcher_not_in_bank7(self):
-        self.check(make_map(symbols={"kos_syscall_dispatch": 0xE100}),
-                   r"outside the fixed core 2000h-5FFFh")
-
-    def test_gate_stack_size_inconsistent(self):
-        self.check(make_map(symbols={"kos_gate_stack_top": 0xE14F}),
-                   r"gate stack is")
+        self.symbol("kos_syscall_entry", 0x3000)
+        self.rejects("kos_syscall_entry must lie in common code", "mapcheck")
 
     def test_mapping_path_outside_common(self):
-        self.check(make_map(symbols={"_platform_memctl_write": 0x3000}),
-                   r"_platform_memctl_write .* not in the common region")
+        for name in ("kos_dat_restore", "kos_dat_load_working", "kos_dat_enter",
+                     "kos_dat_gate_suspend", "kos_dat_gate_resume", "kos_view_entry", "kos_map_back"):
+            with self.subTest(name=name):
+                original = self.map
+                self.symbol(name, 0x3000)
+                self.rejects(name + " must lie in common code", "mapcheck")
+                self.map = original
 
-    def test_im2_page_misaligned(self):
-        self.check(make_map(symbols={"irq_vector_page": 0xFD01}),
-                   r"irq_vector_page .* expected FD00h")
+    def test_fixed_section_overlaps_reserved_stacks(self):
+        syms = ihx.parse_map_symbols(self.map)
+        self.symbol("l__DATA", syms["kos_driver_stack"] - syms["s__DATA"] + 1)
+        self.rejects("reserved driver/ISR stacks", "mapcheck")
+
+    def test_all_six_stack_pairs_are_required(self):
+        for name in ("kos_gate_stack", "kos_map_stack", "kos_driver_copy_stack",
+                     "kos_driver_stack", "irq_isr_stack", "irq_transition_stack"):
+            for suffix in ("", "_top"):
+                with self.subTest(name=name + suffix):
+                    original = self.map
+                    self.symbol(name + suffix)
+                    self.rejects(name + ".*complete stack pair", "mapcheck")
+                    self.map = original
+
+    def test_reversed_stack_pair_is_refused(self):
+        syms = ihx.parse_map_symbols(self.map)
+        self.symbol("kos_map_stack_top", syms["kos_map_stack"] - 1)
+        self.rejects("kos_map_stack stack has no positive byte extent", "mapcheck")
+
+    def test_all_stack_sizes_are_checked(self):
+        syms = ihx.parse_map_symbols(self.map)
+        for name in ("kos_gate_stack", "kos_map_stack", "kos_driver_copy_stack",
+                     "kos_driver_stack", "irq_isr_stack", "irq_transition_stack"):
+            with self.subTest(stack=name):
+                original = self.map
+                self.symbol(name + "_top", syms[name + "_top"] - 1)
+                self.rejects("stack.*(bytes|size)", "mapcheck")
+                self.map = original
+
+    def test_gate_stack_size_inconsistent(self):
+        syms = ihx.parse_map_symbols(self.map)
+        self.symbol("kos_gate_stack_top", syms["kos_gate_stack_top"] - 1)
+        self.rejects("stack|bytes", "mapcheck")
 
     def test_irq_transition_stack_wrong_size(self):
-        self.check(make_map(symbols={"irq_transition_stack_top": 0xFEF0}),
-                   r"irq_transition_stack_top")
+        syms = ihx.parse_map_symbols(self.map)
+        self.symbol("irq_transition_stack_top", syms["irq_transition_stack_top"] - 1)
+        self.rejects("stack|bytes", "mapcheck")
 
     def test_irq_isr_stack_wrong_size(self):
-        self.check(make_map(symbols={"irq_isr_stack": 0xDF10}),
-                   r"irq_isr_stack")
+        syms = ihx.parse_map_symbols(self.map)
+        self.symbol("irq_isr_stack", syms["irq_isr_stack"] + 1)
+        self.rejects("stack|bytes", "mapcheck")
 
 
-class TestPackerRejections(ValidatorCLIBase):
-    def check(self, ihx_text, map_text, pattern):
-        self.write_ihx(ihx_text)
-        self.write_map(map_text)
-        return self.assert_fails_with(
-            PACK_IMAGE, ("--production", self.ihx_path, self.map_path,
-                         self.tmp), pattern)
-
+class TestPackerRejections(NativeCLI):
     def test_out_of_region_byte(self):
-        self.check(insert_before_eof(valid_ihx(), ihx_record(0x0100, [0x00])),
-                   make_map(), r"out-of-region content")
+        self.byte(0xA000, 0)
+        self.rejects("logical page 5.*does not load")
 
     def test_bad_stub_target(self):
-        bad = valid_ihx().replace(ihx_record(0x0030, [0xC3, GATE & 0xFF, (GATE >> 8) & 0xFF]),
-                                  ihx_record(0x0030, [0xC3, 0x00, 0x20]))
-        self.check(bad, make_map(), r"RST 30h vector byte")
-
-    def test_conflicting_records(self):
-        dup = insert_before_eof(valid_ihx(), ihx_record(0xE000, [0xC8]))
-        self.check(dup, make_map(), r"conflicting content for E000h")
-
-    def test_bad_checksum(self):
-        bad = valid_ihx().replace(
-            ihx_record(0xE000, [0xC9]), ihx_record(0xE000, [0xC9])[:-2] + "00")
-        self.check(bad, make_map(), r"checksum mismatch")
-
-    def test_latch_write_in_bank7(self):
-        bad = valid_ihx().replace(ihx_record(0x2000, [0xC3, 0x30, 0x20]),
-                                  ihx_record(0x2000, [0xD3, 0x00, 0xC9]))
-        self.check(bad, make_map(), r"latch write OUT \(00h\),A")
-
-    def test_fixed_core_latch_write_needs_the_production_placement(self):
-        # The fixed-core rule is the production placement's invariant: the
-        # evaluation images keep their own placement and pass no flag
-        #.  The cold-half rule always holds.
-        bad = valid_ihx().replace(ihx_record(0x2000, [0xC3, 0x30, 0x20]),
-                                  ihx_record(0x2000, [0xD3, 0x00, 0xC9]))
-        self.write_ihx(bad)
-        self.write_map(make_map())
-        result = self.run_tool(PACK_IMAGE, self.ihx_path, self.map_path,
-                               self.tmp)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_latch_write_in_the_cold_half(self):
-        bad = insert_before_eof(
-            valid_ihx(), ihx_record(0x8100, [0xD3, 0x00, 0xC9]))
-        self.write_ihx(bad)
-        self.write_map(make_map())
-        result = self.run_tool(PACK_IMAGE, self.ihx_path, self.map_path,
-                               self.tmp)
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stderr, r"cold half")
-
-    def test_operand_bytes_are_not_latch_writes(self):
-        # `ld -45(ix),#0` encodes as DD 36 D3 00 and is the byte pattern
-        # the audit must not mistake for the latch write (the audit
-        # decodes instructions instead of scanning for the pair).
-        good = insert_before_eof(
-            valid_ihx(),
-            ihx_record(0x8100, [0xDD, 0x36, 0xD3, 0x00, 0xC9]))
-        self.write_ihx(good)
-        self.write_map(make_map())
-        result = self.run_tool(PACK_IMAGE, self.ihx_path, self.map_path,
-                               self.tmp)
-        self.assertNotRegex(result.stderr, r"latch write")
+        self.byte(0x31, ihx.parse_ihx(self.hex, top=0x20000)[0x31] ^ 1)
+        self.rejects("RST 30h vector byte")
 
     def test_vector_symbol_missing(self):
-        self.check(valid_ihx(), make_map(symbols={"_kos_rst30_vector": None}),
-                   r"expected 0030h")
+        self.symbol("_kos_rst30_vector")
+        self.rejects("_kos_rst30_vector")
+
+    def test_vector_wrong_address(self):
+        self.symbol("_kos_rst30_vector", 0x40)
+        self.rejects("expected 0030h")
+
+    def test_vector_wrong_size(self):
+        self.symbol("_kos_rst30_end", 0x35)
+        self.rejects("exactly 3 bytes")
+
+    def test_conflicting_records(self):
+        self.hex = self.hex.replace(":00000001FF", record(0, [0, 0], 4) + "\n" + record(0, [0]) + "\n:00000001FF")
+        self.rejects("conflicting content")
+
+    def test_bad_checksum(self):
+        line, rest = self.hex.split("\n", 1)
+        self.hex = line[:-2] + ("01" if line[-2:] == "00" else "00") + "\n" + rest
+        self.rejects("checksum mismatch")
+
+    def test_im2_page_misaligned(self):
+        self.symbol("irq_vector_page", 0xFD01)
+        self.rejects("irq_vector_page is not at FD00h")
 
     def test_broken_ff_guard(self):
-        bad = valid_ihx().replace(
-            ihx_record(0xFDFF, [IRQ_FF & 0xFF, IRQ_FF >> 8]),
-            ihx_record(0xFDFF, [(IRQ_FF + 1) & 0xFF, IRQ_FF >> 8]),
-        )
-        self.check(bad, make_map(), r"word_at\(FDFFh\)")
+        self.byte(0xFDFF, ihx.parse_ihx(self.hex, top=0x20000)[0xFDFF] ^ 1)
+        self.rejects(r"word_at\(FDFFh\)")
 
-    def test_bad_rom_access_stub_rejected(self):
-        good = ihx_record(0xEF00, [0xED, 0xB0, 0x08, 0xD3, 0x00,
-                                   0xC3, 0xF0, 0xE0])
-        bad = ihx_record(0xEF00, [0x00, 0xB0, 0x08, 0xD3, 0x00,
-                                  0xC3, 0xF0, 0xE0])
-        self.check(valid_ihx().replace(good, bad), make_map(),
-                   r"ROM-access stub byte 0")
+    def test_reset_vector_missing(self):
+        self.byte(0, None)
+        self.rejects("reset vector")
 
     def test_missing_recovery_romfs(self):
-        os.remove(os.path.join(self.tmp, "recovery.romfs"))
-        self.assert_fails_with(
-            PACK_IMAGE, (self.ihx_path, self.map_path, self.tmp),
-            r"recovery.romfs missing")
+        self.store = None
+        self.rejects("recovery.romfs")
 
     def test_oversized_recovery_romfs(self):
-        with open(os.path.join(self.tmp, "recovery.romfs"), "wb") as fh:
-            fh.write(minimal_romfs(0x10000) + b"\x00" * 0x48000)
-        self.assert_fails_with(
-            PACK_IMAGE, (self.ihx_path, self.map_path, self.tmp),
-            r"capacity")
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.store = bytes(0x48001)
+        self.rejects("capacity 294912")

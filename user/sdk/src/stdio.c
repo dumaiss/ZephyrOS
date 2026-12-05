@@ -1,20 +1,6 @@
-/* KonaOS klibc: the stream pool, `fopen`/`fclose` and the core calls.
- *
- * The pool is four streams with their 512-byte buffers, so a program's
- * stream memory is fixed and small: `fopen` returns NULL when all four
- * are open, which is the pool's exhaustion.  The three calls every other
- * member builds on live here:
- *
- *   kos_stream_refill  pull the next chunk into the read buffer (and,
- *                      when `fmeasure` asked for it, record the refill's
- *                      clock cost);
- *   kos_stream_push    write the buffered bytes out (a partial write
- *                      resumes from where the driver stopped);
- *   kos_stdio_flush_all  every open stream, for the exit hook.
- *
- * `fopen` is also what registers the exit hook: `exit` flushes open
- * streams through `kos_stream_flush`, and a program that never calls
- * `fopen` never links this member at all (libkos is an archive).
+/**
+ * stdio.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -23,10 +9,19 @@
 #include "kos_internal.h"
 #include "stdio_internal.h"
 
+/**
+ * stdio.c-owned four-slot program-lifetime FILE pool,each512-byte buffer;
+ * handle0free. fopen reserves/initializes and fclose clears even after error.
+ * FILE pointers are borrowed slot references and become invalid for caller use
+ * after close/reuse; no recursive/interrupt-safe state guarantee.
+ */
 struct kos_stream kos_streams[KOS_STREAM_MAX];
 
-/* The mode's open flags and access direction; 0 for an unparsable
- * mode. */
+/**
+ * Require nonempty readable mode and writable direction; accept r/w/a followed
+ * by any number of b bytes and NUL. Set read/write direction and flags,
+ * return0 for malformed suffix (including+). Does not open or allocate.
+ */
 static unsigned int stdio_mode(const char *mode, unsigned char *direction)
 {
 	unsigned int i = 1u;
@@ -55,17 +50,35 @@ static unsigned int stdio_mode(const char *mode, unsigned char *direction)
 	return mode[i] == '\0' ? flags : 0u;
 }
 
+/**
+ * Read512bytes into live stream buffer without advancing logical pos. Set ERR
+ * on negative, EOF/count0 on zero, otherwise publish count/next0. Optional
+ * timer measures even failed/EOF reads; failed first timestamp may cause end-0
+ * sample, sums/counters wrap. Caller consumes old buffer before refill.
+ *
+ * Implementation walkthrough:
+ * 1. Attempt starting timestamp; failed sample substitutes0, not disabled
+ * measurement.
+ * 2. Fill buffer then optionally record elapsed even for EOF/error;
+ * wrapping counters are observations.
+ * 3. Publish ERR or EOF/count0, otherwise valid count and next0; logical
+ * pos remains caller-owned.
+ */
 int kos_stream_refill(struct kos_stream *s)
 {
 	uint32_t start = 0u;
 	uint32_t end = 0u;
 	int result;
 
+	/* Phase 1 — Attempt starting timestamp; failed sample substitutes0,
+	 * not disabled measurement. */
 	if (s->timer != 0) {
 		if (timer_now(s->timer, &start) < 0) {
 			start = 0u;
 		}
 	}
+	/* Phase 2 — Fill buffer then optionally record elapsed even for
+	 * EOF/error; wrapping counters are observations. */
 	result = read((unsigned int)s->handle, s->buf, KOS_STREAM_BUF_SIZE);
 	if (s->timer != 0 && timer_now(s->timer, &end) == 0) {
 		uint32_t counts = end - start;
@@ -79,6 +92,8 @@ int kos_stream_refill(struct kos_stream *s)
 		s->refill_sum += counts;
 		++s->refill_count;
 	}
+	/* Phase 3 — Publish ERR or EOF/count0, otherwise valid count and
+	 * next0; logical pos remains caller-owned. */
 	if (result < 0) {
 		s->state |= KOS_STREAM_ERR;
 		return result;
@@ -94,6 +109,13 @@ int kos_stream_refill(struct kos_stream *s)
 	return result;
 }
 
+/**
+ * For DIRTY stream, repeatedly write from local done offset until complete,
+ * then clear count/DIRTY. On nonpositive result set ERR and return
+ * negative/EIO, retaining ORIGINAL full buffer/count/DIRTY despite prior
+ * writes; later retry can resend prefix. Require live stream and stable
+ * buffered bytes; no logical pos change.
+ */
 int kos_stream_push(struct kos_stream *s)
 {
 	unsigned int done = 0u;
@@ -118,6 +140,19 @@ int kos_stream_push(struct kos_stream *s)
 	return 0;
 }
 
+/**
+ *  Validate path/mode, accept r/w/a with repeated b suffix, find one
+ * of4free512-byte slots and open FILE.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Validate mode/path and select free slot before provider open.
+ * 2. Acquire provider handle and initialize slot only after successful bind.
+ * 3. For append seek END once; failed seek attempts close and frees local
+ * slot.
+ * 4. Publish exit hook only after successful preparation; caller receives live
+ * slot.
+ */
 FILE *fopen(const char *path, const char *mode)
 {
 	unsigned char direction = 0u;
@@ -125,6 +160,8 @@ FILE *fopen(const char *path, const char *mode)
 	unsigned int i;
 	struct kos_stream *s = (struct kos_stream *)0;
 
+	/* Phase 1 — Validate mode/path and select free slot before provider
+	 * open. */
 	if (path == (const char *)0 || mode == (const char *)0 ||
 	    mode[0] == '\0') {
 		return (FILE *)0;
@@ -143,6 +180,8 @@ FILE *fopen(const char *path, const char *mode)
 		return (FILE *)0;   /* the pool is exhausted */
 	}
 
+	/* Phase 2 — Acquire provider handle and initialize slot only after
+	 * successful bind. */
 	s->handle = open(path, (unsigned char)flags);
 	if (s->handle < 0) {
 		s->handle = 0;
@@ -158,6 +197,8 @@ FILE *fopen(const char *path, const char *mode)
 	s->refill_min = 0u;
 	s->refill_max = 0u;
 	s->refill_sum = 0u;
+	/* Phase 3 — For append seek END once; failed seek attempts close and
+	 * frees local slot. */
 	if (mode[0] == 'a') {
 		/* The write position is the end of the file. */
 		long end = seek((unsigned int)s->handle, 0L, KFS_SEEK_END);
@@ -169,18 +210,34 @@ FILE *fopen(const char *path, const char *mode)
 		}
 		s->pos = end;
 	}
+	/* Phase 4 — Publish exit hook only after successful preparation;
+	 * caller receives live slot. */
 	kos_stream_flush = kos_stdio_flush_all;
 	return (FILE *)s;
 }
 
+/**
+ *  Require live accessible stream else EINVAL.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Validate live pointer before flushing.
+ * 2. Attempt output, then close regardless of output error; preserve first
+ * push error.
+ * 3. Release local slot even when remote flush/close fails; reset borrowed
+ * state.
+ */
 int fclose(FILE *stream)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
 	int result;
 
+	/* Phase 1 — Validate live pointer before flushing. */
 	if (s == (struct kos_stream *)0) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2 — Attempt output, then close regardless of output error;
+	 * preserve first push error. */
 	result = kos_stream_push(s);
 	{
 		int closed = close((unsigned int)s->handle);
@@ -189,6 +246,8 @@ int fclose(FILE *stream)
 			result = closed;
 		}
 	}
+	/* Phase 3 — Release local slot even when remote flush/close fails;
+	 * reset borrowed state. */
 	s->handle = 0;
 	s->mode = 0u;
 	s->state = 0u;
@@ -200,6 +259,11 @@ int fclose(FILE *stream)
 	return result;
 }
 
+/**
+ * Exit hook: attempt push on every live stream, ignoring results. Console is
+ * flushed separately by kos_exit_flush; this helper does not close streams or
+ * prove delivery.
+ */
 void kos_stdio_flush_all(void)
 {
 	unsigned int i;

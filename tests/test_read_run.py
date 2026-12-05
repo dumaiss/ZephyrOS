@@ -1,7 +1,7 @@
 """File runs: IOC-FAT's FS2_READ_RUN read path on the production image.
 
 The firmware that adds FS2_READ_RUN (45h) offers it in CAPS (flag 1000h);
-IOC-FAT then fills its read-ahead ring with one command per run, one bulk
+IOC-FAT then fills a handle's read-ahead ring with one command per run, one bulk
 packet per block, instead of one FS2_READ per block.  The simulator's IOC
 peer models the command (`fs2_read_run=True`); without it the peer is the
 deployed firmware, which IOC-FAT reads block by block.
@@ -55,19 +55,19 @@ class RunSession(HwtestReplay):
 
 class TestRuns(RunSession):
 
-    def test_a_large_file_reads_in_runs_of_four_blocks(self):
+    def test_a_large_file_reads_in_runs_of_two_blocks(self):
         z = self.start_runs(read_run=True)
         peer = z.ioc_peer
         fresh = self.send_long(z, "cat /fs/TEXT.TXT", LINES[-1] + "\n/> ")
         # Every line arrived whole and in order.
         shown = [line for line in fresh.split("\n") if line[:3].isdigit()]
         self.assertEqual(shown, LINES)
-        # 33 blocks in runs of four, the last one short; at most the very
-        # first fill reads one block on its own (a ring the boot's own
-        # state change left reads only what is asked).
+        # 33 blocks in runs of two (the handle's ring), the last one
+        # short; at most the very first fill reads one block on its own (a
+        # ring the boot's own state change left reads only what is asked).
         self.assertLessEqual(peer.fs2_counts[READ], 1)
-        self.assertGreaterEqual(peer.fs2_counts[RUN], 8)
-        self.assertLessEqual(peer.fs2_counts[RUN], 9)
+        self.assertGreaterEqual(peer.fs2_counts[RUN], 16)
+        self.assertLessEqual(peer.fs2_counts[RUN], 17)
 
     def test_a_copy_reads_each_block_once(self):
         z = self.start_runs(read_run=True)
@@ -90,8 +90,8 @@ class TestRuns(RunSession):
         self.assertEqual(peer.fs2_counts[READ], 41)
 
     def test_an_error_packet_fails_the_read_and_the_link_recovers(self):
-        # Every run's third block is answered with the error packet.
-        z = self.start_runs(read_run=True, run_fault=("io", 3))
+        # Every run's second block is answered with the error packet.
+        z = self.start_runs(read_run=True, run_fault=("io", 2))
         fresh = self.send_long(z, "cat /fs/TEXT.TXT", "/> ")
         self.assertIn("cat: ", fresh)
         # The next command re-syncs the link and is served normally.

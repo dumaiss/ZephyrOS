@@ -1,17 +1,11 @@
-; -----------------------------------------------------------------------------
-; KOS_FASTCOPY: copy BC bytes from (HL) to (DE), ascending, as LDIR does.
-;
-; LDIR costs 21 T-states a byte because it repeats one instruction.  Here
-; the BC mod 16 remainder goes byte by byte, then the rest in runs of
-; sixteen LDIs with one JP PE (P/V is set while BC is not zero): 16.6
-; T-states a byte.  BC = 0 copies nothing (LDIR would copy 64 KiB).  On
-; exit HL and DE are past the copy and BC is 0, exactly as after LDIR;
-; A and F are clobbered.  Interruptible between any two instructions, like
-; LDIR.  No call and no stack use: it expands in place, so it can run on
-; a stack with no room for a return address.  The reusable labels
-; 9001$-9003$ must be unused in the expanding scope.
-; -----------------------------------------------------------------------------
 
+; Macro: KOS_FASTCOPY
+; Inline forward copy: BC=length, HL=source,DE=destination with visible valid
+; spans. Zero copies nothing; exit BC=0, HL/DE advanced. AF/BC/DE/HL
+; clobbered; IX/IY/alternates preserved. No CALL/PUSH or SP/IFF/DAT change;
+; not overlap-safe memmove. The macro contains29 instructions (literal loop
+; bodies); labels9001$..9003$ must be unused in expansion scope. P/V from
+; final LDI drives block repeat before any flag-changing instruction.
 	.macro	KOS_FASTCOPY
 	ld	a,b
 	or	c

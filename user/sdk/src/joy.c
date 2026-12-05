@@ -1,14 +1,6 @@
-/* KonaOS libkos: the game-controller client over the JOY driver.
- *
- * `/dev/input/joy/<pad>` (abi/kos/protocol.h, class KOS_CLASS_JOY).  Both
- * operations are descriptor-less.  joy_open asks KJOY_OP_INFO once for
- * the pad's port and keeps it, with the pad, in a table indexed by the
- * handle; joy_read (joy_read.asm) reads that port directly, which is the
- * every-frame path, and joy_read_call goes through the driver.  The
- * decoders are joy_decode.c.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * joy.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -24,9 +16,24 @@
 /* The name of pad 0; the last character is the pad's digit. */
 #define JOY_PATH "/dev/input/joy/0"
 
+/**
+ * Per-program16slot JOY cache indexed by actual handle/low4bits. Open
+ * publishes pad/port after INFO, close clears port before unbind. Port0 means
+ * unavailable; arbitrary integer aliases are not validated.
+ */
 uint8_t joy_port[JOY_HANDLE_SLOTS];
+/**
+ * Per-program16slot JOY cache indexed by actual handle/low4bits. Open
+ * publishes pad/port after INFO, close clears port before unbind. Port0 means
+ * unavailable; arbitrary integer aliases are not validated.
+ */
 static uint8_t joy_pad[JOY_HANDLE_SLOTS];
 
+/**
+ * Populate descriptor-free JOY request with pad in arg0 and operation,
+ * returning call result. Caller supplies writable request for reply; handle
+ * narrows to8bits.
+ */
 static int joy_call(int joy, uint8_t op, uint8_t pad,
 		    struct kos_ipc_request *req)
 {
@@ -41,6 +48,17 @@ static int joy_call(int joy, uint8_t op, uint8_t pad,
 	return call((unsigned char)joy, req);
 }
 
+/**
+ *  Accept one-digit pad0..9, bind its namespace name, validate JOY type/table
+ * range and INFO pad count, then cache port/pad and return owned handle.
+ * @see user/sdk/include/kos/joy.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Reject unnameable pad before bind.
+ * 2. Bind and check type/table extent before reading INFO.
+ * 3. Publish cached port/pad only after INFO confirms pad; all other paths
+ * attempt unbind.
+ */
 int joy_open(uint8_t pad)
 {
 	char path[sizeof(JOY_PATH)];
@@ -49,11 +67,13 @@ int joy_open(uint8_t pad)
 	int joy;
 	int result;
 
+	/* Phase 1 — Reject unnameable pad before bind. */
 	if (pad > 9u) {
 		return -KOS_ENOENT;
 	}
 	memcpy(path, JOY_PATH, sizeof(path));
 	path[sizeof(path) - 2u] = (char)('0' + pad);
+	/* Phase 2 — Bind and check type/table extent before reading INFO. */
 	joy = bind(path, 0u, &type);
 	if (joy < 0) {
 		return joy;
@@ -63,6 +83,8 @@ int joy_open(uint8_t pad)
 		result = joy_call(joy, KJOY_OP_INFO, 0u, &req);
 		if (result >= 0) {
 			result = -KOS_EINVAL;
+			/* Phase 3 — Publish cached port/pad only after INFO
+			 * confirms pad; all other paths attempt unbind. */
 			if (pad < req.frame.payload[KJOY_INFO_COUNT]) {
 				joy_port[joy] =
 				    req.frame.payload[KJOY_INFO_PORTS + pad];
@@ -75,12 +97,21 @@ int joy_open(uint8_t pad)
 	return result;
 }
 
+/**
+ *  Clear cached port at joy&15 BEFORE unbind and return unbind result.
+ * @see user/sdk/include/kos/joy.h for caller contract.
+ */
 int joy_close(int joy)
 {
 	joy_port[joy & (int)(JOY_HANDLE_SLOTS - 1u)] = 0u;
 	return unbind((unsigned char)joy);
 }
 
+/**
+ *  Reject null raw, otherwise send cached joy_pad[joy&15] to READ and write
+ * raw only after nonnegative result.
+ * @see user/sdk/include/kos/joy.h for caller contract.
+ */
 int joy_read_call(int joy, uint8_t *raw)
 {
 	struct kos_ipc_request req;

@@ -108,12 +108,18 @@ YJK_RUN = 4
 
 
 def require_pillow():
+    """Return None when Pillow is available, otherwise raise SystemExit with guidance."""
     if Image is None:
         raise SystemExit("kimg: Pillow is required (pip install Pillow)")
 
 
 def _fit(image, size, resample="nearest"):
-    """Center-crop to the target aspect ratio, then scale exactly."""
+    """Return an aspect-preserving center crop resized to size=(width,height).
+
+    Borrowed Pillow image is returned unchanged when already exact-size; otherwise
+    return a derived image without closing the caller's image. resample selects
+    nearest/box/lanczos, default nearest. Positive geometry/filter names are
+    caller-validated; division/KeyError/Pillow errors propagate. No file writes."""
     target_width, target_height = size
     source_width, source_height = image.size
     if image.size == size:
@@ -138,6 +144,11 @@ def _fit(image, size, resample="nearest"):
 
 
 def _pack_g6(rgb, size):
+    """Return (RGB888 palette,packed_bytes) from a borrowed RGB Pillow image.
+
+    Quantize 16 colors with median cut/no dither, then pack adjacent indices
+    high nibble first. size is unused; caller guarantees even pixel count.
+    No input mutation/file writes; odd count can raise IndexError."""
     quantized = rgb.quantize(16, method=Image.Quantize.MEDIANCUT,
                              dither=Image.Dither.NONE).convert("P")
     palette = quantized.getpalette()[: 16 * 3]
@@ -149,6 +160,10 @@ def _pack_g6(rgb, size):
 
 
 def _pack_g7(rgb, size):
+    """Return (empty_palette,GRB332_bytes) for a borrowed RGB Pillow image.
+
+    Green occupies bits 7..5, red 4..2, blue 1..0; channels truncate high bits.
+    size is unused. Input must provide RGB triples; no file writes/mutation."""
     payload = bytearray()
     raw = rgb.tobytes()
     for offset in range(0, len(raw), 3):
@@ -158,15 +173,28 @@ def _pack_g7(rgb, size):
 
 
 def yjk_decode(y, j, k):
-    """The V9958's YJK to 5-bit RGB, clamped (J and K signed)."""
+    """Return clamped RGB555 tuple for integer luminance y and signed j,k.
+
+    Compute R=Y+J, G=Y+K, B=floor((5Y-2J-K)/4), each clamped 0..31.
+    Inputs are not range-checked; no external state is changed."""
     def clamp(value):
+        """Return value saturated to the 0..31 channel interval."""
         return 0 if value < 0 else 31 if value > 31 else value
     return (clamp(y + j), clamp(y + k), clamp((5 * y - 2 * j - k) // 4))
 
 
 def _yjk_run(pixels, even=False):
-    """Four 5-bit (r, g, b) pixels -> their four YJK bytes (`even`: the
-    YAE luminance, even Y only, so bit 3 - A - stays clear)."""
+    """Return fast YJK bytearray for four borrowed RGB555 pixel triples.
+
+    even defaults false; true limits Y to even values so YAE's A bit stays
+    clear. Caller supplies four valid 0..31 pixels. Shared signed chroma clamps
+    to -32..31. Empty pixels divide by zero; arbitrary lengths are not validated.
+    Algorithm:
+        Estimate shared J/K from mean color, then derive low-three-bit packing
+        fragments. For each pixel search luminance within four of its estimate,
+        retaining first minimum squared decoded error. Combine Y and chroma bits
+        in K-low/K-high/J-low/J-high order. Local output only; no cleanup/files."""
+    # Phase 1: Derive bounded shared chroma from the group's mean color.
     count = len(pixels)
     r = sum(p[0] for p in pixels) / count
     g = sum(p[1] for p in pixels) / count
@@ -176,6 +204,7 @@ def _yjk_run(pixels, even=False):
     k = max(-32, min(31, round(g - y)))
     lows = (k & 7, (k >> 3) & 7, j & 7, (j >> 3) & 7)
     out = bytearray()
+    # Phase 2: Search local luminance independently, preserving first-minimum ties.
     for (pr, pg, pb), low in zip(pixels, lows):
         start = round(pb / 2 + pr / 4 + pg / 8)
         best = None
@@ -186,6 +215,7 @@ def _yjk_run(pixels, even=False):
             error = (dr - pr) ** 2 + (dg - pg) ** 2 + (db - pb) ** 2
             if best is None or error < best[0]:
                 best = (error, candidate)
+        # Phase 3: Combine chosen luminance with this pixel's chroma fragment.
         out.append((best[1] << 3) | low)
     return out
 
@@ -194,6 +224,10 @@ def _yjk_run(pixels, even=False):
 # is pinned independently in tests/test_kimg.py (also for negative values).
 @lru_cache(maxsize=4096)
 def _yjk_decoded_ramp(j, k):
+    """Return cached immutable 32-entry RGB555 ramp for borrowed signed j,k.
+
+    The bounded LRU cache retains at most 4096 key/results; yjk_decode defines
+    clamping and floor rounding. No input mutation or file effects."""
     return tuple(yjk_decode(y, j, k) for y in range(32))
 
 
@@ -202,8 +236,11 @@ _SQUARED_DIFFS = tuple(tuple((a - b) ** 2 for b in range(32))
 
 
 def _yjk_best_y(pixel, ramp, step=1):
-    """Exhaustive luminance search, preferring the lowest Y on a tie
-    (`step` 2: the even Y of YAE)."""
+    """Return (best_y,squared_error) for one RGB555 pixel and 32-entry ramp.
+
+    step defaults 1; use 2 for even Y. Search ascending Y, retaining lowest tie
+    and stopping on zero error. pixel channels must index 0..31 difference tables;
+    step must be positive for intended behavior (zero raises ValueError). No mutation."""
     red, green, blue = (_SQUARED_DIFFS[c] for c in pixel)
     best_error = 3 * 31 * 31 + 1
     best_y = 0
@@ -219,17 +256,18 @@ def _yjk_best_y(pixel, ramp, step=1):
 
 @lru_cache(maxsize=4096)
 def _yjk_optimized_group(pixels, step=1):
-    """Search a four-pixel RGB555 group; cache immutable results, bounded.
+    """Return cached optimized YJK bytes for an immutable four-pixel RGB555 tuple.
 
-    The initial chroma is the average of the per-pixel estimates. This is
-    algebraically the fast encoder's chroma on the *same RGB555 input*, so
-    its J/K is always in the candidate set. Searching every Y at that pair
-    ensures error cannot exceed fast on identical RGB555, even though the
-    two RGB888 conversion paths quantize their input differently.
-
-    Visit J, then K, in ascending order; retain the first minimum. Together
-    with ascending Y this defines deterministic lexicographic tie-breaking.
-    """
+    step is 1 or 2 for ordinary/even luminance. Caller supplies four 0..31 RGB
+    triples and hashable inputs; no validation. Cache retains at most 4096 results.
+    Algorithm:
+        Estimate initial shared chroma from all four pixels. Visit bounded +/-3
+        J then K candidates in ascending order; search all allowed Y at each pair.
+        Abandon a candidate once partial error cannot beat the current best.
+        Keep first minimum and pack K-low/K-high/J-low/J-high fragments. Initial
+        pair remains a candidate, bounding error versus fast on identical RGB555
+        inputs, not versus differently quantized RGB888 conversions. No file effects."""
+    # Phase 1: Seed the candidate neighborhood with mean estimated chroma.
     estimates = tuple(b / 2 + r / 4 + g / 8 for r, g, b in pixels)
     initial_j = max(-32, min(31, round(sum(p[0] - y for p, y in
                                          zip(pixels, estimates)) / 4)))
@@ -237,6 +275,7 @@ def _yjk_optimized_group(pixels, step=1):
                                          zip(pixels, estimates)) / 4)))
     best_error = 4 * 3 * 31 * 31 + 1
     best = None
+    # Phase 2: Search ordered chroma pairs, pruning candidates that cannot win.
     for j in range(max(-32, initial_j - 3), min(31, initial_j + 3) + 1):
         for k in range(max(-32, initial_k - 3), min(31, initial_k + 3) + 1):
             ramp = _yjk_decoded_ramp(j, k)
@@ -250,17 +289,27 @@ def _yjk_optimized_group(pixels, step=1):
             if error < best_error:
                 best_error = error
                 best = (j, k, luminances)
+    # Phase 3: Pack the first best pair and per-pixel luminance deterministically.
     j, k, luminances = best
     lows = (k & 7, (k >> 3) & 7, j & 7, (j >> 3) & 7)
     return bytes((y << 3) | low for y, low in zip(luminances, lows))
 
 
 def _yjk_run_optimized(pixels, even=False):
-    """Accept the same RGB555 group API as the fast encoder."""
+    """Return optimized bytes for borrowed four-pixel RGB555 iterable.
+
+    Convert pixels to tuple for the cache and select step 2 if even, otherwise 1;
+    validation and cache semantics belong to _yjk_optimized_group."""
     return _yjk_optimized_group(tuple(pixels), 2 if even else 1)
 
 
 def _pack_yjk(rgb, size, quality="fast", even=False):
+    """Return (empty_palette,payload_bytes) for RGB image of size=(width,height).
+
+    quality optimized rounds RGB888 to RGB555 and searches chroma/Y; other values
+    use fast truncation. even selects YAE-safe luminance. Caller supplies positive
+    geometry with width divisible by four and matching RGB bytes. Traverse rows
+    then four-pixel groups; no input mutation or file writes, but LRU caches update."""
     width, height = size
     raw = rgb.tobytes()
     payload = bytearray()
@@ -288,6 +337,9 @@ def _pack_yjk(rgb, size, quality="fast", even=False):
 
 
 def _pack_yae(rgb, size, quality="fast"):
+    """Return _pack_yjk output with even Y so all picture A bits remain clear.
+
+    rgb/size/quality follow _pack_yjk; no palette pixels or override are generated."""
     return _pack_yjk(rgb, size, quality, even=True)
 
 
@@ -296,6 +348,12 @@ PACKERS = {"g6": _pack_g6, "g7": _pack_g7, "yjk": _pack_yjk,
 
 
 def _write_image(output, mode_value, width, height, palette, payload):
+    """Write a 16-byte KIMG header, palette and payload to output; return None.
+
+    mode_value/width/height are wire values, palette is RGB byte sequence, payload
+    is bytes. Palette count uses len/3; caller validates geometry/length. Header
+    u16 dimensions/u32 payload size are little-endian. I/O/packing errors propagate;
+    write truncates and can leave partial output. No parent creation or rollback."""
     header = (MAGIC + bytes([VERSION, mode_value, FLAGS, len(palette) // 3])
               + struct.pack("<HH", width, height)
               + struct.pack("<I", len(payload)))
@@ -306,6 +364,26 @@ def _write_image(output, mode_value, width, height, palette, payload):
 def convert(source, output, mode, size=None, *, resample="nearest",
             sharpen=False, sharpen_radius=0.8, sharpen_percent=120,
             sharpen_threshold=2, yjk_quality="fast"):
+    """Read source through Pillow, convert pixels and write output KIMG; return None.
+
+    Args:
+        source: Pillow-readable image path.
+        output: Destination file, overwritten after conversion.
+        mode: g6,g7,yjk,yae key.
+        size: Optional positive (width,height); default mode screen dimensions.
+        resample: nearest(default),box,lanczos for center crop/resize.
+        sharpen: Apply unsharp mask after fitting, default false.
+        sharpen_radius: Finite nonnegative radius, default 0.8.
+        sharpen_percent: Nonnegative amount, default 120.
+        sharpen_threshold: Integer channel threshold 0..255, default 2.
+        yjk_quality: fast(default) or optimized shared chroma/luminance search.
+
+    Require even G6 width/four-pixel grouped width, but this conversion path does
+    not impose screen upper bounds (read_kimg/pack do). SystemExit rejects options
+    or missing Pillow; unknown mode KeyError and Pillow/I/O/struct errors propagate.
+    Source context closes before sharpening/encoding. Output publication is non-atomic
+    and caches may change; no filesystem rollback. Defaults and all CLI literals stay
+    unchanged. See docs/gfx-sdk.md for target upload/lifetime rules."""
     require_pillow()
     if resample not in ("nearest", "box", "lanczos"):
         raise SystemExit("kimg: unknown resampling filter %s" % resample)
@@ -336,12 +414,14 @@ def convert(source, output, mode, size=None, *, resample="nearest",
 
 
 def pack(source, output, mode, size=None, palette_source=None):
-    """Wrap native pixels in KIMG v1 without interpreting their colours.
+    """Wrap native source pixels unchanged in KIMG v1; return None.
 
-    Geometry follows PView's supported screen bounds and packing alignment.
-    Validate all inputs before opening the output, including exact lengths:
-    this prevents quietly treating a file header or trailing palette as pixels.
-    """
+    mode is g6/g7/yjk/yae; optional size defaults screen dimensions and must fit
+    them with even G6/four-pixel grouped width. Optional palette_source is 1..16
+    RGB888 triples only for G6/YAE; absent means no override. Read exact native
+    payload length, with no BSAVE header/padding conversion. SystemExit rejects
+    shape/options; I/O errors propagate. All input checks precede output opening;
+    write errors can still leave truncated/partial output. No directory creation."""
     mode_value, screen_width, screen_height = MODES[mode]
     width, height = size if size is not None else (screen_width, screen_height)
     if not (0 < width <= screen_width and 0 < height <= screen_height) or \
@@ -379,18 +459,22 @@ CONSOLE_PALETTE = bytes((
 
 
 def _dac3(value):
-    """A 3-bit V9958 level as 8-bit RGB."""
+    """Expand caller-supplied 3-bit level to 8-bit RGB by bit replication."""
     return (value << 5) | (value << 2) | (value >> 1)
 
 
 def _dac5(value):
-    """A 5-bit YJK level as 8-bit RGB."""
+    """Expand caller-supplied 5-bit level to 8-bit RGB by bit replication."""
     return (value << 3) | (value >> 2)
 
 
 def read_kimg(path):
-    """Parse and validate a KIMG v1 file: (mode name, width, height,
-    palette bytes, payload bytes)."""
+    """Read path and return (mode,width,height,palette_bytes,payload_bytes).
+
+    Validate 16-byte identity/header, known mode, screen-bounded aligned geometry,
+    allowed <=16 palette entries and exact payload/file lengths. Header numeric
+    fields are little-endian. SystemExit rejects bad input; OSError propagates.
+    No color decoding/output writes; returned byte slices are immutable and new."""
     with open(path, "rb") as handle:
         data = handle.read()
     if len(data) < 16:
@@ -424,8 +508,17 @@ def read_kimg(path):
 
 
 def decode(path):
-    """The picture as the V9958 shows it: (mode, width, height, a row-major
-    list of 8-bit (r, g, b))."""
+    """Read KIMG path and return (mode,width,height,row_major_RGB888_pixels).
+
+    Propagate read_kimg's SystemExit/I/O failures. Fill unspecified palette slots
+    from console defaults; convert file palette to 3-bit DAC levels.
+    Algorithm:
+        Validate file and establish palette before interpreting packed pixels.
+        Decode G6 high/low nibbles or fixed G7 GRB332, expanding blue via 0,2,4,7.
+        For grouped YJK/YAE, recover signed shared J/K per four pixels; choose
+        palette pixels when YAE A is set, otherwise expand appropriate ramp Y.
+        Input files remain untouched; only local pixels and bounded ramp cache change."""
+    # Phase 1: Validate bytes and establish console/file palette DAC colors.
     mode, width, height, palette, payload = read_kimg(path)
     pixels = []
     levels = [(CONSOLE_PALETTE[i * 2] >> 4, CONSOLE_PALETTE[i * 2 + 1],
@@ -434,6 +527,7 @@ def decode(path):
         r, g, b = palette[i * 3:i * 3 + 3]
         levels[i] = (r >> 5, g >> 5, b >> 5)
     colours = [tuple(_dac3(c) for c in level) for level in levels]
+    # Phase 2: Interpret the selected native packing without resampling pixels.
     if mode == "g6":
         for byte in payload:
             pixels.append(colours[byte >> 4])
@@ -445,7 +539,9 @@ def decode(path):
         pixels = [colours[byte] for byte in payload]
     else:
         def signed6(value):
+            """Interpret a caller-supplied six-bit value as signed -32..31."""
             return value - 64 if value & 0x20 else value
+        # Grouped path: reconstruct shared signed chroma before selecting Y/A pixels.
         for run in range(0, len(payload), YJK_RUN):
             quad = payload[run:run + YJK_RUN]
             k = signed6((quad[0] & 7) | ((quad[1] & 7) << 3))
@@ -463,7 +559,12 @@ def decode(path):
 
 
 def preview(source, output, display=False):
-    """Render a KIMG file to PNG as the hardware shows it."""
+    """Decode source KIMG and save output PNG; return rendered (width,height).
+
+    display defaults false; true doubles height and doubles width except G6,
+    using nearest-neighbor display proportions. Require Pillow or SystemExit;
+    source validation/Pillow/I/O errors propagate. PNG writes may be partial;
+    no directory creation or rollback. No target hardware is exercised."""
     require_pillow()
     mode, width, height, pixels = decode(source)
     image = Image.new("RGB", (width, height))
@@ -477,6 +578,11 @@ def preview(source, output, display=False):
 
 
 def _info(path):
+    """Print path's decoded header summary; return None after magic check.
+
+    Read at least 16 bytes or SystemExit. Summary prints before bad-magic refusal;
+    version/mode/geometry/payload length are not validated here. OSError propagates.
+    No output file is written."""
     with open(path, "rb") as handle:
         data = handle.read()
     if len(data) < 16:
@@ -493,6 +599,18 @@ def _info(path):
 
 
 def main(argv):
+    """Run convert/pack/preview/info for argv excluding program name; return 0.
+
+    Argparse exits 2 on usage; malformed size/options raise SystemExit. Pack/
+    preview OSError becomes a concise SystemExit diagnostic; convert/info I/O
+    errors propagate. Commands print summaries and may overwrite destination
+    files as their contracts state.
+    Algorithm:
+        Define command-specific options, parse arguments and normalize WxH only
+        for pixel-producing commands. Dispatch conversion/wrapping or preview
+        before printing success; info prints its own header. Error handling is
+        command-specific, with no shared rollback of written output."""
+    # Phase 1: Parse command-specific options while preserving runtime help text.
     parser = argparse.ArgumentParser(prog="kimg.py",
                                      description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -537,6 +655,7 @@ def main(argv):
     info_parser = sub.add_parser("info")
     info_parser.add_argument("file")
     args = parser.parse_args(argv)
+    # Phase 2: Normalize geometry only for conversion/native wrapping.
     if args.command in ("convert", "pack"):
         size = None
         if args.size is not None:
@@ -560,6 +679,7 @@ def main(argv):
                 raise SystemExit("kimg: %s" % error) from None
         print("kimg: %s -> %s (%s)" % (args.source, args.output,
                                        args.mode))
+    # Phase 3: Decode preview or inspect header, with command-specific error handling.
     elif args.command == "preview":
         try:
             width, height = preview(args.file, args.output, args.display)

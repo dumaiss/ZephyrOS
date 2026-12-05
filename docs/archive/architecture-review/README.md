@@ -1,0 +1,27 @@
+# Temporary owner review copies
+
+These originals are held for repository owner review before disposal. They do not describe the supported system. The [manifest](manifest.json) records each original path, SHA-256 and replacement. Current guidance starts at the [architecture](../../architecture.md).
+
+- [docs/CSM-Language.md](CSM-Language.md) → [current reference](../../CSM-Language.md)
+- [docs/LESSONS-LEARNED.md](LESSONS-LEARNED.md) → [current reference](../../LESSONS-LEARNED.md)
+- [docs/ZTR-Format.md](ZTR-Format.md) → [current reference](../../ZTR-Format.md)
+- [docs/abi.md](abi.md) → [current reference](../../abi.md)
+- [docs/alteration-guide-outline.md](alteration-guide-outline.md) → [current reference](../../alteration-guide-outline.md)
+- [docs/architecture.md](architecture.md) → [current reference](../../architecture.md)
+- [docs/boot.md](boot.md) → [current reference](../../boot.md)
+- [docs/devices.md](devices.md) → [current reference](../../devices.md)
+- [docs/exe-format.md](exe-format.md) → [current reference](../../exe-format.md)
+- [docs/filesystem.md](filesystem.md) → [current reference](../../filesystem.md)
+- [docs/gfx-sdk.md](gfx-sdk.md) → [current reference](../../gfx-sdk.md)
+- [docs/konaos-tui-sdk-architecture.md](konaos-tui-sdk-architecture.md) → [current reference](../../konaos-tui-sdk-architecture.md)
+- [docs/kres-sdk-design.md](kres-sdk-design.md) → [current reference](../../kres-sdk-design.md)
+- [docs/memory.md](memory.md) → [current reference](../../memory.md)
+- [docs/module-format.md](module-format.md) → [current reference](../../module-format.md)
+- [docs/monitor.md](monitor.md) → [current reference](../../monitor.md)
+- [docs/personalities.md](personalities.md) → [current reference](../../personalities.md)
+- [docs/romfs-format.md](romfs-format.md) → [current reference](../../romfs-format.md)
+- [docs/sdk.md](sdk.md) → [current reference](../../sdk.md)
+- [docs/snd-sdk.md](snd-sdk.md) → [current reference](../../snd-sdk.md)
+- [docs/sntrack-ui.md](sntrack-ui.md) → [current reference](../../sntrack-ui.md)
+- [docs/tui.md](tui.md) → [current reference](../../tui.md)
+- [docs/vfs.md](vfs.md) → [current reference](../../vfs.md)

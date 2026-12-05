@@ -1,8 +1,7 @@
 # DonkeyKongKos: native V9958 re-host of the 16 KiB ColecoVision cartridge.
 # Replacing the packaged SDK automatically refreshes the private copy.
 
-KOS_SDK_ARCHIVE ?= ../../build/kos-sdk-0.2.0.tar.gz
-KOS_SDK_ROOT ?= build/kos-sdk-0.2.0
+include ../sdk.mk
 KOS_SDK_HASH := $(shell sha256sum "$(KOS_SDK_ARCHIVE)" 2>/dev/null | cut -c1-64)
 KOS_SDK_STORED_HASH := $(shell sed -n '1p' build/.kos-sdk-sha256 2>/dev/null)
 KOS_SDK_READY := $(and $(wildcard $(KOS_SDK_ROOT)/mk/kos.mk),$(filter $(KOS_SDK_HASH),$(KOS_SDK_STORED_HASH)))
@@ -37,7 +36,8 @@ include $(KOS_SDK_ROOT)/mk/kos.mk
 
 # CODEBASE leaves 015Dh-1FFFh free for the run-time copy of OS-7.  The SDK
 # gate data remains at 0100h-015Ch; the native code and libkos start at 2000h.
-$(eval $(call exe_program,dkkos,.,main.c native.asm,STACK=1024,CODEBASE=0x2000,INCLUDES=$(KOS_SDK_ROOT)/include/kos))
+# On Zephyr-80 Mk2 the cartridge's 8000h-BFFFh is the data zone `cart`.
+$(eval $(call exe_program,dkkos,.,main.c native.asm,STACK=1024,CODEBASE=0x2000,INCLUDES=$(KOS_SDK_ROOT)/include/kos,ZONES=cart=4+2))
 
 .PHONY: all clean test
 .DEFAULT_GOAL := all

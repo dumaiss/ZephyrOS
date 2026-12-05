@@ -5,11 +5,10 @@ The asset is KOS_RFST_CROSSPAGE_SIZE (0xC040) bytes:
 
     byte i = ((i & 0xFF) ^ ((i >> 8) & 0xFF)) & 0xFF
 
-Packed into the subsystem acceptance ROMFS it fills the first recovery
-window and crosses the 48-KiB window boundary, so a bounded romfs_read()
-inside the asset exercises the page transition.
-tests/target/romfs/romfs_test.c verifies the same formula on target;
-tests/target/include/romfs_selftest.h pins the size.
+Packed into the test ROMFS it crosses multiple 8-KiB windows, so a
+bounded romfs_read() exercises page transitions. tests/test_romfs_sim.py
+checks the bytes read by the target. tests/target/include/romfs_selftest.h
+pins the size.
 """
 
 import sys

@@ -7,17 +7,28 @@
 
 #include "kres_internal.h"
 
-/* Open the backing file and validate the header.  A writable open
- * loads the active catalog into the catalog store; a read-only open
- * reads the catalog one record at a time on demand.
- * KRES_OPEN_CREATE makes a missing file an empty mutable container
- * (through the mutation member, so read-only programs do not link it). */
+/**
+ * Validate install/flags and reset caller descriptor, open without CREATE
+ * first, optionally create on ENOENT, then parse header and load writable
+ * catalog. Sealed WRITE opens remain read-only. Failure attempts close and
+ * clears opened, with cleanup status ignored; this is not the full verify
+ * pass.
+ *
+ * Implementation walkthrough:
+ * 1. Validate installation and flags, then initialize caller descriptor.
+ * 2. Probe existing path without CREATE; invoke mutation hook only on
+ * reported miss.
+ * 3. Acquire size/header facts and validate active catalog presence.
+ * 4. Load a working catalog only for a mutable WRITE open.
+ * 5. Attempt close on setup failure and invalidate local opened state.
+ */
 int kres_open(kres_container *c, const char *path, unsigned int flags)
 {
 	uint32_t size;
 	uint16_t start;
 	int result;
 
+	/* Phase 1 — Validate installation and flags, then initialize caller descriptor. */
 	if (c == (kres_container *)0 || kres_io == (const struct kres_io *)0 ||
 	    (flags & KRES_OPEN_READ) == 0u ||
 	    ((flags & KRES_OPEN_WRITE) != 0u &&
@@ -33,6 +44,7 @@ int kres_open(kres_container *c, const char *path, unsigned int flags)
 	 * missing file itself and return a zero-length file the header
 	 * check rejects.  Probe without it; only a reported miss goes
 	 * through the mutation member's create-on-missing. */
+	/* Phase 2 — Probe existing path without CREATE; invoke mutation hook only on reported miss. */
 	result = kres_io->open(c, path, flags & ~KRES_OPEN_CREATE);
 	if (result == -KOS_ENOENT && (flags & KRES_OPEN_CREATE) != 0u &&
 	    kres_create_hook != (int (*)(const char *))0) {
@@ -45,6 +57,7 @@ int kres_open(kres_container *c, const char *path, unsigned int flags)
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 3 — Acquire size/header facts and validate active catalog presence. */
 	c->opened = 1u;
 	result = kres_io->size(c->io_ctx, &size);
 	if (result < 0) {
@@ -71,6 +84,7 @@ int kres_open(kres_container *c, const char *path, unsigned int flags)
 		result = -KRES_E_BAD;
 		goto fail;
 	}
+	/* Phase 4 — Load a working catalog only for a mutable WRITE open. */
 	if (c->sealed == 0u && (flags & KRES_OPEN_WRITE) != 0u) {
 		result = kres_cache->load(c, start, c->resource_count);
 		if (result < 0) {
@@ -79,39 +93,62 @@ int kres_open(kres_container *c, const char *path, unsigned int flags)
 		c->writable = 1u;
 	}
 	return 0;
+	/* Phase 5 — Attempt close on setup failure and invalidate local opened state. */
 fail:
 	(void)kres_io->close(c->io_ctx);
 	c->opened = 0u;
 	return result;
 }
 
+/**
+ * Flush writable state, attempt backing close and release its catalog
+ * store, drop caches and clear opened regardless of errors. First
+ * flush/close error is returned; release and secondary close failures are
+ * ignored. Borrowed resource/load/iterator descriptors become unusable.
+ *
+ * Implementation walkthrough:
+ * 1. Validate the borrowed open descriptor.
+ * 2. Attempt pending mutation flush before closing backing storage.
+ * 3. Close regardless of flush outcome, preserving the first failure.
+ * 4. Release catalog store and invalidate borrowed cache/container state.
+ */
 int kres_close(kres_container *c)
 {
 	int result;
 
+	/* Phase 1 — Validate the borrowed open descriptor. */
 	if (c == (kres_container *)0 || c->opened == 0u) {
 		return -KOS_EINVAL;
 	}
 	result = 0;
+	/* Phase 2 — Attempt pending mutation flush before closing backing storage. */
 	if (c->writable != 0u &&
 	    kres_flush_hook != (int (*)(kres_container *))0) {
 		result = kres_flush_hook(c);
 	}
+	/* Phase 3 — Close regardless of flush outcome, preserving the first failure. */
 	if (result == 0) {
 		result = kres_io->close(c->io_ctx);
 	} else {
 		(void)kres_io->close(c->io_ctx);
 	}
+	/* Phase 4 — Release catalog store and invalidate borrowed cache/container state. */
 	if (c->writable != 0u) {
 		(void)kres_cache->release(c);
 	}
 	kres_record_cache_drop(c);
+	c->catalog_span = (const struct kres_span *)0;
 	c->opened = 0u;
 	return result;
 }
 
-/* --- resources --------------------------------------------------------- */
 
+/**
+ * Copy catalog extent metadata into a zeroed caller resource, inheriting
+ * container writability regardless of get flags. Caller provides writable r
+ * and valid index; errors leave r untouched until entry acquisition
+ * succeeds.
+ */
 int resource_fill(kres_container *c, uint16_t index, kres_resource *r)
 {
 	uint8_t entry[KRES_ENTRY_SIZE];
@@ -132,6 +169,12 @@ int resource_fill(kres_container *c, uint16_t index, kres_resource *r)
 	return 0;
 }
 
+/**
+ * Validate open container/output/name and WRITE permission, find name and
+ * fill a logical descriptor. Lookup errors collapse to ENOENT through
+ * kres_find; no file handle is duplicated. Read flags do not revoke
+ * inherited container writability.
+ */
 int kres_get(kres_container *c, const char *name, kres_resource *r,
 	     unsigned int flags)
 {
@@ -156,12 +199,12 @@ int kres_get(kres_container *c, const char *name, kres_resource *r,
 	return resource_fill(c, index, r);
 }
 
-/* --- the catalog -------------------------------------------------------- *
- *
- * kres_stat is one binary search; the iterator walks the entries in
- * name order, eight to a catalog record, so a read-only walk reads
- * each record once. */
 
+/**
+ * Find a named entry and copy its metadata into caller storage. Invalid
+ * inputs return EINVAL, lookup miss/error becomes ENOENT, and a later
+ * entry-access failure becomes EIO.
+ */
 int kres_stat(kres_container *c, const char *name, struct kres_info *out)
 {
 	uint16_t name_length;
@@ -191,6 +234,11 @@ int kres_stat(kres_container *c, const char *name, struct kres_info *out)
 	return 0;
 }
 
+/**
+ * Initialize a borrowed open-container iterator at entry zero. Catalog
+ * mutation during enumeration is caller-controlled; there is no snapshot or
+ * epoch pin.
+ */
 int kres_iter_begin(kres_container *c, struct kres_iter *it)
 {
 	if (c == (kres_container *)0 || c->opened == 0u ||
@@ -202,6 +250,11 @@ int kres_iter_begin(kres_container *c, struct kres_iter *it)
 	return 0;
 }
 
+/**
+ * Copy the current sorted entry and advance index only after success.
+ * Return one for an entry, zero at end, EINVAL for invalid state or EIO for
+ * entry access failure.
+ */
 int kres_iter_next(struct kres_iter *it, struct kres_info *out)
 {
 	if (it == (struct kres_iter *)0 || out == (struct kres_info *)0 ||

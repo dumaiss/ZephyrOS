@@ -1,8 +1,12 @@
-/* KRES byte/record reads and resource cursors. Kept separate from container
- * opening/catalog lookup so a kos_reader callback makes only this streaming
- * path resident. Public API and on-media bytes are unchanged. */
+/* KRES byte reads and resource cursors. Kept separate from container
+ * opening/catalog lookup and from the whole-record reads (kres_records.c)
+ * so a kos_reader callback makes only this streaming path resident. */
 #include "kres_internal.h"
 
+/**
+ * Clear an open logical descriptor's flag; NULL/already closed returns
+ * EINVAL. No backing handle closes or pending mutation flushes here.
+ */
 int kres_rclose(kres_resource *r)
 {
 	if (r == (kres_resource *)0 || r->open == 0u) {
@@ -12,6 +16,11 @@ int kres_rclose(kres_resource *r)
 	return 0;
 }
 
+/**
+ * Set an open logical resource cursor to any uint 32 offset, including past
+ * EOF. Subsequent reads return EOF; byte writes reject a cursor beyond used
+ * length.
+ */
 int kres_seek(kres_resource *r, uint32_t offset)
 {
 	if (r == (kres_resource *)0 || r->open == 0u) {
@@ -21,6 +30,11 @@ int kres_seek(kres_resource *r, uint32_t offset)
 	return 0;
 }
 
+/**
+ * Read bounded chunks through shared staging, advancing cursor after each
+ * positive read. Zero len/NULL/closed input is EINVAL. A later error
+ * retains copied bytes and cursor progress; a short read ends the call.
+ */
 int kres_read(kres_resource *r, void *dst, uint16_t len)
 {
 	uint32_t at;
@@ -70,6 +84,12 @@ int kres_read(kres_resource *r, void *dst, uint16_t len)
 	return got;
 }
 
+/**
+ * Seek once and continue positive short reads directly into caller storage
+ * up to used EOF. Cursor advances only after the whole loop exits normally;
+ * a later error leaves changed destination bytes with the old cursor.
+ * Adapter writes must be valid for the current destination mapping.
+ */
 int kres_read_direct(kres_resource *r, void *dst, uint16_t len)
 {
 	uint32_t at;
@@ -108,48 +128,3 @@ int kres_read_direct(kres_resource *r, void *dst, uint16_t len)
 	r->cursor = (uint32_t)(r->cursor + got);
 	return got;
 }
-
-int kres_read_records(kres_resource *r, uint16_t first_record,
-		      uint16_t record_count, void *dst)
-{
-	uint16_t count = 0u;
-	int total = 0;
-
-	if (r == (kres_resource *)0 || r->open == 0u || dst == (void *)0) {
-		return -KOS_EINVAL;
-	}
-	while (count < record_count &&
-	       (uint32_t)first_record + count < r->allocated_records) {
-		uint32_t record = (uint32_t)first_record + count;
-		uint32_t at = (uint32_t)r->start_record + record;
-		uint32_t record_begin = record * KRES_RECORD_SIZE;
-		uint16_t want = KRES_RECORD_SIZE;
-		int result;
-
-		if (record_begin >= r->used_bytes) {
-			break;
-		}
-		if (record_begin + KRES_RECORD_SIZE > r->used_bytes) {
-			want = (uint16_t)(r->used_bytes - record_begin);
-		}
-		result = kres_io->seek(r->container->io_ctx,
-				       at * KRES_RECORD_SIZE);
-		if (result < 0) {
-			return result;
-		}
-		result = kres_io->read(r->container->io_ctx, kres_shared,
-				       want);
-		if (result < 0) {
-			return result;
-		}
-		memcpy(dst, kres_shared, (uint16_t)result);
-		dst = (uint8_t *)dst + result;
-		total += result;
-		++count;
-		if (result != (int)want) {
-			break; /* a short read ends the walk */
-		}
-	}
-	return total;
-}
-

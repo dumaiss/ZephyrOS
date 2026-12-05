@@ -1,178 +1,67 @@
-# The KonaOS Monitor
+# Native monitor and diagnostic boundary
 
-`monitor.exe` is the interactive recovery and inspection tool, and the
-default boot program. It is an ordinary EXE in the ROM store: no special
-format, no kernel linkage, no private symbols. It uses only the console
-(through its standard handles) and the diagnostic syscalls (`docs/abi.md`
-section 9), so the same binary works with either console driver.
+## Starting the monitor
 
-## 1. Launch
+The monitor is an ordinary native recovery/inspection program with a `Z80>` prompt. Production boots `/system/shell.exe`; the launcher selects `/system/monitor.exe` on boot-program load failure or configured policy. It is not the default boot program or a privileged shell.
 
-```text
-reset -> kernel boot -> drivers loaded -> "console: driver OK"
-  -> boot launcher runs the boot program (production: /system/shell.exe)
-     -> the shell prompts; `monitor` runs this program in its own bank
-        -> Q -> SYS_EXIT -> the shell prompts again
-     -> an acceptance image's monitor policy starts it after that program
-        -> the monitor runs in its own primary bank
-        -> Q -> SYS_EXIT -> "boot: /system/<program>.exe exit 0"
-        -> the launcher runs the boot program again
-```
+## Console and serial input
 
-Every start begins on a console reset (`KCONSOLE_OP_RESET`): the terminal
-starts on a clean screen and no input the previous program never read
-reaches the new one. The same launcher starts the boot program again after
-a warm reboot (`B` above), so a reboot and a `Q`/restart look identical
-from the console.
+Commands use SDK console, synchronous execution and diagnostic syscalls. The monitor also polls an optional `/dev/serial/0` lane and routes echo back to the byte source. Kernel diagnostic admission determines accessible memory/ports; help strings and old bank terminology do not override it.
 
-The boot program is the `boot` field of the image's system file and the
-system file's `after_exit` decides what follows a normal exit (`relaunch`
-keeps the program, `monitor` hands the machine to `/system/monitor.exe`,
-which an acceptance image uses to end at the monitor after one run).
-Whatever the setting, a run that cannot start prints
-`boot: <path> failed <n>` and falls back to the monitor; only a monitor
-that cannot start reaches the controlled halt. When the launcher started
-the monitor itself, its exit returns to the boot program; a monitor run as
-the shell's child (or `X`'s) is that program's business instead.
+## Command processing
 
-## 2. Commands
+[Monitor main](../user/monitor/monitor.c) owns line editing, input multiplexing and dispatch. Separate memory/I/O/exec members parse commands and call the SDK. Shared hexfmt/hexdump/status helpers format results. [Kernel diagnostics](../kernel/syscall/diag.c) validates requests and resolves caller pages.
 
-The prompt is `Z80> `. Lines hold up to 80 characters and are echoed.
-Backspace (`08h`) and DEL (`7Fh`) edit; a character past the limit rings
-the bell; CR or LF ends the line (a CRLF's LF is swallowed); other control
-bytes are ignored. Command letters and hex digits are case-insensitive. A
-missing, malformed, out-of-range or extra argument is answered `ERR: ARG`.
+## Command reference
 
-| command | action |
+| Command | Operation |
 |---|---|
-| `H`, `?` | help |
-| `R` | system, process, bank and interrupt information |
-| `D addr len` | dump the monitor's own bank, 16 bytes per row |
-| `DB bank addr len` | dump bank 0-6 |
-| `M addr value` | set one byte in the monitor's own bank |
-| `MB bank addr value` | set one byte in bank 0-6 |
-| `I port` | read I/O port `10h-FFh` |
-| `O port value` | write I/O port `10h-FFh` |
-| `X path [tail]` | run a program from `/system` or `/fs` and print its exit status |
-| `B` | reboot the machine (`SYS_REBOOT`, `docs/abi.md` section 5.5) |
-| `Q` | exit to the launcher |
+| H or ? | Help |
+| R | Process/bank-mask/system/IRQ information |
+| D address length | Dump current caller map in 16-byte rows |
+| DB bank address length | Same with explicit admitted diagnostic bank selector |
+| M address value / MB bank address value | Write one admitted byte |
+| I port / O port value | Diagnostic input/output |
+| X path [tail] | Synchronous native program execution |
+| B | Request IOC reboot |
+| Q | Exit |
 
-The `R` line `irq:` is the interrupt executive's dispatch report:
-`unexpected` counts interrupts that reached the gate with no source the
-executive could name, `unclaimed` those whose source no driver had
-claimed (they are quiesced, `docs/devices.md`), and `last` is the source
-id of the most recent dispatch - `IRQ_CTC2` (`02`) when the clock is
-running, and the executive's "nothing yet" value `07` before any
-interrupt.  It is the line to read when a handler that should run does
-not.
+Numeric command arguments are hexadecimal and validated for trailing text/ranges. Command letters accept lowercase. [Diagnostic SDK/ABI contracts](../user/sdk/include/kos/diag.h) own exact structures and current implementation caveats.
 
-`X` runs the program through the ordinary `SYS_EXEC` path, waits for it,
-prints `exec: exit status 0xssss` (or `ERR: <code>` when the exec fails)
-and prompts again. The tail reaches the child byte-exact.
+## Inspection ranges
 
-Limits, checked by the monitor and again by the kernel: writes need
-`0100h-DFFFh` (page zero is protected), reads allow `0000h-DFFFh`, banks
-must be in the kernel-reported mask (`7Fh`, so bank 7 is never
-selectable), and ports `00h-0Fh` (the latch alias) are refused without
-being touched.
+Diagnostic bank selector 0 denotes the caller's current map, not physical SRAM page zero. The kernel reports mask `01h`; nonzero selectors are refused. The banner prints a one-byte program BSS scratch address for inspecting/modifying without choosing a kernel internal location.
 
-```text
-KonaOS native monitor
-bank=00 pid=0 scratch=0F19
-Z80> R
-system: abi 01 app 10 os 18 common E000 kernel-bank 07 romfs 02
-process: pid 0 bank 0 flags 0001
-bank: current 00 mask 7F
-irq: unexpected 0000 unclaimed 0000 last 02
-Z80> D 0100 10
-0100: 7C B5 20 0D CD 4D 06 21 03 02 CD E5 0D F3 76 18  |. ..M.!......v.
-Z80> DB 0 0030 1
-0030: C3                                               .
-Z80> M 0F19 A5
-OK
-Z80> D 0F19 1
-0F19: A5                                               .
-Z80> I 20
-IN=FF
-Z80> O 00 18
-ERR: ARG
-Z80> DB 7 0100 1
-ERR: ARG
-Z80> Q
-/>
-```
+Memory reads allow `0000h–DFFFh`; writes protect low stubs and use the published write bounds. Common memory is outside these commands. The line editor has bounded local storage; raw tail length follows process startup constraints.
 
-(The last line is the shell's prompt: the monitor was found in `/system`,
-`Q` returned from it, and the shell prompted again. When the launcher
-started the monitor itself - an acceptance image, or the boot program
-being the monitor - the launcher prints `boot: /system/monitor.exe exit 0`
-instead and starts it again.)
+## An interactive session
 
-The banner's `scratch=` is the address of a one-byte scratch variable in
-the monitor's own data: `M` and `D` on it exercise the write and readback
-path without touching live state (the smoke tool reads the address from
-the banner).
+Startup queries diagnostic bank/system information and binds the optional lane if present. The loop edits one command line, parses/dispatches and returns to the prompt. Console polling takes priority; a shared serial stream is consumed once through whichever path wins.
 
-Not provided: Intel HEX load and export, `G`, and CP/M register snapshots.
+X splits path from raw tail, invokes `run`, prints a child status on normal return and reprompts. `/system` and `/fs` paths can route through VFS despite the help string's narrower wording. The child gets fresh standard console bindings, not the monitor's handle instances. Q exits through normal SDK teardown; B requests controller reset.
 
-## 3. The serial command lane
+### A first inspection at the prompt
 
-When the image publishes `/dev/serial/0`, the monitor binds it through the
-SERIAL protocol and polls it beside the console. A line can be typed from
-either source; the console is polled first, and each byte is echoed back to
-the source it came from. So:
+Enter `?` for the command list, then `R` for process and interrupt information. The banner prints an address in the monitor's own writable BSS. Use the dump command on that address, change one byte there with `M`, then dump it again. This exercises parsing, the diagnostic argument block and the caller's current map without borrowing another program's storage. Selector zero refers to that current map. To interpret a system snapshot, keep the unexpected and unclaimed IRQ counters alongside the last source byte.
 
-- on the serial-console build (both sources are the same stream) each byte
-  appears once;
-- on the production image (HID input, V9958 output) a terminal or a host
-  tool can type commands over serial and see them echoed there, while the
-  output appears on the V9958. The monitor writes nothing else to the lane.
+## Safe inspection
 
-An image without `/dev/serial/0` is console-only.
+The monitor is a live native program: admitted writes and I/O can alter device/program state. Kernel range checks are not a whole-machine debugger or hostile-code sandbox. Exact caller map and mapping-safe copy primitives determine what address bytes mean.
 
-## 4. The production exerciser
+## Command refusals and port effects
 
-`X /system/hwtest.exe` runs, in order: extended memory and far code; files
-(every write confined to `/fs/HWTEST`, which it creates and removes, even
-after a failure); the monotonic clock (its INFO constants, a 100 ms wait
-that is bounded against a stopped clock, and a rate check against CPU time
-of a calibrated length, so a wrong control word fails on the board too);
-the namespace and handles against the real devices.
+Malformed input prints argument/command errors; syscall refusal prints the returned code. Public diagnostic constants/help retain stale wider bank descriptions, but current kernel admits only bank 0. Port admission requires an 8-bit port at least `10h`, then the hardware helper performs raw IN/OUT with B=0. There is no additional device-validity or acknowledgment check; accepted port numbers do not prove an attached device responds.
 
-```text
-Z80> X /system/hwtest.exe
-hwtest: begin
-hwtest: xmem+far PASS
-hwtest: files PASS                 # or: card absent / card not writable
-hwtest: timer PASS
-hwtest: namespace+handles PASS
-hwtest: 4/4 PASS                   # + " (card absent)" with no card
-exec: exit status 0x0000
-```
+Memory/I/O reads and writes are not transactional. Reboot can return refusal (`ENODEV`, RT conflict or `EIO` after a returning attempt). It does not implement a local warm-ROM jump. A failed optional serial bind leaves console-only operation.
 
-Everything it runs is in the store, so the card is only the medium the
-files stage writes to; running without one is an expected outcome.
-`hwtest:` lines go to the console and to the serial lane, so
-`make smoke-hardware-hwtest SERIAL_PORT=...` can type the command and check
-the stages. The stage programs' own detail lines appear on the console.
+## Diagnostic limits
 
-## 5. Build and tests
+Dump requests are bounded below `E000h` and read in small formatted rows. Diagnostic calls/console output can dominate latency; no benchmark/IRQ timing conclusion follows from interactive output. Physical peripheral effects require board-specific validation.
 
-The monitor is one `exe_program` line (`user/monitor/`), built only from
-the public ABI and the SDK:
+## Implementation locator
 
-- the SDK: startup, the console functions, `getinfo`, `exit` and the
-  diagnostic wrappers (`kos/diag.h`), and `klibc` for strings and
-  formatting;
-- `user/monitor/`: hex parsing and formatting (`hexfmt`), 16-byte dump
-  rows (`hexdump`), and the `OK`/`ERR:` replies (`status`).
+[Dispatch/input](../user/monitor/monitor.c) · [Memory](../user/monitor/monitor_mem.c) · [I/O](../user/monitor/monitor_io.c) · [Execution](../user/monitor/monitor_exec.c) · [Kernel diagnostics](../kernel/syscall/diag.c) · [Port helper](../kernel/syscall/diag_io.asm) · [Boot selection](../systems/production.json)
 
-```sh
-make monitor-test     # pack and validate monitor.exe, run tests/test_monitor.py
-```
+## Further reading
 
-`tests/test_monitor.py` checks the EXE layout (entry `0100h`, image, BSS
-and stack geometry, the low-window scratch) and that the link map holds
-only monitor and SDK modules: no kernel, driver or early-console symbol.
-The subsystem image replays a scripted session (`tests/test_subsys_sim.py`)
-and `make smoke-hardware-subsystem` runs it on a board.
+[Boot](boot.md) · [Native ABI](abi.md) · [Memory](memory.md) · [SDK](sdk.md) · [Namespace](vfs.md)

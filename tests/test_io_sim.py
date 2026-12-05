@@ -82,7 +82,7 @@ class IoSdkBase(Replay, unittest.TestCase):
     def setUp(self):
         image = os.path.join(ROOT, IMAGE_SUBDIR, IMAGE_NAME)
         if not os.path.isfile(image):
-            self.skipTest("%s is missing; run make fs-selftest" % image)
+            self.fail("%s is missing; run make fs-selftest" % image)
         self.load_image()
 
     def make_cpu(self, **peer_kwargs):

@@ -16,26 +16,13 @@
  * interrupt-masked transport window hides from the tick counter - a
  * result to read here, not an error for this program to fix.
  *
- * Three passes, each re-reading from the start with the provider's cache
- * dropped and its read-ahead off (KFILE_PHASE_CTL_COLD, _SINGLE: one card
- * transfer per missed block), because the copy path of a read is the
- * nucleus's choice for the *caller's* buffer (architecture 4.9):
- *
- *   pass 1  512-byte reads into this program's static buffer, below
- *           8000h: the caller's own bank, clear of the aperture, so the
- *           one-LDIR mode-10 path (B) carries the bytes;
- *   pass 2  512-byte reads into 8000h of the caller's own bank: an
- *           aperture-range address, so the nucleus must stage the copy
- *           through the bank gate (path C) even though the memory is the
- *           program's own;
- *   pass 3  128-byte reads into the static buffer: four reads per
- *           512-byte block, so three of them answer from the provider's
- *           cache and only the first carries the transport's phases.
- *
- * The provider cannot see the caller's buffer - that is what a descriptor
- * is for - so the table it reports leaves the path as "unknown"; this
- * program fills it in from the buffer it passed.  The validation replay
- * checks that classification against the nucleus's own path counters.
+ * Three passes re-read the file from the start with the provider cache
+ * dropped and read-ahead off. Pass 1 reads 512 bytes into static storage;
+ * pass 2 reads 512 bytes into logical 8000h; pass 3 reads 128 bytes into
+ * static storage, giving one miss and three cache hits per block. Native
+ * descriptor copies resolve the caller's DAT image for all three buffers.
+ * The report labels that path D; the provider's ABI path field remains
+ * UNKNOWN because it cannot inspect the caller's mapping.
  *
  * The `sum` line is the arithmetic's own check: the consecutive phase
  * differences of one block telescope, so the stamped ones must add up to
@@ -85,10 +72,8 @@
  * not a few. */
 #define PHASE_SUM_TOLERANCE 4u
 
-/* The aperture range of a caller's bank: an address in it forces the
- * nucleus's staged copy path (4.9). */
-#define CALLER_APERTURE_BASE 0x8000u
-#define CALLER_APERTURE_END  0xC000u
+/* The high-buffer pass reads through a distinct DAT entry. */
+#define CALLER_HIGH_BASE 0x8000u
 
 /* The read buffers.  The high pass names address 8000h of this program's
  * own bank: free memory between the image and the stack, reached only
@@ -118,7 +103,6 @@ static unsigned int pass_timer_max[PASS_COUNT];
 static unsigned long pass_timer_sum[PASS_COUNT];
 static unsigned int pass_buffer[PASS_COUNT];
 static unsigned int pass_size[PASS_COUNT];
-static unsigned char pass_path[PASS_COUNT];
 static int pass_error[PASS_COUNT];
 
 static int timer_handle;
@@ -195,33 +179,6 @@ static unsigned int phase_counts(unsigned char a1, unsigned char a2,
 	}
 	return best < PHASE_STEP_LIMIT ? best : PHASE_COUNTS_TORN;
 }
-
-/* The 4.9 copy path of a descriptor over this buffer: A when the driver's
- * mode-11 mapping shows it whole (the low caller window, or common), B
- * when it lies in the caller's own bank clear of the aperture, C
- * otherwise (inside 8000h-BFFFh, or a far bank behind it). */
-static unsigned char copy_path(const unsigned char *buffer,
-			       unsigned int length)
-{
-	unsigned long base = (unsigned long)(unsigned int)buffer;
-	unsigned long end = base + (unsigned long)length;
-
-	if ((base >= (unsigned long)KOS_USER_BUFFER_BASE &&
-	     end <= (unsigned long)KOS_SYSCALL_WINDOW_END) ||
-	    (base >= (unsigned long)KOS_USER_BUFFER_END &&
-	     end <= 0x10000ul)) {
-		return KFILE_PHASE_PATH_A;
-	}
-	if (base >= (unsigned long)KOS_USER_BUFFER_BASE &&
-	    end <= (unsigned long)KOS_USER_BUFFER_END &&
-	    !(base < (unsigned long)CALLER_APERTURE_END &&
-	      end > (unsigned long)CALLER_APERTURE_BASE)) {
-		return KFILE_PHASE_PATH_B;
-	}
-	return KFILE_PHASE_PATH_C;
-}
-
-static const char path_letter[3] = { 'A', 'B', 'C' };
 
 /* --- the fetch --------------------------------------------------------- */
 
@@ -369,7 +326,6 @@ static int run_pass(unsigned int pass, unsigned int size,
 
 	pass_size[pass] = size;
 	pass_buffer[pass] = (unsigned int)buffer;
-	pass_path[pass] = copy_path(buffer, size);
 	/* Every pass starts from the card: the provider's cache is dropped,
 	 * and each miss fetches only the block it needs. */
 	{
@@ -416,7 +372,7 @@ static int run_pass(unsigned int pass, unsigned int size,
 				return -1;
 			}
 		}
-		table.path = pass_path[pass];
+		table.path = KFILE_PHASE_PATH_UNKNOWN;
 		note_read(pass, &table);
 	}
 	return 0;
@@ -451,9 +407,9 @@ static void print_pass(unsigned int pass)
 {
 	unsigned int phase;
 
-	printf("pass %u: %u-byte reads into %04xh, path %c, %u reads",
+	printf("pass %u: %u-byte reads into %04xh, path D, %u reads",
 	       pass + 1u, pass_size[pass], pass_buffer[pass],
-	       path_letter[pass_path[pass]], pass_reads[pass]);
+	       pass_reads[pass]);
 	printf(", %u misses, %u hits\r\n", pass_misses[pass],
 	       pass_hits[pass]);
 	printf("  %8s %5s %8s %8s %8s\r\n", "phase", "n", "min", "mean",
@@ -517,8 +473,8 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if ((unsigned int)&low_buffer >= CALLER_APERTURE_BASE ||
-	    (unsigned int)&small_buffer >= CALLER_APERTURE_BASE) {
+	if ((unsigned int)&low_buffer >= CALLER_HIGH_BASE ||
+	    (unsigned int)&small_buffer >= CALLER_HIGH_BASE) {
 		printf("readphase: program data is not below 8000h\r\n");
 		return 2;
 	}
@@ -540,7 +496,7 @@ int main(int argc, char **argv)
 	} else if (seek(file_handle, 0l, KFS_SEEK_SET) < 0l) {
 		failed = 2u;
 	} else if (run_pass(1u, BLOCK_READ,
-			    (unsigned char *)CALLER_APERTURE_BASE, blocks)
+			    (unsigned char *)CALLER_HIGH_BASE, blocks)
 		   != 0) {
 		failed = 3u;
 	} else if (seek(file_handle, 0l, KFS_SEEK_SET) < 0l) {

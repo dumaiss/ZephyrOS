@@ -1,27 +1,23 @@
-/* KonaOS libkos: native file wrappers.
- *
- * `open`/`close` build on bind/unbind; the FILE operations are protocol
- * calls on the returned handle; the name operations (`stat`, `mkdir`,
- * `rmdir`, `unlink`, `rename`) bind the owning provider root and send the
- * operation with the path.  The kernel normalizes and routes every path;
- * this file only applies the documented path-length rule and picks the
- * provider root to bind.
- *
- * `rename` packs both paths into one buffer ("from\0to"), which is the one
- * descriptor a call carries; the buffer is SDK static state and lives in
- * the program's own bank, so the descriptor stays valid.
+/**
+ * fs.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 #include "kos/protocol.h"
 #include "kos_internal.h"
 
-/* The two path bytes rename packs: an address inside the program's bank,
- * so the call descriptor can name it. */
+/**
+ * Per-program singleton two-path packing buffer, populated by rename then
+ * borrowed by one synchronous descriptor. Calls must not overlap; no
+ * persistent path ownership.
+ */
 static char kos_rename_paths[2u * KOS_PATH_MAX];
 
-/* NUL-terminated length in 1..(KOS_PATH_MAX-1), or 0xFFFF for
- * null/empty/over-long. */
+/**
+ * Measure a borrowed readable NUL-terminated path of1..127 bytes. Return FFFFh
+ * for NULL, empty or overlong path; no normalization or allocation.
+ */
 static unsigned int kfs_len(const char *path)
 {
 	unsigned int n = 0;
@@ -41,6 +37,12 @@ static unsigned int kfs_len(const char *path)
 	return n;
 }
 
+/**
+ * Initialize one request for a FILE/FS operation with offset0, length in arg1
+ * and supplied descriptor direction, then return signed call result. Caller
+ * owns buffer for reply lifetime; shared IPC marshaling forbids concurrent
+ * wrappers.
+ */
 static int kfs_call(unsigned char handle, unsigned char op, void *buffer,
 		    unsigned int length, unsigned char direction)
 {
@@ -57,10 +59,12 @@ static int kfs_call(unsigned char handle, unsigned char op, void *buffer,
 	return call(handle, &req);
 }
 
-/* The provider root of `path`: its first component for an absolute path,
- * the CWD's first component otherwise (a relative operation belongs to
- * whichever provider owns the CWD).  Returns the root length (1..127,
- * including the leading slash) or 0xFFFF. */
+/**
+ * Require validated nonempty path and writable root capacity. Copy the
+ * absolute first component, or get CWD then truncate at its first component;
+ * return root length or FFFFh (including collapsed getcwd error). Root output
+ * must not alias path.
+ */
 static unsigned int kfs_root_of(const char *path, char *root,
 				      unsigned int root_size)
 {
@@ -93,8 +97,11 @@ static unsigned int kfs_root_of(const char *path, char *root,
 	return n;
 }
 
-/* Bind the owning provider root for a name operation and return its
- * filesystem-namespace handle, or the negated error. */
+/**
+ * Resolve a validated path first component/CWD provider root, bind it and
+ * require FS type. Return owned handle or negative error; wrong type attempts
+ * unbind ignoring status. Uses stack root only during synchronous bind.
+ */
 static int kfs_bind_root(const char *path)
 {
 	char root[KOS_PATH_MAX];
@@ -116,7 +123,11 @@ static int kfs_bind_root(const char *path)
 	return handle;
 }
 
-/* One name operation: bind the provider, send the path, unbind. */
+/**
+ * Validate path, bind its FS root, send an IN path descriptor, then attempt
+ * unbind ignoring status. Return operation result; provider mutation can
+ * persist despite error and cleanup is not acknowledged.
+ */
 static int kfs_path_op(const char *path, unsigned char op)
 {
 	unsigned int length = kfs_len(path);
@@ -136,6 +147,10 @@ static int kfs_path_op(const char *path, unsigned char op)
 	return result;
 }
 
+/**
+ *  Bind path with supplied FILE flags and check resolved type.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int open(const char *path, unsigned char flags)
 {
 	unsigned char type = 0u;
@@ -151,6 +166,11 @@ int open(const char *path, unsigned char flags)
 	return handle;
 }
 
+/**
+ *  Reject handle below first ordinary bound number; otherwise narrow to8bits
+ * and unbind.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int close(unsigned int handle)
 {
 	if (handle < KOS_HANDLE_FIRST_BOUND) {
@@ -159,6 +179,10 @@ int close(unsigned int handle)
 	return unbind((unsigned char)handle);
 }
 
+/**
+ *  Require nonnull buffer and nonzero length, else EINVAL.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int read(unsigned int handle, void *buffer, unsigned int length)
 {
 	if (buffer == (void *)0 || length == 0u) {
@@ -168,6 +192,10 @@ int read(unsigned int handle, void *buffer, unsigned int length)
 			KOS_IPC_DESC_OUT);
 }
 
+/**
+ *  Require nonnull buffer and nonzero length, else EINVAL.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int write(unsigned int handle, const void *buffer, unsigned int length)
 {
 	if (buffer == (const void *)0 || length == 0u) {
@@ -177,6 +205,10 @@ int write(unsigned int handle, const void *buffer, unsigned int length)
 			length, KOS_IPC_DESC_IN);
 }
 
+/**
+ *  Send signed32 offset in payload[1..4] and origin in arg0.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 long seek(unsigned int handle, long offset, unsigned char whence)
 {
 	struct kos_ipc_request req;
@@ -204,6 +236,10 @@ long seek(unsigned int handle, long offset, unsigned char whence)
 		      ((unsigned long)req.frame.payload[4] << 24));
 }
 
+/**
+ *  Send descriptor-free FILE SYNC and return provider result.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int sync(unsigned int handle)
 {
 	struct kos_ipc_request req;
@@ -219,6 +255,11 @@ int sync(unsigned int handle)
 	return call((unsigned char)handle, &req);
 }
 
+/**
+ *  Validate nonnull out/path, bind owning FS root, request STAT using path IN
+ * descriptor, then attempt unbind ignoring result.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int stat(const char *path, struct kfs_stat *out)
 {
 	unsigned int length = kfs_len(path);
@@ -259,21 +300,41 @@ int stat(const char *path, struct kfs_stat *out)
 	return 0;
 }
 
+/**
+ *  Validate the nonempty path and invoke the corresponding FS name operation
+ * through a temporary root handle.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int mkdir(const char *path)
 {
 	return kfs_path_op(path, KFS_OP_MKDIR);
 }
 
+/**
+ *  Validate the nonempty path and invoke the corresponding FS name operation
+ * through a temporary root handle.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int rmdir(const char *path)
 {
 	return kfs_path_op(path, KFS_OP_RMDIR);
 }
 
+/**
+ *  Validate the nonempty path and invoke the corresponding FS name operation
+ * through a temporary root handle.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int unlink(const char *path)
 {
 	return kfs_path_op(path, KFS_OP_UNLINK);
 }
 
+/**
+ *  Validate both paths, pack oldpath NUL newpath into singleton rename storage
+ * and call the old path provider root, then attempt unbind.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int rename(const char *oldpath, const char *newpath)
 {
 	unsigned int from_len = kfs_len(oldpath);

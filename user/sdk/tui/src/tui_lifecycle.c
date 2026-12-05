@@ -18,6 +18,11 @@
 #define TUI_INIT_OUTPUT "\033[0m\033[2J\033[H\033[?7l\033[?25h"
 #define TUI_SHUTDOWN_OUTPUT "\033[0m\033[?7h\033[?25h"
 
+/**
+ * @brief Blank full capacity storage, clear maps/hints, initialize window/style/tracking and
+ * advance key generation. Does not publish initialized; lifecycle calls it before terminal
+ * setup, so failed setup still changes private model.
+ */
 static void tui_reset_model(uint8_t cols, uint8_t rows)
 {
 	uint16_t i;
@@ -58,6 +63,16 @@ static void tui_reset_model(uint8_t cols, uint8_t rows)
 	tui_state.stride = TUI_STRIDE;
 }
 
+/**
+ * @brief Query console geometry, clamp to compiled capacity and reset model before writing
+ * initialization sequences. EINVAL rejects repeat init, ENOTSUP rejects zero grid; transport
+ * errors propagate with partial output/model changes. Set initialized only after final flush
+ * success.
+ * Implementation walkthrough:
+ * 1. Reject repeat init and query console grid.
+ * 2. Reset private model before terminal setup; errors retain this effect.
+ * 3. Publish initialized only after terminal flush succeeds.
+ */
 int tui_init(void)
 {
 	struct kconsole_info info;
@@ -65,6 +80,7 @@ int tui_init(void)
 	uint8_t rows;
 	int result;
 
+	/* Phase 1: Reject repeat init and query console grid. */
 	if (tui_state.initialized != 0u) {
 		return -KOS_EINVAL;
 	}
@@ -77,6 +93,7 @@ int tui_init(void)
 	if (cols == 0u || rows == 0u) {
 		return -KOS_ENOTSUP;
 	}
+	/* Phase 2: Reset private model before terminal setup; errors retain this effect. */
 	tui_reset_model(cols, rows);
 	tui_state.console_flags = info.flags;
 	result = console_write(TUI_INIT_OUTPUT, sizeof(TUI_INIT_OUTPUT) - 1u);
@@ -87,10 +104,16 @@ int tui_init(void)
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 3: Publish initialized only after terminal flush succeeds. */
 	tui_state.initialized = 1u;
 	return 0;
 }
 
+/**
+ * @brief If initialized, disable mouse, attempt pending flush and terminal restoration, then
+ * clear initialized/depth regardless of errors. Idempotent best effort; successful physical
+ * restoration is not acknowledged by this void API.
+ */
 void tui_shutdown(void)
 {
 	if (tui_state.initialized == 0u) {
@@ -110,6 +133,10 @@ void tui_shutdown(void)
 	tui_state.initialized = 0u;
 }
 
+/**
+ * @brief Copy clamped logical geometry to nonnull out while initialized, otherwise EINVAL; does
+ * not query console again.
+ */
 int tui_get_size(struct tui_size *out)
 {
 	if (out == (struct tui_size *)0) {

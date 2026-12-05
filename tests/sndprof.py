@@ -11,7 +11,7 @@ Run from the repository root after `make`:
 The words after the options are sndtest's arguments.  A window is one
 marker pair (the DAC marker brackets each measured tick); window k is
 the k-th pair, counted from 0.  Only the application's mapping is
-attributed (latch mode 10), so interrupt time is out, as in
+attributed (the working DAT bank), so interrupt time is out, as in
 tests/test_snd.py's budgets.  The simulator charges a conditional
 branch its taken cost.
 
@@ -38,14 +38,14 @@ sys.path.insert(0, HERE)
 
 import snd_harness as H  # noqa: E402
 
-MAPFILE = os.path.join(ROOT, "build", "user", "sndtest", "sndtest.map")
-PROGRAM = os.path.join(ROOT, "build", "user", "sndtest.exe")
+MAPFILE = os.path.join(ROOT, "build-mk2", "sys", "user", "sndtest", "sndtest.map")
+PROGRAM = os.path.join(ROOT, "build-mk2", "sys", "user", "sndtest.exe")
 ASM_SOURCES = (glob.glob(os.path.join(ROOT, "user", "sdk", "snd", "src",
                                       "*.asm")) +
                glob.glob(os.path.join(ROOT, "tests", "snd", "*.asm")))
-C_LISTINGS = (glob.glob(os.path.join(ROOT, "build", "user", "sdk", "snd",
+C_LISTINGS = (glob.glob(os.path.join(ROOT, "build-mk2", "sys", "user", "sdk", "snd",
                                      "*.lst")) +
-              glob.glob(os.path.join(ROOT, "build", "user", "sndtest",
+              glob.glob(os.path.join(ROOT, "build-mk2", "sys", "user", "sndtest",
                                      "*.lst")))
 DONE = ("PASS", "FAIL", " bytes")
 
@@ -155,9 +155,8 @@ def main():
     steps = 0
     while steps < 200_000_000:
         pc = z.pc
-        mapped = (z.latch & 0x18) == 0x10
+        mapped = (z.mapper.map_enable and z.mapper.dat_bank == 1)
         before = z.tstates
-        p.skip_delay(z)
         p.feed(z)
         z.step()
         window = marks[0] // 2

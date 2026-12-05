@@ -2,7 +2,7 @@
 ; KonaOS V9958 mapped segment (architecture 5.6).
 ;
 ; The driver's text renderer reads these inside a bulk-map span, at their
-; linked addresses in bank 6's mapped range (0100h-1FFFh).  The segment
+; linked addresses in driver-domain mapped range (0100h-1FFFh).  The segment
 ; asks the planner for a 256-byte aligned base, so every table below is a
 ; set of whole 256-byte pages and a byte is found by setting H to the
 ; page and L to the index.

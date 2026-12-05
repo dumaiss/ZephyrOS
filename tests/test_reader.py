@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import unittest
+from tests.required import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -32,11 +33,11 @@ HOST = os.path.join(READER, "host")
 HOST_INC = os.path.join(HOST, "include")
 SDK_SRC = os.path.join(ROOT, "user", "sdk", "src")
 SDK_INC = os.path.join(ROOT, "user", "sdk", "include")
-READERTEST = os.path.join(ROOT, "build", "user", "readertest.exe")
-READERMAP = os.path.join(ROOT, "build", "user", "readermap.exe")
-READERTEST_MAP = os.path.join(ROOT, "build", "user", "readertest",
+READERTEST = os.path.join(ROOT, "build-mk2", "sys", "user", "readertest.exe")
+READERMAP = os.path.join(ROOT, "build-mk2", "sys", "user", "readermap.exe")
+READERTEST_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "readertest",
                               "readertest.map")
-READERMAP_MAP = os.path.join(ROOT, "build", "user", "readermap",
+READERMAP_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "readermap",
                              "readermap.map")
 
 CARD_DAT = os.path.join(FIXTURES, "card.dat")
@@ -49,7 +50,8 @@ KPR_SHA = ("059dccfaef013072e9d69134c02e1e35da2072cd62c7f5df9d3f"
 
 
 def _digest(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 class TestReaderFixtures(unittest.TestCase):
@@ -58,7 +60,7 @@ class TestReaderFixtures(unittest.TestCase):
 
     def test_the_sealed_container_holds_the_card_fixture(self):
         self.assertEqual(_digest(READER_KPR), KPR_SHA)
-        kres = os.path.join(ROOT, "build", "host", "kres")
+        kres = os.path.join(ROOT, "build-mk2", "sys", "host", "kres")
         if not os.path.isfile(kres):
             subprocess.run(["make", "kres-host"], check=True, cwd=ROOT,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -96,7 +98,7 @@ class TestReaderHost(unittest.TestCase):
         self.assertIn("host: reader PASS", self.output)
 
 
-@unittest.skipUnless(os.path.exists(READERTEST), "run make")
+@require(os.path.exists(READERTEST), "run make")
 class TestReaderCard(SndReplay):
     """readertest on the production image."""
 
@@ -182,7 +184,6 @@ class TestReaderCard(SndReplay):
         brackets = {}
         steps = 0
         while steps < 24000000:
-            self.skip_delay(z)
             self.feed(z)
             z.step()
             if steps % 0x1FF == 0:
@@ -222,7 +223,7 @@ class TestReaderCard(SndReplay):
             self.assertGreater(per_call[name], 0, name)
 
 
-@unittest.skipUnless(os.path.exists(READERMAP), "run make")
+@require(os.path.exists(READERMAP), "run make")
 class TestReaderMap(SndReplay):
     """readermap: the memory adapter alone links nothing else."""
 

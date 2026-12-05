@@ -1,9 +1,15 @@
-/* truncate(handle, length): KFILE_OP_TRUNCATE, its own libkos member so
- * programs that do not truncate do not link it (docs/sdk.md). */
+/**
+ * truncate.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
+ */
 
 #include "kos.h"
 #include "kos/protocol.h"
 
+/**
+ *  Send unsigned32 new length in FILE TRUNCATE payload[1..4], no descriptor.
+ * @see user/sdk/include/kos/fs.h for caller contract.
+ */
 int truncate(unsigned int handle, unsigned long length)
 {
 	struct kos_ipc_request req;

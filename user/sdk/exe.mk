@@ -23,6 +23,9 @@ KOS_INCLUDE  := $(KOS_SDK_ROOT)/include
 EXE_ABI_ROOT := abi
 KOS_MODULES  := $(MODULES)
 KOS_RULES    := $(KOS_SDK_ROOT)/exe.mk mk/kos.mk
+# The OS build's board: the SDK members and every program are built for
+# it (mk/kos.mk).
+KOS_BOARD    := $(BOARD)
 
 EXE_SDK_BUILD := $(KOS_BUILD)/user/sdk
 EXE_CRT0      := $(EXE_SDK_BUILD)/crt0.rel
@@ -47,7 +50,8 @@ $(EXE_SDK_BUILD)/%.rel: $(KOS_SDK_SRC)/%.asm $(EXE_HEADERS)
 	@mkdir -p $(dir $@)
 	$(SDASZ80) $(EXE_ASFLAGS) -o $@ $<
 
-$(EXE_CRT0): $(KOS_SDK_SRC)/crt0.asm
+# Startup includes the shared argument and exit runtime.
+$(EXE_CRT0): $(KOS_SDK_SRC)/mk2/crt0.asm $(KOS_SDK_SRC)/crt0.asm
 	@mkdir -p $(dir $@)
 	$(SDASZ80) $(EXE_ASFLAGS) -o $@ $<
 
@@ -59,15 +63,16 @@ $(EXE_RUNTIME): $(KOS_SDK_SRC)/runtime.asm
 	$(SDASZ80) $(EXE_ASFLAGS) -o $@ $<
 
 KOS_SDK_C_SRC := args.c fs.c truncate.c ipc.c exec.c console_io.c console_line.c key.c key_get.c \
-    xmem.c seg.c xload.c event.c rt.c \
+    xmem.c personality.c seg.c xload.c event.c rt.c \
     console_proto.c console_render.c console_info.c timer.c mouse.c sound.c serial.c joy.c joy_decode.c idle.c idle_input.c stream.c \
     stdio.c fread.c fwrite.c fseek.c feof.c \
     reader.c reader_full.c reader_handle.c reader_stdio.c \
     klibc/strrchr.c klibc/strlcpy.c klibc/strlcat.c \
     klibc/utoa.c klibc/ultoa.c klibc/itoa.c klibc/ltoa.c \
-    klibc/printf.c klibc/sdcc_arith.c klibc/sdcc_arith_signed.c
+    klibc/printf.c klibc/sdcc_arith.c klibc/sdcc_arith_signed.c \
+    view.c
 KOS_SDK_ASM_SRC := gate.asm ipcgate.asm diaggate.asm nsgate.asm \
-    xmemgate.asm bcall.asm vcall.asm sdcc_calls.asm event_entry.asm sound_out.asm serial_io.asm joy_read.asm idle_halt.asm \
+    mk2/vcall.asm mk2/segstart.asm mk2/viewgate.asm mk2/bcall.asm sdcc_calls.asm event_entry.asm sound_out.asm serial_io.asm joy_read.asm idle_halt.asm \
     klibc/strlen.asm klibc/strcmp.asm klibc/strncmp.asm klibc/strchr.asm \
     klibc/memcpy.asm klibc/memmove.asm klibc/memset.asm klibc/memcmp.asm \
     klibc/divmod.asm klibc/sdcc_arith16.asm klibc/mul.asm \
@@ -187,10 +192,12 @@ $(EXE_LIBTUI_WIDGETS): $(EXE_WIDGET_OBJS) $(KOS_RULES)
 KOS_GFX_SRC     := $(KOS_SDK_ROOT)/gfx/src
 KOS_GFX_PRIVATE := $(KOS_GFX_SRC)/gfx_internal.h
 KOS_GFX_C_SRC   := gfx.c gfx_mode.c gfx_palette.c gfx_font.c gfx_font4.c \
+	gfx_upload_xmem.c \
 	gfx_atlas.c gfx_pointer.c backends/v9958/v9958_gfx.c
 KOS_GFX_ASM_SRC := backends/v9958/v9958_io.asm backends/v9958/gfx_cmd.asm \
 	backends/v9958/gfx_ellipse.asm backends/v9958/gfx_text.asm \
 	backends/v9958/gfx_atlas_draw.asm backends/v9958/gfx_upload.asm \
+	backends/v9958/gfx_upload_lz.asm \
 	backends/v9958/gfx_pointer.asm
 EXE_GFX_OBJS    := $(addprefix $(EXE_SDK_BUILD)/gfx/,\
 	$(patsubst %.c,%.rel,$(KOS_GFX_C_SRC)) \
@@ -235,9 +242,12 @@ KOS_KRES_PRIVATE   := $(KOS_KRES_SRC)/kres_internal.h \
 KOS_KRES_PUBLIC    := $(KOS_INCLUDE)/kos/kres.h \
 	$(KOS_INCLUDE)/kos/kres_konaos.h \
 	$(KOS_INCLUDE)/kos/reader.h
-KOS_KRES_C_SRC     := kres_state.c kres_util.c kres_stream.c kres_read.c kres_mut.c kres_build.c \
-	kres_compact.c kres_verify.c kres_extract.c kres_reader.c
-KOS_KRES_KONAOS_SRC := kres_adapter.c kres_adapter_mut.c kres_cache_xmem.c
+KOS_KRES_C_SRC     := kres_state.c kres_util.c kres_stream.c kres_records.c kres_read.c \
+	kres_mut.c kres_build.c \
+	kres_compact.c kres_verify.c kres_extract.c kres_reader.c \
+	kres_catalog.c kres_load.c
+KOS_KRES_KONAOS_SRC := kres_adapter.c kres_adapter_mut.c kres_cache_xmem.c \
+	kres_xmem.c
 EXE_KRES_OBJS      := $(addprefix $(EXE_SDK_BUILD)/kres/,\
 	$(patsubst %.c,%.rel,$(KOS_KRES_C_SRC))) \
 	$(addprefix $(EXE_SDK_BUILD)/kres/konaos/,\

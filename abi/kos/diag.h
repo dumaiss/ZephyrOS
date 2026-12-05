@@ -1,36 +1,14 @@
-/* KonaOS native diagnostic ABI (recovery-only syscall family).
- *
- * The recovery facilities behind the native syscall gate.  They exist
- * for the native monitor and the diagnostic suite, are documented as
- * recovery-only in docs/abi.md, and are not a driver bypass: normal
- * programs keep to the ordinary drivers.  The numbers and packed blocks
- * here are the syscall-visible contract; the kernel bodies live in
- * kernel/syscall/diag.c.
- *
- * Every driver validates its complete argument block before touching
- * caller memory or device state and leaves a rejected request
- * side-effect free.
- *
- *   SYS_DIAG_MEM_READ  28h {bank:u8, reserved:u8, address:u16}
- *       reads one byte from any application bank 0-6 at 0000h-DFFFh and
- *       returns it in HL.  `reserved` must be zero.
- *   SYS_DIAG_MEM_WRITE 29h {bank:u8, value:u8, address:u16}
- *       writes one byte in any application bank 0-6 at 0100h-DFFFh; the
- *       native page zero 0000h-00FFh and common memory are protected.
- *   SYS_DIAG_IO_IN     2Ah {port:u8}
- *       reads one byte from I/O port 10h-FFh and returns it in HL.
- *   SYS_DIAG_IO_OUT    2Bh {port:u8, value:u8}
- *       writes one byte to I/O port 10h-FFh.
- *   SYS_DIAG_BANK_INFO 2Ch no block
- *       returns HL = (KOS_DIAG_BANK_MASK << 8) | current application
- *       bank.  Bit N of the mask is set when bank N is a valid
- *       application bank; bit 7 is always clear (bank 7 is kernel-only).
- *   SYS_DIAG_SYSTEM_INFO 2Dh result record at the argument pointer
- *       writes the v1 record below and returns its size (13) in HL.
- *
- * Ports 00h-0Fh are rejected with KOS_EINVAL because the memory latch is
- * a bank/mode operation in disguise.  Every rejection is side-effect free
- * and every driver restores the exact active latch.
+/**
+ * Recovery diagnostic ABI records and selectors. Mk2 implementation in
+ * kernel/syscall/diag.c accepts memory bank0 ONLY, resolving current caller
+ * page map, read0000h..DFFFh/write0100h..DFFFh. BANK_INFO returns
+ * bank0/mask01h. Public constants MEM_BANK_MAX6/BANK_MASK7F remain declared
+ * compatibility values and do NOT describe implemented acceptance. I/O
+ * permits10h..FFh after block validation; accepted raw port access may have
+ * device effects. SYSTEM_INFO is13bytes: size13,ABI1,compatibility
+ * app_mode/os_mode/kernel_bank/romfs_first_page all0,common_base and atomic
+ * IRQ counters/last-source snapshot. No obsolete latch-mode or physical bank
+ * geometry is implied.
  */
 
 #ifndef KOS_DIAG_H
@@ -38,15 +16,38 @@
 
 #include "kos/types.h"
 
-/* Diagnostic syscall numbers (native ABI). */
+/**
+ * RST30 selector for memory-byte read; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_MEM_READ    0x28u /* 40 */
+/**
+ * RST30 selector for memory-byte write; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_MEM_WRITE   0x29u /* 41 */
+/**
+ * RST30 selector for port input; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_IO_IN       0x2Au /* 42 */
+/**
+ * RST30 selector for port output; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_IO_OUT      0x2Bu /* 43 */
+/**
+ * RST30 selector for bank compatibility query; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_BANK_INFO   0x2Cu /* 44 */
+/**
+ * RST30 selector for system/IRQ information query; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_DIAG_SYSTEM_INFO 0x2Du /* 45 */
 
-#define KOS_DIAG_MEM_BANK_MAX   6u      /* banks 0-6 are application banks */
+#define KOS_DIAG_MEM_BANK_MAX   6u      /* declared legacy max; Mk2 accepts only0 */
 #define KOS_DIAG_MEM_READ_MIN   0x0000u /* page zero is readable          */
 #define KOS_DIAG_MEM_READ_MAX   0xDFFFu
 #define KOS_DIAG_MEM_WRITE_MIN  0x0100u /* native page zero is protected  */
@@ -54,51 +55,73 @@
 #define KOS_DIAG_IO_PORT_MIN    0x10u  /* 00h-0Fh alias the latch        */
 #define KOS_DIAG_IO_PORT_MAX    0xFFu
 
-/* Bitmask of valid application banks; bit 7 (bank 7) is never set. */
+/**
+ * Declared legacy mask7Fh; Mk2 BANK_INFO returns01h.
+ */
 #define KOS_DIAG_BANK_MASK      0x7Fu
 
+/**
+ * Four-byte recovery memory request: bank must be0, address resolves through
+ * CURRENT caller map. Read reserved0; write carries byte value. Does not
+ * identify arbitrary physical memory. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_diag_mem_read_args {
-	uint8_t  bank;     /* 0-6                                  */
+	uint8_t  bank;     /* Mk2:0,current caller map */
 	uint8_t  reserved; /* must be 0                            */
 	uint16_t address;  /* 0000h-DFFFh; no wrap                 */
 };
 
+/**
+ * Four-byte recovery memory request: bank must be0, address resolves through
+ * CURRENT caller map. Read reserved0; write carries byte value. Does not
+ * identify arbitrary physical memory. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_diag_mem_write_args {
-	uint8_t  bank;     /* 0-6                                  */
+	uint8_t  bank;     /* Mk2:0,current caller map */
 	uint8_t  value;    /* byte to store                        */
 	uint16_t address;  /* 0100h-DFFFh; no wrap                 */
 };
 
+/**
+ * Recovery I/O request with port10h..FFh and optional output byte. Caller owns
+ * request; accepted I/O may change peripheral state and is not an ordinary
+ * device-hold API. Native SDCC layout is packed without inserted field
+ * padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_diag_io_in_args {
 	uint8_t  port;     /* 10h-FFh                              */
 };
 
+/**
+ * Recovery I/O request with port10h..FFh and optional output byte. Caller owns
+ * request; accepted I/O may change peripheral state and is not an ordinary
+ * device-hold API. Native SDCC layout is packed without inserted field
+ * padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_diag_io_out_args {
 	uint8_t  port;     /* 10h-FFh                              */
 	uint8_t  value;    /* byte to write                        */
 };
 
-/* SYS_DIAG_SYSTEM_INFO v1 record.  The platform constants come first;
- * the interrupt executive's dispatch counters follow them, because they
- * are what a board run needs when a source's handler does not run: a
- * driver that programs the wrong CTC port (the board's select wiring
- * crosses A0 and A1, so channel 2 answers 41h) has its ticks vector
- * through another channel's entry, which the executive counts as an
- * unclaimed - or, for an entry it holds no stub for, an unexpected -
- * dispatch while the driver's own count stays at zero.  The record grew
- * from eight to thirteen bytes with them; `size` is the layout's tag,
- * and the ABI number is unchanged. */
 #define KOS_DIAG_SYSTEM_INFO_SIZE 13u
 #define KOS_DIAG_SYSTEM_INFO_ABI  1u
 
+/**
+ * Thirteen-byte version1 system/IRQ snapshot: size13,ABI1,compatibility
+ * app_mode/os_mode/kernel_bank/romfs_first_page bytes are all0. common_base
+ * reports permanent common base; IRQ counters/last source are copied atomically.
+ * Caller owns writable packed little-endian snapshot, with no device ownership.
+ */
 struct kos_diag_system_info {
 	uint8_t  size;        /* = 13                                */
 	uint8_t  abi;         /* = 1                                 */
-	uint8_t  app_mode;    /* mode value of application mappings  */
-	uint8_t  os_mode;     /* mode value of the OS mapping        */
+	uint8_t  app_mode;    /* compatibility field0 */
+	uint8_t  os_mode;     /* compatibility field0 */
 	uint16_t common_base; /* first byte of permanent common RAM  */
-	uint8_t  kernel_bank; /* bank holding the kernel (7)         */
-	uint8_t  romfs_first_page; /* first ROMFS recovery page      */
+	uint8_t  kernel_bank; /* compatibility field0 */
+	uint8_t  romfs_first_page; /* compatibility field0 */
 	uint16_t irq_unexpected;   /* dispatches with no source      */
 	uint16_t irq_unclaimed;    /* dispatches with no handler     */
 	uint8_t  irq_last_source;  /* last source the gate dispatched */

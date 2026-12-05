@@ -1,12 +1,16 @@
-/* kos_reader_read_full - complete-range reads (libkos, own member).
- *
- * Retries short reads until the range is complete: returns the length,
- * a negative error from the adapter, or -KOS_EIO at an early end.
- * The offset plus the length must not wrap a 32-bit offset. */
+/**
+ * reader_full.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
+ */
 
 #include "kos.h"
 #include "kos/reader.h"
 
+/**
+ *  Require nonnull reader/dst even length0; validate offset/length against
+ * captured size, returning EIO if outside.
+ * @see user/sdk/include/kos/reader.h for caller contract.
+ */
 int kos_reader_read_full(const kos_reader_t *reader, uint32_t offset,
 			 void *dst, uint16_t length)
 {

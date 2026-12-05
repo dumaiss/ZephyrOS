@@ -1,4 +1,5 @@
-/* KonaOS kernel interface.
+/*
+ * KonaOS kernel interface.
  *
  * Declares the kernel entry, the fatal-error path, and the early serial
  * console.  These are internal implementation details of the KonaOS
@@ -10,20 +11,38 @@
 
 #include "platform.h"
 
-/* Kernel entry.  Called once from the common boot entry (mode 11 active,
- * bank 7 visible, interrupts disabled).  Does not return. */
+/**
+ * Enter once from bootstrap with system DAT, initialized C data, common boot
+ * stack and IRQs masked. Initialize ownership and event/RT state before IRQ
+ * enable, then load drivers and run the synchronous boot launcher forever.
+ * Fatal initialization failures halt; no return or hardware acceptance is
+ * implied.
+ */
 void kernel_main(void);
 
-/* Fatal error path.  Prints "PANIC: <message>" through the early console
- * when possible, disables interrupts, and enters the controlled halt loop.
- * Does not return.  The message pointer may be null. */
+/**
+ * Print a diagnostic through the permanent early console when possible, then
+ * DI/HALT forever. message is borrowed and may be null. Output precedes
+ * interrupt masking; peripherals and NMI are not all stopped by this routine.
+ */
 void panic(const char *message);
 
-/* Early serial console (SIO0/B, polled, 115200 8N1).  The whole path is
- * resident in the permanent common region so diagnostics survive
- * mode/bank transitions and kernel failures. */
+/**
+ * Initialize the resident polled SIO0/B console at 115200 8N1. Caller
+ * serializes device initialization; no allocation or mapping change occurs.
+ */
 void early_console_init(void);
+/**
+ * Attempt one polled serial character. Caller serializes the SIO path;
+ * bounded readiness timeout silently drops the character. No result or
+ * delivery acknowledgment is returned.
+ */
 void early_console_putc(char ch);
+/**
+ * Attempt each byte of borrowed NUL-terminated s through early_console_putc;
+ * null s is ignored. Individual characters may be dropped on readiness
+ * timeout. Storage must remain visible for the call.
+ */
 void early_console_puts(const char *s);
 
 #endif /* KONAOS_KERNEL_H */

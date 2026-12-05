@@ -1,34 +1,25 @@
-/* KonaOS SIO0/B resident driver.
- *
- * The SIO driver as a bank-6 driver image: the SIO0/B channel
- * (115200 8N1, the same physical channel as the early console) behind the
- * serial protocol of abi/kos/protocol.h (class KOS_CLASS_SERIAL,
- * instance 0, version KOS_PROTOCOL_VERSION).
- *
- * Segments (architecture 5.2):
- *   hot  this file: the protocol dispatch and the bounded operation
- *        bodies; the driver's raw port I/O helpers (sio_io.asm) and
- *        private state;
- *   boot sio_boot.c: the one 115200 8N1 programming sequence, which runs
- *        once through the mode-10 gate and is never needed again (the
- *        channel reset leaves the receiver enabled and the transmitter
- *        idle, so ordinary operations never reprogram the channel).
- *
- * The driver owns no IRQ: the SIO interrupt mode stays disabled
- * (WR1 = 00h), exactly as the early console leaves it.
- *
- * The exclusive hold (KOS_OP_ACQUIRE; the manifest declares the release
- * notification) gives a program the ports KSIO_OP_INFO lists.  While it
- * lasts the driver touches no SIO0/B register for any caller - the
- * console's rescue scan and tee included: GETC answers -KOS_EAGAIN, POLL
- * and READ 0, and PUTC and WRITE are counted in `dropped` and answer as
- * if sent, as the V9958 driver does for a held display.  The hold's end
- * (KOS_OP_RELEASE, arg1 != 0) rewrites the setup and drains the FIFO.
- *
- * Data movement: WRITE copies the caller's buffer into this driver's
- * DRIVER_IO staging block in bounded chunks; READ drains the receiver
- * into the same block.  Both are descriptor copies (4.9) - the driver
- * never names a caller address.
+/*
+ * KonaOS SIO0/B resident driver. The SIO driver as a resident driver image:
+ * the SIO0/B channel (115200 8N1, the same physical channel as the early
+ * console) behind the serial protocol of abi/kos/protocol.h (class
+ * KOS_CLASS_SERIAL, instance 0, version KOS_PROTOCOL_VERSION). Segments: hot
+ * this file: the protocol dispatch and the bounded operation bodies; the
+ * driver's raw port I/O helpers (sio_io.asm) and private state; boot
+ * sio_boot.c: the one 115200 8N1 programming sequence, which runs once through
+ * the boot-domain entry and is never needed again (the channel reset leaves
+ * the receiver enabled and the transmitter idle, so ordinary operations never
+ * reprogram the channel). The driver owns no IRQ: the SIO interrupt mode stays
+ * disabled (WR1 = 00h), exactly as the early console leaves it. The exclusive
+ * hold (KOS_OP_ACQUIRE; the manifest declares the release notification) gives
+ * a program the ports KSIO_OP_INFO lists. While it lasts the driver touches no
+ * SIO0/B register for any caller - the console's rescue scan and tee included:
+ * GETC answers -KOS_EAGAIN, POLL and READ 0, and PUTC and WRITE are counted in
+ * `dropped` and answer as if sent, as the V9958 driver does for a held
+ * display. The hold's end (KOS_OP_RELEASE, arg1 != 0) rewrites the setup and
+ * drains the FIFO. Data movement: WRITE copies the caller's buffer into this
+ * driver's DRIVER_IO staging block in bounded chunks; READ drains the receiver
+ * into the same block. Both are descriptor copies (4.9) - the driver never
+ * names a caller address.
  */
 
 #include "kos/errno.h"
@@ -39,15 +30,36 @@
 
 #include "sio.h"
 
-/* Bounded staging block in the driver I/O area (8000h-BFFFh): the one
- * range both the mode-11 window and the mode-10 aperture show, so a
- * copy_in/copy_out over it takes the fast paths. */
+/*
+ * Bounded staging block in the driver I/O area (8000h-BFFFh): the one range
+ * both the runtime driver domain and the nucleus copy window show, so a
+ * copy_in/copy_out over it takes the fast paths.
+ */
 #define SIO_DRIVER_BATCH 64u
 
+/**
+ * Driver-owned borrowed fixed bootstrap API pointer, initialized before
+ * dispatch/IRQ use and retained for image lifetime.
+ */
 static const struct driver_api *sio_api;
+/**
+ * Driver-owned 64-byte serialized copy staging; contents overwritten each
+ * chunk and no pointer escapes dispatch.
+ */
 static uint8_t sio_batch[SIO_DRIVER_BATCH];
+/**
+ * Driver-owned runtime logical address of local staging, initialized after
+ * relocation. Referenced only during serialized operations; address is not
+ * physical-page identity.
+ */
 static uint16_t sio_batch_address;
 
+/**
+ * Copy frame descriptor input in 64-byte chunks, then send serial. Return
+ * completed chunks on late copy/timeout failure, otherwise first error or
+ * requested count. A partly sent failing chunk is not included in done;
+ * external bytes cannot be rolled back.
+ */
 static int16_t sio_write_buffer(struct kos_ipc_frame *frame)
 {
 	uint16_t offset = frame->arg0;
@@ -77,6 +89,11 @@ static int16_t sio_write_buffer(struct kos_ipc_frame *frame)
 	return (int16_t)done;
 }
 
+/**
+ * Drain up to arg1 currently available bytes into 64-byte staging and copy to
+ * OUT descriptor at arg0. Return count,0 empty/zero request, or EINVAL on copy
+ * failure. Already consumed input and prior destination writes remain.
+ */
 static int16_t sio_read_buffer(struct kos_ipc_frame *frame)
 {
 	uint16_t offset = frame->arg0;
@@ -111,8 +128,10 @@ static int16_t sio_read_buffer(struct kos_ipc_frame *frame)
 	return (int16_t)done;
 }
 
-/* Count `amount` bytes PUTC or WRITE answered without sending
- * (saturating). */
+/**
+ * Saturating-add amount to latest exclusive hold dropped-byte counter; no port
+ * access or caller result.
+ */
 static void sio_drop(uint16_t amount)
 {
 	uint16_t total = (uint16_t)(sio0b_state.dropped + amount);
@@ -123,7 +142,11 @@ static void sio_drop(uint16_t amount)
 	sio0b_state.dropped = total;
 }
 
-/* The ordinary serial operations: the port is the driver's. */
+/**
+ * Route validated ordinary serial op to polled leaf/buffer operation. Unknown
+ * values fall to READ; only dispatcher calls with op<=KSIO_OP_READ. No
+ * lifecycle ownership change.
+ */
 static int16_t sio_serve(struct kos_ipc_frame *frame)
 {
 	switch (frame->op) {
@@ -140,6 +163,12 @@ static int16_t sio_serve(struct kos_ipc_frame *frame)
 	}
 }
 
+/**
+ * Serve visible serial frame. During exclusive hold no ordinary data op
+ * touches ports: count dropped output, GETC EAGAIN, POLL/READ 0. INFO fills
+ * ports/baud; acquire returns EBUSY or owns hold; exclusive release restores
+ * channel/drains FIFO. Unknown op EINVAL; ordinary release is a no-op.
+ */
 int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 {
 	uint8_t op = frame->op;
@@ -148,8 +177,9 @@ int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 		if (sio0b_state.exclusive == 0u) {
 			return sio_serve(frame);
 		}
-		/* Held: no port is touched.  Nothing is pending for POLL
-		 * and READ. */
+		/*
+		 * Held: no port is touched. Nothing is pending for POLL and READ.
+		 */
 		if (op == KSIO_OP_GETC) {
 			return (int16_t)-KOS_EAGAIN;
 		}
@@ -162,8 +192,10 @@ int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 		return 0;
 	}
 	if (op == KSIO_OP_INFO) {
-		/* The direct-I/O flag, the data and control ports, and the
-		 * baud rate little-endian. */
+		/*
+		 * The direct-I/O flag, the data and control ports, and the baud rate
+		 * little-endian.
+		 */
 		uint8_t *info = frame->payload;
 
 		*info++ = KSIO_CAP_DIRECT_IO;
@@ -176,7 +208,9 @@ int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 		return 0;
 	}
 	if (op == KOS_OP_ACQUIRE) {
-		/* One port, one holder. */
+		/*
+		 * One port, one holder.
+		 */
 		if (sio0b_state.exclusive != 0u) {
 			return (int16_t)-KOS_EBUSY;
 		}
@@ -185,8 +219,10 @@ int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 		return 0;
 	}
 	if (op == KOS_OP_RELEASE) {
-		/* Only the hold's end restores the channel; an ordinary
-		 * handle going away changes nothing the driver owns. */
+		/*
+		 * Only the hold's end restores the channel; an ordinary handle going away
+		 * changes nothing the driver owns.
+		 */
 		if (frame->arg1 != 0u) {
 			sio0b_state.exclusive = 0u;
 			sio0b_restore();
@@ -196,6 +232,10 @@ int16_t sio_driver_dispatch(struct kos_ipc_frame *frame)
 	return (int16_t)-KOS_EINVAL;
 }
 
+/**
+ * Borrow nonnull boot API and initialize stage address; return 0. Hardware
+ * setup belongs to boot segment; no IRQ or allocation.
+ */
 uint8_t sio_driver_init(const struct driver_boot *boot)
 {
 	sio_api = boot->api;

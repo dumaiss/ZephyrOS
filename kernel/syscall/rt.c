@@ -1,19 +1,13 @@
-/* KonaOS nucleus: the real-time interrupt (architecture 4.12).
+/*
+ * KonaOS Mk2 real-time interrupt routing (architecture 4.12).
  *
- * The IO controller's RT clock pulses the Z80's NMI.  An NMI fetches from
- * 0066h of whatever bank is mapped at 0000h, so 0066h-0068h of every bank
- * always holds JP KOS_RT_VECTOR: written here at boot, by exec into each
- * child, and kept in an auxiliary bank by kos_aux_copy, the one path that
- * maps such a bank at 0000h.  An object that covers those three bytes
- * keeps them in rt_entry_store instead, so objects still start at 0000h.
- * The vector in common memory is a JP whose target is the owner's handler
- * or KOS_RT_IDLE, a lone RETN; switching it is one 16-bit store, so an NMI
- * between two instructions always finds a whole address.
- *
- * One program owns the interrupt at a time.  Its registration goes with
- * the process; the RT clock's own hold is the IO controller driver's
- * (`/dev/rtclock`), which the same exit releases.  Nothing here runs on
- * the tick: the handler is entered straight from the vector.
+ * The IO controller pulses NMI. Every page-zero image carries JP
+ * KOS_RT_VECTOR at 0066h, installed by bootstrap or exec. The common vector
+ * targets the owner's handler or KOS_RT_IDLE (RETN); its target changes
+ * with one 16-bit store. Object copies use copy windows and leave page zero
+ * intact. The NMI path performs no mapping changes.
+ * One process owns the interrupt. Its exit releases registration and its
+ * /dev/rtclock hold. Nothing here runs on the tick.
  */
 
 #include "kos/errno.h"
@@ -23,21 +17,23 @@
 #include "kernel/syscall/diag.h"
 #include "kernel/syscall/rt.h"
 
-/* The owner: pid + 1, or 0. */
+/**
+ * Cold RT routing owner encoded pid+1, zero free. Registration/release own
+ * mutation; it tracks handler routing separately from device/clock ownership.
+ */
 static uint8_t rt_owner;
 
-/* The NMI entry's three bytes in an auxiliary bank. */
-#define RT_ENTRY_END   ((uint16_t)(KOS_NMI_ENTRY + 3u))
-#define RT_AUX_BANKS   6u                       /* banks 0-5 (P = 2-7) */
-#define XMEM_WINDOW_LO 0x6000u                  /* the mode-11 window  */
-
-/* An object's own bytes at 0066h-0068h of each auxiliary bank. */
-static uint8_t rt_entry_store[RT_AUX_BANKS][3];
 
 _Static_assert(KOS_RT_VECTOR == 0xEF08u && KOS_RT_IDLE == 0xEF0Bu,
 	       "rt_route stores the target at KOS_RT_VECTOR + 1 (EF09h)");
 
-/* Point the vector at `target` with one instruction (HL, sdcccall(1)). */
+/**
+ * Store HL target at EF09h with one Z80 word store, then RET (naked
+ * sdcccall(1)). Caller keeps common vector valid; no DI/EI, remap or stack
+ * switch occurs. AF/BC/DE/IX/IY and alternate registers untouched; HL remains
+ * target. NMI observes instruction boundaries; no general multiprocessor
+ * atomicity claim.
+ */
 static void rt_route(uint16_t target) __naked
 {
 	(void)target;
@@ -47,81 +43,42 @@ static void rt_route(uint16_t target) __naked
 	__endasm;
 }
 
+/**
+ * Initialize common JP idle plus RETN bytes and clear RT owner before any
+ * owned NMI source runs. Caller supplies exclusive boot phase and common
+ * mapping. Bootstrap/loader separately install page-zero JP vectors; no timer
+ * is started here.
+ *
+ * Implementation walkthrough:
+ * 1. Install JP idle target and RETN bytes before any owned NMI source can run.
+ * 2. Publish unowned routing after complete vector construction; caller owns
+ * exclusive boot phase.
+ */
 void kos_rt_boot(void)
 {
 	volatile uint8_t *vector = (volatile uint8_t *)KOS_RT_VECTOR;
-	uint8_t bank;
 
+	/* Phase 1: Install JP idle target and RETN bytes before any owned NMI source can
+	 * run.
+	 */
 	vector[0] = 0xC3u;                           /* JP KOS_RT_IDLE */
 	vector[1] = (uint8_t)KOS_RT_IDLE;
 	vector[2] = (uint8_t)(KOS_RT_IDLE >> 8);
 	vector[3] = 0xEDu;                           /* RETN           */
 	vector[4] = 0x45u;
+	/* Phase 2: Publish unowned routing after complete vector construction; caller
+	 * owns exclusive boot phase.
+	 */
 	rt_owner = 0u;
-	for (bank = 0u; bank < 7u; ++bank) {
-		(void)kos_rt_page_zero(bank);
-	}
 }
 
-uint8_t kos_rt_page_zero(uint8_t bank)
-{
-	struct kos_bank_copy_req req;
 
-	kos_user_copy_staging[0] = 0xC3u;            /* JP KOS_RT_VECTOR */
-	kos_user_copy_staging[1] = (uint8_t)KOS_RT_VECTOR;
-	kos_user_copy_staging[2] = (uint8_t)(KOS_RT_VECTOR >> 8);
-	req.bank = bank;
-	req.op = KOS_BANK_OP_WRITE;
-	req.addr = KOS_NMI_ENTRY;
-	req.buffer = kos_user_copy_staging;
-	req.length = 3u;
-	return kos_bank_copy(&req);
-}
-
-uint8_t kos_aux_copy(const struct kos_bank_copy_req *req)
-{
-	struct kos_bank_copy_req part;
-	uint16_t addr = req->addr;
-	uint16_t end = (uint16_t)(addr + req->length);
-	uint16_t at;
-	uint8_t *store;
-
-	if (addr >= XMEM_WINDOW_LO) {
-		return kos_window_copy(req);
-	}
-	if (req->bank >= RT_AUX_BANKS || end <= KOS_NMI_ENTRY ||
-	    addr >= RT_ENTRY_END) {
-		return kos_bank_copy(req);
-	}
-	part = *req;
-	if (addr < KOS_NMI_ENTRY) {
-		part.length = (uint16_t)(KOS_NMI_ENTRY - addr);
-		if (kos_bank_copy(&part) != 0u) {
-			return 1u;
-		}
-	}
-	store = rt_entry_store[req->bank];
-	for (at = addr < KOS_NMI_ENTRY ? KOS_NMI_ENTRY : addr;
-	     at < end && at < RT_ENTRY_END; ++at) {
-		uint8_t *cell = &store[at - KOS_NMI_ENTRY];
-
-		if (req->op == KOS_BANK_OP_READ) {
-			req->buffer[at - addr] = *cell;
-		} else if (req->op == KOS_BANK_OP_WRITE) {
-			*cell = req->buffer[at - addr];
-		} else {
-			*cell = 0u;
-		}
-	}
-	if (end > RT_ENTRY_END) {
-		part.addr = RT_ENTRY_END;
-		part.buffer = req->buffer + (RT_ENTRY_END - addr);
-		part.length = (uint16_t)(end - RT_ENTRY_END);
-		return kos_bank_copy(&part);
-	}
-	return 0u;
-}
-
+/**
+ * If pid owns RT routing, install idle target before clearing ownership.
+ * Other owners remain unchanged; does not release a device handle or stop the
+ * IOC clock itself. Caller supplies supported pid and lifecycle
+ * serialization.
+ */
 void kos_rt_release_process(uint8_t pid)
 {
 	if (rt_owner != 0u && rt_owner == (uint8_t)(pid + 1u)) {
@@ -130,6 +87,23 @@ void kos_rt_release_process(uint8_t pid)
 	}
 }
 
+/**
+ * Unconditionally install common idle RETN target and clear RT owner.
+ * Takeover caller masks IRQs; this neither stops NMI generation nor
+ * acknowledges an IOC release.
+ */
+void kos_rt_quiesce(void)
+{
+	rt_route(KOS_RT_IDLE);
+	rt_owner = 0u;
+}
+
+/**
+ * Validate block and handler inside KOS_RT_REGION_BASE..BASE+SIZE, then
+ * refuse other owner with EBUSY or publish pid+1 and route to handler. Return
+ * zero/EINVAL/EBUSY. Address range is checked, executable bytes and handler
+ * correctness are caller responsibilities; no timer start or DAT change.
+ */
 void kos_rt_register(uint16_t block)
 {
 	const struct kos_rt_register_args *args =
@@ -156,12 +130,22 @@ void kos_rt_register(uint16_t block)
 	kos_syscall_success(0);
 }
 
+/**
+ * Release routing only if current process owns it, then publish success zero
+ * even when it owned nothing. Device/clock release is independent.
+ */
 void kos_rt_release(void)
 {
 	kos_rt_release_process(process_current_pid());
 	kos_syscall_success(0);
 }
 
+/**
+ * Validate block/output window, stage eight-byte region/owner-state record
+ * and copy to caller. Publish zero, EINVAL or EFAULT if copy helper reports
+ * failure. Shared staging is serialized; no routing change or mapping
+ * activation.
+ */
 void kos_rt_info(uint16_t block)
 {
 	const struct kos_rt_info_args *args =

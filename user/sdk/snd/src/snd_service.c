@@ -5,6 +5,11 @@
 #include "kos/snd.h"
 #include "snd_private.h"
 
+/**
+ * @brief Attempt one ZVG refill while prepared/playing/underrun, discard that result, then
+ * return snd_ztr_service's result. Foreground only: borrowed reader callbacks may perform
+ * filesystem I/O; ZVG errors remain in status.
+ */
 int snd_service(void)
 {
 	/* The ZVG arm: one bounded chunk per call. */

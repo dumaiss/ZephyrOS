@@ -1,8 +1,7 @@
 # SNTrackerKos for KonaOS.  The SDK archive is the build input: replacing it
 # automatically refreshes the private extracted copy before relinking.
 
-KOS_SDK_ARCHIVE ?= ../../build/kos-sdk-0.2.0.tar.gz
-KOS_SDK_ROOT ?= build/kos-sdk-0.2.0
+include ../sdk.mk
 KOS_SDK_HASH := $(shell sha256sum "$(KOS_SDK_ARCHIVE)" 2>/dev/null | cut -c1-64)
 KOS_SDK_STORED_HASH := $(shell sed -n '1p' build/.kos-sdk-sha256 2>/dev/null)
 KOS_SDK_READY := $(and $(wildcard $(KOS_SDK_ROOT)/mk/kos.mk),$(filter $(KOS_SDK_HASH),$(KOS_SDK_STORED_HASH)))
@@ -36,7 +35,9 @@ else
 include $(KOS_SDK_ROOT)/mk/kos.mk
 
 $(eval $(call exe_program,sntrack,.,sntracker.c,STACK=1024,LIBS=snd))
-$(eval $(call exe_program,sntview,.,sntview.c sntview_tick.c ztrdoc.c view.c,STACK=1024,LIBS=snd:gfx,RESIDENT=sntview_tick.c,PLACE=libgfx.lib(gfx_mode.rel)=resident))
+# sntview's tick handler and libgfx's mode member stay in the program's
+# bank (Zephyr-80 RESIDENT=, resident; Zephyr-80 Mk2 PERMANENT=, permanent).
+$(eval $(call exe_program,sntview,.,sntview.c sntview_tick.c ztrdoc.c view.c,STACK=1024,LIBS=snd:gfx,PERMANENT=sntview_tick.c,PLACE=libgfx.lib(gfx_mode.rel)=permanent))
 
 .PHONY: all clean test
 .DEFAULT_GOAL := all

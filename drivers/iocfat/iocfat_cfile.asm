@@ -48,17 +48,52 @@ cf_pick:
 
 	.area _CODE
 
-; ---------------------------------------------------------------------------
-; uint8_t iocfat_cache_file(const char *path, const uint32_t *size);
-;   HL = path, DE = size.  The record for `path` as a read-only open saw it,
-;   found or made: A = its key (1..8), or 0 when the path does not fit a
-;   record (empty, or 128 bytes and longer) or the extent refuses it.  A
-;   found record whose size changed forgets its blocks first; a made record
-;   takes a free one, else the least recently used, whose blocks go.  The
-;   candidates are compared byte for byte: the stored path is read into the
-;   ring's first block, so the ring is given up first.  IX and IY are
-;   preserved.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: _iocfat_cache_file
+;
+; Purpose:
+;   Find/create read-only cache identity.
+; Entry:
+;   HL canonical path,DE four-byte size; cache/API pointers initialized
+;   and serialized.
+; Exit:
+;   A key 1..8 or 0 refusal; IX/IY preserved; may evict old blocks/update
+;   size.
+; Clobbers:
+;   AF/BC/DE/HL and callback caller-saved registers may change; no
+;   additional register preservation is promised beyond explicit saves.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller supplies foreground serialization. Called
+;   callbacks/port primitives follow their stated entry-IFF policy.
+;
+;
+; Algorithm details:
+;   uint8_t iocfat_cache_file(const char *path, const uint32_t *size);
+;     HL = path, DE = size.  The record for `path` as a read-only open saw it,
+;     found or made: A = its key (1..8), or 0 when the path does not fit a
+;     record (empty, or 128 bytes and longer) or the extent refuses it.  A
+;     found record whose size changed forgets its blocks first; a made record
+;     takes a free one, else the least recently used, whose blocks go.  The
+;     candidates are compared byte for byte: the stored path is read into the
+;     ring's first block, so the ring is given up first.  IX and IY are
+;     preserved.
+;
+;   Implementation walkthrough:
+;     1. Capture path/size and invalidate ring before using it as comparison
+;     scratch.
+;     2. Compare cached identity/hash/path and drop blocks if retained size
+;     changed.
+;     3. Choose free or oldest record and evict its blocks before reuse.
+;     4. Return key/refusal with IX/IY and mapped bulk ownership restored.
+;
+; ----------------------------------------------------------------------
+	; Phase 1 — Capture path/size and invalidate ring before using it as
+	; comparison scratch.
 _iocfat_cache_file::
 	push	ix
 	push	iy
@@ -121,6 +156,8 @@ cf_hash_carry:
 	xor	a
 	ld	(cf_index),a
 	ld	ix,(_iocfat_cfiles)
+	; Phase 2 — Compare cached identity/hash/path and drop blocks if retained
+	; size changed.
 cf_find:
 	ld	a,(cf_length)
 	cp	CF_LENGTH(ix)
@@ -181,6 +218,8 @@ cf_find_next:
 	ld	(cf_pick),a
 	ld	bc,#0			; BC = the oldest age seen
 	ld	ix,(_iocfat_cfiles)
+	; Phase 3 — Choose free or oldest record and evict its blocks before
+	; reuse.
 cf_pick_loop:
 	ld	a,CF_LENGTH(ix)
 	or	a
@@ -242,12 +281,37 @@ cf_pick_done:
 	jr	cf_return
 cf_none:
 	xor	a
+	; Phase 4 — Return key/refusal with IX/IY and mapped bulk ownership
+	; restored.
 cf_return:
 	pop	iy
 	pop	ix
 	ret
 
-; IX = record cf_index.  Destroys AF, DE, HL.
+; ----------------------------------------------------------------------
+; Routine: cf_rec
+;
+; Purpose:
+;   Address cache identity record selected by singleton index.
+; Entry:
+;   cf_index validated 0..7 and runtime cfiles pointer initialized.
+; Exit:
+;   IX=record, HL also record; no bounds check or mutation.
+; Clobbers:
+;   AF,DE,HL,IX; BC/IY and alternate sets untouched locally.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller serializes state and hardware ownership.
+;
+;
+; Algorithm details:
+;   IX = record cf_index.  Destroys AF, DE, HL.
+;
+; ----------------------------------------------------------------------
 cf_rec:
 	ld	a,(cf_index)
 	ld	l,a
@@ -264,7 +328,30 @@ cf_rec:
 	pop	ix
 	ret
 
-; HL = the extent offset of record cf_index's path.  Keeps DE.
+; ----------------------------------------------------------------------
+; Routine: cf_path_at
+;
+; Purpose:
+;   Address selected cache path in endpoint bulk extent.
+; Entry:
+;   cf_index validated 0..7.
+; Exit:
+;   HL=path extent offset at cache-path base+index*128, DE retained.
+; Clobbers:
+;   AF,HL; other main/alternate registers untouched locally.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller serializes state and hardware ownership.
+;
+;
+; Algorithm details:
+;   HL = the extent offset of record cf_index's path.  Keeps DE.
+;
+; ----------------------------------------------------------------------
 cf_path_at:
 	ld	a,(cf_index)
 	ld	h,a
@@ -276,8 +363,33 @@ cf_path_at:
 	ld	h,a
 	ret
 
-; Tail-call the driver API entry at offset A with HL and DE, the caller
-; having pushed the third argument (the entry removes it); DE = the result.
+; ----------------------------------------------------------------------
+; Routine: cf_api
+;
+; Purpose:
+;   Tail-call bootstrap entry at byte offset A.
+; Entry:
+;   A=valid API byte offset, HL/DE and pushed third argument already
+;   arranged.
+; Exit:
+;   Callback result in DE; callback consumes stack arguments per its ABI.
+; Clobbers:
+;   AF,HL,IY plus callback clobbers; no extra preservation promise.
+; Stack:
+;   Current mapped stack; local temporary HL/IY target saves unwind before
+;   tail JP, callback returns to original caller.
+; Mapping:
+;   Driver and fixed callback stay mapped; callback owns temporary copy
+;   windows.
+; Interrupts:
+;   No local DI/EI; callback contract controls any critical region.
+;
+;
+; Algorithm details:
+;   Tail-call the driver API entry at offset A with HL and DE, the caller
+;   having pushed the third argument (the entry removes it); DE = the result.
+;
+; ----------------------------------------------------------------------
 cf_api:
 	push	hl
 	ld	hl,(_iocfat_api)
@@ -295,7 +407,30 @@ cf_api_hi:
 	pop	hl
 	jp	(iy)
 
-; Z when record IX's size is the open's.
+; ----------------------------------------------------------------------
+; Routine: cf_size_same
+;
+; Purpose:
+;   Compare open file size against cache identity size.
+; Entry:
+;   IX=valid cache record, cf_size points to four readable size bytes.
+; Exit:
+;   Z equal, NZ mismatch; no mutation.
+; Clobbers:
+;   AF,HL; other main/alternate registers untouched locally.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller serializes state and hardware ownership.
+;
+;
+; Algorithm details:
+;   Z when record IX's size is the open's.
+;
+; ----------------------------------------------------------------------
 cf_size_same:
 	ld	hl,(cf_size)
 	ld	a,(hl)
@@ -314,7 +449,30 @@ cf_size_same:
 	cp	CF_SIZE+3(ix)
 	ret
 
-; Record IX takes the open's size.
+; ----------------------------------------------------------------------
+; Routine: cf_size_store
+;
+; Purpose:
+;   Commit open size into cache identity record.
+; Entry:
+;   IX=record, cf_size points to four readable size bytes.
+; Exit:
+;   Four size bytes copied, no status.
+; Clobbers:
+;   A,HL; other main/alternate registers untouched locally.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller serializes state and hardware ownership.
+;
+;
+; Algorithm details:
+;   Record IX takes the open's size.
+;
+; ----------------------------------------------------------------------
 cf_size_store:
 	ld	hl,(cf_size)
 	ld	a,(hl)
@@ -330,7 +488,31 @@ cf_size_store:
 	ld	CF_SIZE+3(ix),a
 	ret
 
-; Record IX's stamp = ++iocfat_clock (iocfat_tick).
+; ----------------------------------------------------------------------
+; Routine: cf_stamp
+;
+; Purpose:
+;   Publish next wrapping LRU stamp into selected record.
+; Entry:
+;   IX=record, serialized iocfat_clock.
+; Exit:
+;   clock incremented and record stamp updated, HL=new stamp.
+; Clobbers:
+;   HL; main byte registers/alternate sets untouched locally; INC HL does
+;   not alter flags.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller serializes state and hardware ownership.
+;
+;
+; Algorithm details:
+;   Record IX's stamp = ++iocfat_clock (iocfat_tick).
+;
+; ----------------------------------------------------------------------
 cf_stamp:
 	ld	hl,(_iocfat_clock)
 	inc	hl

@@ -5,23 +5,25 @@ The production image boots with the emulated IO controller, whose
 CMD_RT_CLOCK drives the CPU's NMI (tests/z80sim.py), and runs the card
 program tests/rt/rt.c from the shell:
 
-  - boot leaves the vector idle (JP to a lone RETN) and every bank's
-    0066h jumping to it;
+  - boot leaves the common vector idle (JP to a lone RETN), and the
+    system/process page-zero NMI entries jump to it;
   - the ABI refuses a handler outside the RT region, a rate out of range,
     a second open and a second program, and an IO controller without the
     RT clock (-KOS_ENOTSUP), leaving nothing held;
   - an open interrupt runs the handler at the rate, from every mapping,
-    while `/system` and SYS_REBOOT answer KOS_EBUSY;
+    while native `/system` reads succeed;
+  - reboot with the interrupt open resets through the IOC and stops its clock;
   - an exit with the interrupt open releases it: the vector is idle again
     and the IO controller's clock is stopped;
-  - an extended-memory object at slot 0 starts above the reserved page
-    zero, so filling it whole leaves the bank's NMI entry intact.
+  - extended-memory objects occupy distinct pages, preserving their
+    complete patterns and every process page-zero NMI entry.
 """
 
 import os
 import re
 import sys
 import unittest
+from tests.required import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -31,7 +33,7 @@ from test_hwtest_sim import HwtestReplay  # noqa: E402
 from replay import SHELL_PROMPT  # noqa: E402
 from z80sim import Ctc, IocCommandPeer  # noqa: E402
 
-RT_EXE = os.path.join(ROOT, "build", "user", "rt.exe")
+RT_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "rt.exe")
 
 RT_VECTOR = 0xEF08
 RT_IDLE = 0xEF0B
@@ -40,7 +42,7 @@ JP_VECTOR = bytes([0xC3, RT_VECTOR & 0xFF, RT_VECTOR >> 8])
 BUDGET = 2_000_000_000
 
 
-@unittest.skipUnless(os.path.exists(RT_EXE), "run make")
+@require(os.path.exists(RT_EXE), "run make")
 class TestRtReplay(HwtestReplay):
 
     def boot(self, supported=True):
@@ -61,20 +63,20 @@ class TestRtReplay(HwtestReplay):
         self.run_until_count(z, SHELL_PROMPT, 2)
         return self.trace(z, since)
 
-    def bank(self, z, number):
-        return z.bank0 if number == 0 else z.banks[number]
-
     def vector(self, z):
-        return bytes(z.bank0[RT_VECTOR:RT_VECTOR + 5])
+        return bytes(z.rd(RT_VECTOR + i) for i in range(5))
 
-    def test_boot_routes_every_bank_to_the_idle_vector(self):
+    def assert_nmi_entries(self, z):
+        for index in (0, 8):
+            page = z.mapper.entries[index]
+            at = page * 0x2000 + NMI_ENTRY
+            self.assertEqual(bytes(z.phys[at:at + 3]), JP_VECTOR, "DAT entry %d" % index)
+
+    def test_boot_routes_both_page_zero_images_to_the_idle_vector(self):
         z = self.boot()
         self.assertEqual(self.vector(z), bytes([0xC3, RT_IDLE & 0xFF,
                                                 RT_IDLE >> 8, 0xED, 0x45]))
-        for number in range(7):
-            self.assertEqual(
-                bytes(self.bank(z, number)[NMI_ENTRY:NMI_ENTRY + 3]),
-                JP_VECTOR, "bank %d" % number)
+        self.assert_nmi_entries(z)
 
     def test_the_abi_end_to_end(self):
         z = self.boot()
@@ -87,10 +89,13 @@ class TestRtReplay(HwtestReplay):
         self.assertIn("rt: open 0", trace)
         self.assertIn("rt: held 1", trace)
         self.assertIn("rt: again -4", trace)
+        # 50 ms is 800 ticks.  The wait polls the clock and ends at the
+        # first reading at or past its deadline, and under this NMI load
+        # one reading costs about 23 ticks: the count is 800 plus the
+        # first reading's latency plus up to one reading.
         ticked = int(re.search(r"rt: ticked (\d+)", trace).group(1))
-        self.assertTrue(780 <= ticked <= 840, ticked)
-        self.assertIn("rt: system -4", trace)
-        self.assertIn("rt: reboot -4", trace)
+        self.assertTrue(780 <= ticked <= 860, ticked)
+        self.assertGreater(int(re.search(r"rt: system (-?\d+)", trace).group(1)), 0)
         self.assertIn("rt: child held 2", trace)
         self.assertIn("rt: child open -4", trace)
         self.assertIn("rt: child 7", trace)
@@ -103,11 +108,34 @@ class TestRtReplay(HwtestReplay):
                          bytes([0xC3, RT_IDLE & 0xFF, RT_IDLE >> 8]))
         self.assertEqual(z.rt_hz, 0)
         self.assertEqual(z.ioc_peer.rt_requests[0], (16000, 16))
+        clock = next(r for r in z.ioc_peer.requests if r[0] == 0x50)
+        self.assertEqual(clock[3], bytes([0x80, 0x3E, 0, 6]))
         self.assertEqual(z.ioc_peer.rt_requests[-1][0], 0)
         # A later program can take it again.
         trace = self.run_command(z, "/fs/rt.exe nosupport",
                                  r"rt: nosupport held \d")
         self.assertIn("rt: nosupport 0", trace)
+
+    def test_reboot_with_the_interrupt_open_resets_through_the_ioc(self):
+        z = self.boot()
+        since = len(z.glyphs)
+        z.hid.hid_queue.extend(b"/fs/rt.exe reboot\r")
+        seen = {}
+
+        def reset(_step):
+            seen.update(map_enable=z.mapper.map_enable,
+                        resets=z.hid.host_resets, rt_hz=z.rt_hz)
+            return True
+
+        self.assertIsNotNone(self.drive(z, BUDGET, watch={0x0000}, hook=reset))
+        self.assertEqual(seen, {"map_enable": 0, "resets": 1, "rt_hz": 0})
+        self.assertIn("rt: reboot open 0", self.trace(z, since))
+        since = len(z.glyphs)
+        self.run_to_pattern(z, re.escape(SHELL_PROMPT), since=since, limit=BUDGET)
+        self.assertIn("console: driver OK", self.trace(z, since))
+        self.assertEqual(self.vector(z)[:3], JP_VECTOR[:1] + bytes(
+            [RT_IDLE & 0xFF, RT_IDLE >> 8]))
+        self.assertEqual(z.rt_hz, 0)
 
     def test_a_controller_without_the_rt_clock(self):
         z = self.boot(supported=False)
@@ -128,25 +156,17 @@ class TestRtReplay(HwtestReplay):
         # Every byte read back as written, while NMIs were arriving.
         self.assertRegex(trace, r"rt: xmem objects 6 bad 0 ticked 1")
         self.assertGreater(z.nmi_count, 0)
-        # The NMI entry survived in every bank, and the slot-0 object lies
-        # at 0000h itself: its bytes around the entry are in the bank.
-        for number in range(7):
-            self.assertEqual(
-                bytes(self.bank(z, number)[NMI_ENTRY:NMI_ENTRY + 3]),
-                JP_VECTOR, "bank %d" % number)
-
-        def pattern(obj, at):
-            return (at ^ (at >> 8) ^ (obj * 0x35)) & 0xFF
-
+        # Native process page zero is distinct from object pages. All
+        # six objects retain their exact pattern, including offset0066h.
+        self.assert_nmi_entries(z)
         found = []
-        for number in range(6):
-            page = bytes(self.bank(z, number)[0:0x200])
+        for page in range(0x40, 0x80):
+            data = bytes(z.phys[page * 0x2000:(page + 1) * 0x2000])
             for obj in range(6):
-                if all(page[at] == pattern(obj, at)
-                       for at in range(0x200)
-                       if not NMI_ENTRY <= at < NMI_ENTRY + 3):
-                    found.append((number, obj))
-        self.assertEqual(len(found), 1, found)
+                expected = bytes((at ^ (at >> 8) ^ (obj * 0x35)) & 0xFF for at in range(0x2000))
+                if data == expected:
+                    found.append(obj)
+        self.assertEqual(sorted(found), list(range(6)))
 
     def test_idle_waits_for_an_interrupt_not_a_tick(self):
         z = self.boot()
@@ -164,7 +184,7 @@ class TestRtReplay(HwtestReplay):
         with open(os.path.join(ROOT, "abi", "kos", "rt.h")) as handle:
             cell = int(re.search(r"KOS_IRQ_LAST_SOURCE\s+0x([0-9A-Fa-f]+)u",
                                  handle.read()).group(1), 16)
-        with open(os.path.join(ROOT, "build", "konaos.map")) as handle:
+        with open(os.path.join(ROOT, "build-mk2", "konaos-mk2.map")) as handle:
             mapped = int(re.search(r"([0-9A-F]{8})\s+_irq_active_source",
                                    handle.read()).group(1), 16)
         self.assertEqual(cell, mapped)

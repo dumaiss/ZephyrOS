@@ -1,252 +1,177 @@
-# KonaOS Boot
+# Bootstrap and system launch
 
-The boot image, the reset and copy sequence, the mapping at kernel entry,
-the boot sequence, and how to check a board. The rules are in
-`docs/architecture.md` section 3.
+## The reset environment
 
-## 1. The boot image
+This explains the reset image, SRAM initialization and managed boot lifecycle. [Memory](memory.md) owns page/DAT/stack geometry; [ROMFS](romfs-format.md) owns recovery bytes. Boot uses physical 8 KiB pages throughout.
 
-One 512 KiB image of eight 64 KiB pages:
+Boot is a succession of execution environments, each of which establishes the conditions needed by the next. It begins on a bare processor, without the ordinary facilities of an operating system: there is no allocator, process context, usable native syscall interface, driver registry or filesystem. By the time the shell begins execution, those facilities must exist and agree on the ownership and visibility of memory.
 
-```text
-00000h-0FFFFh   ROM page 0   copied to SRAM bank 0 at reset
-10000h-1FFFFh   ROM page 1   copied to SRAM bank 7 at reset
-20000h-7FFFFh   ROM pages 2-7: the recovery store (read in place, never copied)
-```
+Two dependencies determine the sequence. First, the bootstrap must establish writable memory without relying on a stack in that memory. Second, the nucleus must load its device drivers before it can rely on external storage. The first problem is solved by the stackless ROM bootstrap and the second by carrying a recovery filesystem in ROM. The resulting system can initialize its own software environment even when the SD card is absent.
 
-Every byte that is not linked content or store data is `FFh`. Page numbers
-are independent of SRAM bank numbers: page 1 is the OS page.
+It is useful to distinguish the boot image from the boot program. The image contains everything needed to establish the configured system, including its native executables and drivers. The boot program is an ordinary executable selected by that configuration and launched after the system is ready. The shell is not part of the early assembly bootstrap.
 
-Per page (checked by `tools/pack_image.py`):
+## Keeping ROM visible
 
-```text
-ROM page 0:
-    0000h-002Fh   the stackless reset copier (below the RST 30h vector)
-    0030h-DFFFh   FFh
-    E000h-FEFFh   common code and data (physical SRAM bank 0)
-    FE88h-FFFFh   FFh (the common stack, written only at run time)
+Reset starts at ROM address zero with interrupts disabled by the reset code. The bootstrap cannot use a stack before its SRAM common path is ready. Enabling the DAT must preserve the ROM page supplying the next instruction; ROM writes do not shadow into RAM.
 
-ROM page 1:
-    0000h-002Fh   a byte-identical copy of the reset copier
-    0030h-1FFFh   FFh (the caller window; bank 7 is not visible there)
-    2000h-...     the bank-7 loadable image: fixed code, then cold code
-    ...-DFFFh     FFh (runtime data and stacks, never loaded)
-    E000h-FFFFh   FFh (not visible in mode 11)
+### Establishing the first usable execution environment
 
-ROM pages 2-7:
-    0000h-BFFFh   the store's logical window (docs/romfs-format.md)
-    EEFEh-EF07h   the mirrored ROM-access stub
-    C000h-FFFFh   FFh otherwise
-```
+On reset, instruction fetches reach ROM in pass mode. The bootstrap must preserve that instruction stream while programming the translator. If it enables translation with an entry that maps some other physical page at the PC, the very next opcode would come from the wrong storage. Keeping the ROM bootstrap at logical zero allows the other entries to be used to address the bytes being copied.
 
-The page-1 copier mirror exists because instruction fetch continues while
-the ROM-page latch changes: the copier's bytes must be identical on both
-pages. The store pages' stub mirror exists for the same reason, because
-the ROM-access trampoline switches to mode 00 and the next fetch comes from
-the selected page.
+The lack of a usable stack imposes a less obvious constraint. CALL and PUSH are not simply inconvenient during this phase: they would write into whatever storage the uninitialized stack address happens to select. Even an otherwise correct subroutine would introduce a dependency on memory that boot has not established. The bootstrap consequently performs the early copies and control transfers without stack operations.
 
-## 2. Reset and copy
-
-At reset `PC = 0000h` and the latch is `00h` (page 0, mode 00, bank 0). In
-mode 00 every read, including instruction fetch, comes from ROM while
-writes go to SRAM, so a stackless full-page `LDIR` copies a page.
+The IOC real-time source must also be stopped. Disabling maskable interrupts does not disable an NMI, and an NMI would push a return address before software had an opportunity to respond. The early path establishes a world in which that implicit stack use is not needed before the vectors and stack exist.
 
 ```text
-latch   meaning                     effect
-00h     page 0, mode 00, bank 0     page 0 visible (already so at reset)
---      LDIR 64 KiB                 ROM page 0 -> SRAM bank 0
-27h     page 1, mode 00, bank 7     the next fetch comes from page 1's mirror
---      LDIR 64 KiB                 ROM page 1 -> SRAM bank 7
-10h     mode 10, bank 0             execution continues in SRAM bank 0
---      JP _boot_common_entry       common memory, mode 10
-18h     mode 11, bank 0             bank 7 visible at 2000h-DFFFh
+             bootstrap running from ROM page 00
+                             |
+              program DAT, preserve fetch path
+                             |
+                 enable mapped ROM execution
+                             |
+       ROM source page <--- copy windows ---> SRAM destination
+                             |
+                 writable common image ready
+                             |
+                    jump to common SRAM
+                             |
+       install final contexts / mirror state / writable stack
 ```
 
-`_boot_common_entry` (common code):
+The critical transition is not simply the point at which RAM has been filled. It is the point at which the executing instructions have moved to a region whose identity will survive the final mapping changes. Common memory supplies that region.
 
-1. sets `SP = 0000h` (the stack grows down through `FE88h-FFFFh`);
-2. enters mode 11 over bank 0;
-3. reads the latch back and checks mode 11 over bank 0; on failure it
-   prints `PANIC: banking latch assertion failed` and halts;
-4. initializes the early console;
-5. runs the C runtime setup (section 4);
-6. calls `kernel_main()` in bank 7, which re-checks the latch, prints the
-   banner and continues the boot.
+## Boot stages and their owners
 
-Interrupts stay disabled through all of this. The first `EI` happens when
-the boot program is launched.
+[The bootstrap](../boot/mk2/start.asm) owns reset vectors, copy mappings, SRAM stubs and C runtime entry. [The image packer](../tools/pack_image.py) places linked bytes and recovery data. [Kernel main](../kernel/main.c) initializes allocators/events/RT/IRQs, validates VFS/ROMFS, loads drivers and runs the launcher. [The system description](../systems/production.json) selects driver/store content and boot program.
 
-If `kernel_main()` returns, the boot entry prints `PANIC: kernel_main
-returned` and halts.
+## Low entry vectors
 
-## 3. The boot sequence
+RST 30h, RST 28h and NMI page-zero stubs connect native processes to common gates. Their addresses are [memory/ABI contracts](abi.md), not application entry points. Driver boot/init use the [driver bootstrap interface](../drivers/include/driver.h). The EXE startup block and entry/stack admission belong to [EXE](exe-format.md).
 
-The banner:
+### The low vectors and the shared destination
 
-```text
-KonaOS 0.0
-platform: Zephyr-80
-kernel entry: OK
-serial: OK
-```
+The processor's RST and NMI entry addresses are logical addresses, regardless of which physical page happens to supply page zero. A native process cannot rely on a copy of the nucleus occupying those addresses in its own map. KonaOS constructs low stubs in the relevant page-zero images instead. The stubs reach entry code in the common page, where a context change will not remove the executing instructions.
 
-Each line ends with CRLF. Then `kernel_main()`:
+These vectors provide the bridge between the initial machine setup and later process execution. The bootstrap creates the system's own low-page image; the native executable loader will subsequently create the low-page image of each process. Both must agree with the common crossing code. The bootstrap must therefore finish constructing the system vectors before handing off to the normal runtime.
 
-1. **`irq_init()`**: the IM2 executive (the vector page, the IRQ stacks,
-   the IRQ source table).
-2. **`vfs_init()`**: the ROMFS reader validates the store and the `/system`
-   provider is usable; the handle table and the in-process FILE endpoint are
-   set up. A corrupt store prints the `romfs_diagnose()` lines and panics.
-3. **`driver_load_all("drivers.man")`**: reads the boot manifest with the
-   ROMFS reader and, in load order, copies each driver's segments to their
-   bank-6 addresses, installs its endpoint, publication and dependency
-   records, runs its boot entry once and its hot init once. The SIO driver
-   loads first, so a later failure still has the serial console. A driver
-   failure is a boot failure on the early console.
-4. **The boot launcher** resets the console
-   (`KCONSOLE_OP_RESET`: terminal defaults, a clean screen, input dropped)
-   and runs the configured boot program (the system file's `boot`,
-   compiled in through the generated `boot_program.h`). The system file's
-   `after_exit` setting decides what follows a normal exit:
+## ROM layout
 
-   | event | action |
-   |---|---|
-   | the boot program exits with a status | print `boot: <path> exit <n>`; `relaunch` starts it again, `monitor` starts `/system/monitor.exe` |
-   | the run cannot start (missing, rejected, fault) | print `boot: <path> failed <code>` and start `/system/monitor.exe` |
-   | the monitor exits | start the boot program again |
-   | the monitor itself cannot start | the controlled halt |
-
-   Production boots the shell and relaunches it; the acceptance images run
-   their program once and end at the monitor. A warm reboot re-enters this
-   sequence at step 1 with the console reset.
-
-Acceptance images may add test code at a single marked seam in this
-sequence (`TEST-ONLY HOOK`); production compiles none of it.
-
-## 4. Mapping at kernel entry
-
-```text
-FFFFh +-------------------------------+
-      | bank 0 common                 |  FE88h-FFFFh: the common stack
-E000h +-------------------------------+
-      | bank 7 cold half    32 KiB    |  visible while the window shows bank 7
-6000h +-------------------------------+
-      | bank 7 fixed core   16 KiB    |  always visible in mode 11
-2000h +-------------------------------+
-      | bank 0 (caller)      8 KiB    |
-0000h +-------------------------------+
-```
-
-The linker places `_CODE` at `2000h`, `_WINDOW` at `6000h` and common at
-`E000h`, and derives the two runtime-data bases (`docs/memory.md` section
-2.1). The loadable image never includes the runtime data.
-
-## 5. C runtime setup
-
-1. Zero both runtime areas: `_DATA` (fixed core) and `_WINDOW_DATA` (cold
-   half).
-2. Copy the `_INITIALIZER` image to `_INITIALIZED`.
-3. Run the compiler's static initializers (`_GSINIT`, ended by `_GSFINAL`).
-
-No hosted runtime or library is linked. Calls between C and assembly are
-internal, not a KonaOS ABI.
-
-## 6. The early serial console
-
-SIO channel B (data `22h`, control `23h`), 115,200 baud 8N1, polled,
-interrupts off:
-
-```text
-WR0 = 18h   channel reset
-WR4 = 44h   x16 clock, 1 stop bit, no parity
-WR3 = C1h   receiver on, 8 bits
-WR5 = EAh   transmitter on, 8 bits, DTR, RTS
-WR1 = 00h   interrupts off
-```
-
-Transmit polls RR0 for TX-empty (`04h`) with a finite timeout, so a missing
-terminal cannot hang the kernel. The console does not depend on the board's
-hardware flow control. All of it, strings included, is common memory, so it
-works during mapping changes and kernel failures.
-
-## 7. Build outputs
-
-Everything is generated under `build/` (or the image's own build
-directory):
-
-```text
-konaos.ihx              linker output
-konaos.map              the link map
-page0.bin ... page7.bin the eight ROM pages
-konaos.bin              the 512 KiB image
-zephyr80.bin            an identical copy for MAME
-konaos.manifest.json    sizes, page hashes, store placement, ledgers
-recovery.romfs          the store stream
-store.json              the store manifest (from tools/systemgen.py)
-modules/*.mod           the packed driver images
-modules/drivers.man     the boot manifest
-```
-
-`tools/systemgen.py` generates the store manifest from the image's system
-file. `tools/romfspack.py` packs the store. `tools/pack_image.py` places
-logical store offset `L` at offset `L % C000h` of page `2 + L / C000h`,
-leaves the boot pages alone, and fails the build on any byte linked outside
-its region, a key entry point outside its region, a store over capacity,
-a malformed `RST 30h` vector, conflicting IHX records or a latch write
-from bank 7 outside the upcall shim. `tools/mapcheck.py` runs after every
-link. `make check` proves a clean rebuild reproduces the image.
-
-## 8. Checking a board
-
-`tools/serial_smoke.py` opens SIO channel B (115,200 8N1) with a bounded
-timeout and checks the transcript of one image:
-
-| command | image | checks |
-|---|---|---|
-| `make smoke-hardware` | production `build/konaos.bin` | banner, drivers, shell prompt |
-| `make smoke-hardware-hwtest` | production | types `hwtest` at the shell, checks every stage |
-| `make smoke-hardware-subsystem` | `subsystem-selftest` | the ROMFS-reader acceptance |
-| `make smoke-hardware-process` | `process-selftest` | the process/EXE lifecycle acceptance |
-| `make smoke-hardware-exe2` | `exe2-selftest` | the EXE v2 loader-outcome acceptance |
-| `make smoke-hardware-console-serial` | `console-serial-selftest` | the serial console build |
-| `make smoke-hardware-fs` | `fs-selftest` | the file outcome image (needs a writable card) |
-| `make smoke-hardware-shell` | `console-serial-selftest` | `pwd`, `ls /system`, `hwtest`, `exit` at the shell |
-
-Each target prints the image path and its SHA-256: flash that image, start
-the tool, then press RESET (the acceptance images wait for the tool's
-host-sync sequence). `make hardware-images` builds every image.
-`SERIAL_PORT=` names the device (or `KOS_SERIAL_PORT` and
-`KOS_SERIAL_BAUD`). Host-only targets never touch a serial port.
-
-Manual check of a new ROM:
-
-1. `make clean && make check`; `build/konaos.bin` is 524,288 bytes.
-2. Program it into the ROM.
-3. Connect a 115,200 8N1 terminal to SIO channel B.
-4. Reset: the banner, the driver lines and the shell prompt appear.
-5. Record the image SHA-256, the programmer, the serial adapter and the
-   transcript.
-
-## 9. Emulators
-
-The physical board is the reference. The simulator (`tests/z80sim.py`)
-replays images for the host tests.
-
-The Zephyr-80 checkout's MAME machine, `zephyr80` (`Code/MODERN/Emulator`),
-runs this tree's images unchanged: `build/konaos.bin` (or its copy
-`zephyr80.bin`) with the V9958 screen, the USB keyboard, the sound card and an
-SD card image or host folder as the card, and the serial-console image on a
-pty. In that checkout:
-
-| Document | What |
+| ROM pages | Contents |
 |---|---|
-| `Code/MODERN/Emulator/docs/build-and-run.md` | building MAME, preparing images and cards, the options, headless runs, save states, failure diagnostics |
-| `Code/MODERN/Emulator/docs/zephyr80-device-model.md` | what each device models and on what evidence |
-| `Code/MODERN/Emulator/docs/zephyr80-debugging.md` | the `konaos` plugin: symbols, bank-aware breakpoints, the console as text |
-| `Code/MODERN/Emulator/tests/README.md` | the scripted cases and the acceptance group |
+| `00h` | Stackless reset/bootstrap |
+| `01h–04h` | Fixed nucleus and cold set 0 |
+| `05h–06h` | Cold set 1 |
+| `07h` | Common image |
+| `08h–2Bh` | Recovery capacity: 36 pages / 288 KiB |
+| `2Ch–3Fh` | Remaining ROM capacity |
 
-The emulator is a developer tool: nothing in this tree's build or
-`make check` uses it, and its results are not board results. Timing, real
-USB devices, the analogue outputs and the `LD A,I` IFF2 behaviour are checked
-on the board (section 8). The SDK's `make run` starts it for one program
-(`docs/sdk.md`, section 11.1).
+The file is 512 KiB. Recovery payload occupies only the pages needed by its actual length within the capacity range; the packer's last-page field describes that occupied extent. Unused image bytes are `FFh`. [Memory](memory.md#working-images-and-stack-reservations) owns SRAM destinations and stack reservations.
+
+### Why the recovery store stays in ROM
+
+The fixed nucleus, cold sets and common page are linked for their runtime addresses but supplied in the boot image as physical ROM pages. Boot installs them in their SRAM destinations so that their runtime data and code can be used according to the system mapping. The recovery store is different: it is a read-only collection of files, not another code region to shadow into RAM at reset.
+
+Keeping that store in ROM avoids committing scarce SRAM to a second copy of every driver and recovery executable. Files can be read through the memory windows when needed. Driver code and native executable images acquire their own runtime storage as the loader installs them. The distinction between the packed ROM extent and its capacity also means that a smaller configured store need not contain meaningful data throughout the entire reserved area.
+
+The [ROMFS specification](romfs-format.md) describes the format and the [memory chapter](memory.md) explains how physical source pages become visible for copying.
+
+## Reset to launcher
+
+The stackless pass-mode path stops the IOC RT source, establishes DAT mappings that keep ROM page zero executable, and copies fixed/cold/common bytes into SRAM through source/destination page pairs. It constructs system page-zero stubs before entering common SRAM. Common setup rewrites final mirrors, selects system context and establishes SP before calls/runtime work.
+
+Runtime initialization copies initialized fixed data and zeros the fixed/cold data areas it owns. The entire common page is not implicitly cleared: individual subsystems initialize their state. The final handoff checks system page zero, nucleus entries and shared common mapping.
+
+Kernel initialization reserves nucleus pages, initializes events and the idle RT vector, and enables the IRQ executive before driver startup. VFS validates the recovery store; the loader resolves `drivers.man`, copies domains and invokes required boot/init entries.
+
+Production launches `/system/shell.exe`. The launcher attempts console reset before each launch. A program-load failure selects `/system/monitor.exe`; failure to load the fallback halts. After a successful fallback exit the configured program is retried. The configured after-exit policy controls normal relaunch/monitor selection.
+
+### The runtime handoff
+
+When the bootstrap enters common SRAM, the instructions no longer depend on low ROM staying mapped. It can establish the final system page zero and finish the translator state. Both DAT contexts must retain the common page at their highest entry so that the native crossing machinery can later use it. Early mapper programming occurred before a writable mirror was available; this is why final initialization explicitly writes the full mirror state rather than assuming the initial values were recorded.
+
+Only after the stack is ready does conventional subroutine execution become safe. The C runtime must then establish the data expected by the linked nucleus. The ROM-to-RAM copy and C initialization are separate activities: one installs the page images and the other initializes the runtime sections according to their link layout. A zero-initialized section has no requirement to carry a full copy of its eventual zero bytes in the ROM payload. Conversely, the common page contains carefully placed executable code and state and cannot simply be erased as though it were one large BSS.
+
+### Establishing the services
+
+The nucleus can now use ordinary calls, but that does not mean it is ready to run applications. Before giving pages to a process or driver it establishes the ownership of its own pages. It initializes interrupt, event and real-time machinery before admitting drivers that may rely on those facilities. At this point the system has a mechanism for managing memory and asynchronous hardware activity, but not yet the configured device services.
+
+The read-only ROMFS solves the remaining bootstrap dependency. Its directory must be admitted before a file is used as executable input. The driver manifest selects the configured images and their order. Loading a driver gives its segments persistent storage in the driver domain; initialization establishes its hardware and service state. These are distinct from the creation of an ordinary child process: a driver remains resident so that its state and endpoints are available after an initialization call returns.
+
+The driver sequence is determined by the host configuration. A provider that depends on another service needs that dependency to have been resolved and made available by the time it is initialized. Doing this work during system composition reduces the need for runtime service discovery on the Z80. The [driver image](module-format.md) and [device chapter](devices.md) explain the contracts that make that composition possible.
+
+### Launching the first native program
+
+The launcher does not simply jump into a shell embedded in the nucleus. It resolves and loads the configured executable through the established native execution machinery. The loader gives the program its primary pages, constructs its startup environment, and prepares any segment objects. The program runs in the working context with its own stack and the shared high page. At this point the same native ABI that a subsequently launched application uses is available to the shell.
+
+```text
+ Bootstrap           Nucleus                  Drivers                 Application
+ ROM fetch
+     | copy images
+     v
+ common SRAM -----> C startup
+                      | reserve pages
+                      | initialize IRQ/event/RT
+                      | validate ROMFS
+                      | load manifest --------> allocate domain
+                      |                         initialize services
+                      | <---------------------- return
+                      | reset console
+                      | load shell --------------------------------> EXE entry
+                      |                                               shell prompt
+                      | <-------------------------------------------- exit
+                      | apply configured after-exit policy
+```
+
+This arrangement separates recovery and launch policy from the implementation of the kernel. A replacement boot program can be selected by the system description without becoming part of the stackless reset code. A load failure is likewise a launcher-level event: the system may still possess a functioning nucleus and driver set and can attempt the monitor instead.
+
+### What to inspect at each boundary
+
+| Last usable context | Expected observation | What becomes safe next |
+|---|---|---|
+| Pass-mode ROM | The next opcode remains on bootstrap ROM when translation starts. The IOC RT source is stopped. | Copy through independently selected ROM and SRAM entries. |
+| Bootstrap copy map | Fixed, both cold sets and common have SRAM backing. System low stubs exist. | Transfer instruction fetch to common SRAM. |
+| Common SRAM | Both mirror arrays describe the final mappings and SP is established. | CALL, PUSH and C runtime initialization. |
+| System context | Page ownership, idle RT route and IRQ infrastructure exist. | Validate recovery metadata and call driver boot/init. |
+| Native working context | Entry, permanent stack, startup block and shared common are visible together. | Start the selected EXE and use the native gates. |
+
+At a reset failure, record the last completed boundary. A ROMFS diagnostic already implies successful SRAM handoff and C startup. A shell-load diagnostic also implies that required driver initialization completed. Those observations narrow the fault before a monitor command is available.
+
+## Conditions for a safe handoff
+
+No CALL/PUSH or implicit stack use is allowed before stack setup. The IOC RT source remains stopped while the bootstrap cannot service NMI. The low vector bytes and common crossing code must remain executable across context changes.
+
+Mirror-first updates are mandatory once common SRAM is available. Early boot writes performed before RAM can store mirrors are the documented exception, repaired by final common setup. Drivers are loaded only after recovery metadata validates. Bootstrap/runtime state and permanent region bounds must agree with linked placement.
+
+## Panic, fallback and reboot
+
+Corrupt recovery metadata is diagnosed through the polled early console and panics before normal driver execution. A required driver load/init failure stops boot; there is no automatic serial fallback that treats it as success. The normal console can be absent or fail after driver initialization, with diagnostics falling back to early output.
+
+The native reboot syscall requests IOC reset: missing IOC is `ENODEV`, RT ownership can refuse it, and a returning reset attempt is `EIO` regardless of provider result. It does not locally jump to ROM or prove every peripheral has stopped.
+
+### Recovery is not a single fallback
+
+It matters where boot fails. Before common memory and the stack exist, native software cannot be invoked to inspect the machine. A failure during nucleus initialization occurs in a different environment: code and writable memory exist, but the configured console and filesystem providers may not. The polled early serial path is valuable precisely because it requires fewer dependencies than those providers.
+
+A required driver failure is not equivalent to a missing shell. Continuing after an essential provider fails would present later programs with a configuration that the system never successfully established. A shell load failure, by contrast, occurs after the launcher is reached and allows a monitor to be attempted using the already established environment. This explains why the production system has both a fatal boot path and a program-level fallback rather than treating every failure as a reason to start the monitor.
+
+Once native programs are running, reboot is another boundary: it requests the hardware controller to reset the machine, not a software return to the bootstrap's first address. Jumping to ROM without resetting the mapper, device state and real-time source would not recreate the conditions assumed by reset code. The documented errors distinguish a request that cannot be issued from an attempt that fails to reset the machine.
+
+## Early console and image capacity
+
+Copy units and recovery capacity are fixed by platform constants. Stack reservations and packed-common ceiling are [separate memory constraints](memory.md#linked-budgets). The early console has bounded polling and can drop characters; its output is diagnostic evidence, not a lossless transport guarantee.
+
+## Implementation locator
+
+| Source | Responsibility |
+|---|---|
+| [Reset/runtime source](../boot/mk2/start.asm) | Stackless copy and handoff |
+| [Main](../kernel/main.c) | Initialization, failure policy and launcher |
+| [ROMFS reader](../kernel/romfs/romfs.c) | Store admission |
+| [Driver loader](../kernel/driver/driver_loader.c) | Persistent domains and boot/init |
+| [System generator](../tools/systemgen.py) | Configured program and store manifest |
+| [Image packer](../tools/pack_image.py) | ROM placement and capacity refusal |
+| [Reboot implementation](../kernel/syscall.c) | IOC reset request |
+
+## Further reading
+
+[Architecture](architecture.md) · [Memory](memory.md) · [Recovery format](romfs-format.md) · [Driver image](module-format.md) · [Monitor](monitor.md)

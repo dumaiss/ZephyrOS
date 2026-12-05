@@ -3,6 +3,29 @@
 	.module kos_strcmp
 	.globl _strcmp
 	.area _CODE
+; ----------------------------------------------------------------------
+; Routine: _strcmp
+; Purpose:
+;   Compare unsigned NUL strings for ordering.
+; Entry:
+;   HL/DE=readable NUL strings.
+; Exit:
+;   DE=exact signed16 unsigned-byte difference or0.
+; Clobbers:
+;   AF, C, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Unsigned byte comparisons; source not modified; no bounds/null checks. No
+;   local stack/IFF/mapping change.
+; ----------------------------------------------------------------------
 _strcmp::
 	ld	a,(de)
 	cp	(hl)

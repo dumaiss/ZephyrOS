@@ -3,6 +3,10 @@
 
 #include "widget_internal.h"
 
+/**
+ * @brief Find first NUL before size-1 or return size-1. Caller supplies nonnull buffer and
+ * positive size; does not terminate or mutate it.
+ */
 static uint16_t w_input_length(const char *buffer, uint16_t size)
 {
 	uint16_t length = 0u;
@@ -14,6 +18,10 @@ static uint16_t w_input_length(const char *buffer, uint16_t size)
 	return length;
 }
 
+/**
+ * @brief Blank visible input width then draw bounded buffer slice at offset. Caller bounds
+ * length/offset and coordinates; fill failures are ignored and no flush occurs.
+ */
 static void w_input_draw(uint8_t x, uint8_t y, uint8_t width,
 			 uint16_t offset, const char *buffer,
 			 uint16_t length)
@@ -36,6 +44,17 @@ static void w_input_draw(uint8_t x, uint8_t y, uint8_t width,
 	}
 }
 
+/**
+ * @brief Edit caller buffer in place with insertion/deletion and horizontal viewport, returning
+ * one on ENTER, zero on ESC or EINVAL for admission/flush failure. Initial scan forces
+ * termination at size-1; ESC retains edits and cursor changes. Buffer remains caller-owned; no
+ * saved-screen/cursor rollback occurs.
+ * Implementation walkthrough:
+ * 1. Validate buffer and active window.
+ * 2. Force bounded NUL and draw initial viewport before blocking.
+ * 3. Handle editing in place; ESC retains all edits.
+ * 4. Recenter visible slice after changes and flush; error does not undo buffer.
+ */
 int tui_input_run(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 		  uint16_t buffer_size)
 {
@@ -48,12 +67,14 @@ int tui_input_run(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 	tui_key_t key;
 	uint16_t i;
 
+	/* Phase 1: Validate buffer and active window. */
 	if (buffer == (char *)0 || buffer_size == 0u || width == 0u) {
 		return -KOS_EINVAL;
 	}
 	if (tui_get_window(&window) < 0) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2: Force bounded NUL and draw initial viewport before blocking. */
 	length = w_input_length(buffer, buffer_size);
 	buffer[length] = '\0';
 	position = length;
@@ -75,6 +96,7 @@ int tui_input_run(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 		return -KOS_EINVAL;
 	}
 
+	/* Phase 3: Handle editing in place; ESC retains all edits. */
 	for (;;) {
 		key = tui_getkey();
 		changed = 0u;
@@ -137,6 +159,7 @@ int tui_input_run(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 		if (changed == 0u) {
 			continue;
 		}
+	/* Phase 4: Recenter visible slice after changes and flush; error does not undo buffer. */
 		if (room == 0u) {
 			offset = 0u;
 		} else {

@@ -40,9 +40,9 @@ from replay import SHELL_PROMPT  # noqa: E402
 from test_hwtest_sim import HwtestReplay  # noqa: E402
 from test_mod import load_driver, pack_driver, simple_image  # noqa: E402
 
-DEVTEST_EXE = os.path.join(ROOT, "build", "user", "devtest.exe")
+DEVTEST_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "devtest.exe")
 DEV_NAME = "DEVTEST.EXE"
-MODULE_DIR = os.path.join(ROOT, "build", "modules")
+MODULE_DIR = os.path.join(ROOT, "build-mk2", "sys", "modules")
 V9958_JSON = os.path.join(ROOT, "drivers", "v9958", "v9958.json")
 V9958_CONTAINER = os.path.join(MODULE_DIR, "v9958.mod")
 
@@ -167,7 +167,7 @@ class DeviceReleaseHost(unittest.TestCase):
 
     def test_packed_store_carries_the_release_flag(self):
         if not os.path.exists(V9958_CONTAINER):
-            self.skipTest("the driver images have not been packed")
+            self.fail("the driver images have not been packed")
         with open(V9958_CONTAINER, "rb") as handle:
             endpoints = container_endpoints(handle.read())
         flags = [fields[3] for fields in endpoints]
@@ -214,7 +214,7 @@ class DeviceReplay(HwtestReplay):
     def setUp(self):
         self.load_image()
         if not os.path.exists(DEVTEST_EXE):
-            self.skipTest("%s missing; run make" % DEVTEST_EXE)
+            self.fail("%s missing; run make" % DEVTEST_EXE)
 
     def start(self, card=True, extra_files=None):
         files = dict(extra_files or {})
@@ -240,7 +240,7 @@ class DeviceReplay(HwtestReplay):
                     "io": entry["io_base"] or 0,
                     "bulk": entry["bulk_base"] or 0}[role]
             self._state_address = base + report["symbols"]["_v9958_state"]
-        return z.banks[6][self._state_address:self._state_address + 64]
+        return bytes(z.phys[self.driver_physical(z, self._state_address + i)] for i in range(64))
 
     def dropped(self, z):
         """`dropped` sits after the exclusive flag: the struct packs one
@@ -258,7 +258,6 @@ class DeviceReplay(HwtestReplay):
         on while a takeover is held."""
         needle = expect.encode("ascii")
         for i in range(limit):
-            self.skip_delay(z)
             self.feed(z)
             z.step()
             if i % 0x1FF == 0 and needle in bytes(z.sio_tx)[since:]:
@@ -529,7 +528,6 @@ class TestWarmReboot(DeviceReplay):
         steps = 0
         while steps < limit:
             for _ in range(0x1FFF):
-                self.skip_delay(z)
                 self.feed(z)
                 z.step()
             steps += 0x1FFF

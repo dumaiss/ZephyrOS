@@ -1,3 +1,7 @@
+; State/layout: common FD00h vector page plus FE00h guard; init owns runtime
+; writes before IM2 enable. The linked FF target word is literal image data,
+; not a callback table for every vector value. irq_vector_guard is an address alias.
+
 ; Linked FFh-vector guard identity.  The full page is initialized by
 ; irq_arch_init before IM2 is enabled; this word makes the final image's
 ; FDFFh/FE00h relationship independently checkable.

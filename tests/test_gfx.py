@@ -54,16 +54,18 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from test_hwtest_sim import KEEP_CONTENT, KEEP_NAME, HwtestReplay  # noqa: E402
 from test_ioc import struct_member_order  # noqa: E402
-from replay import SHELL_PROMPT  # noqa: E402
+from replay import SHELL_PROMPT, not_built_for, shell_process, process_here  # noqa: E402
+from cpu_fixture import flat_machine  # noqa: E402
 import z80sim  # noqa: E402
-from z80sim import IocCommandPeer  # noqa: E402
+from z80sim import IocCommandPeer, read_symbols  # noqa: E402
 
-GFXTEST_EXE = os.path.join(ROOT, "build", "user", "gfxtest.exe")
+GFXTEST_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "gfxtest.exe")
+GFXTEST_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "gfxtest", "gfxtest.map")
 PVIEW_EXE = os.path.join(ROOT, "UserSoftware", "PView", "build", "user",
                          "pview.exe")
 GFXDEMO_EXE = os.path.join(ROOT, "UserSoftware", "GfxDemo", "build",
                            "user", "gfxdemo.exe")
-GFXMOUSE_EXE = os.path.join(ROOT, "build", "user", "gfx_mouse.exe")
+GFXMOUSE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "gfx_mouse.exe")
 FIXTURES = os.path.join(ROOT, "tests", "gfx", "fixtures")
 FONT_ASSET = os.path.join(ROOT, "drivers", "v9958", "assets",
                           "font_cp850_6x8.inc")
@@ -73,7 +75,7 @@ DEV_NAME = "GFXTEST.EXE"
 PVIEW_DEV = "PVIEW.EXE"
 GFXDEMO_DEV = "GFXDEMO.EXE"
 GFXMOUSE_DEV = "GFXMOUSE.EXE"
-MODULE_DIR = os.path.join(ROOT, "build", "modules")
+MODULE_DIR = os.path.join(ROOT, "build-mk2", "sys", "modules")
 PROTOCOL_H = os.path.join(ROOT, "abi", "kos", "protocol.h")
 KVIDEO_H = os.path.join(ROOT, "abi", "kos", "kvideo.h")
 MAKEFILE = os.path.join(ROOT, "Makefile")
@@ -81,7 +83,7 @@ GFX_SRC = os.path.join(ROOT, "user", "sdk", "gfx", "src")
 GFX_V9958 = os.path.join(GFX_SRC, "backends", "v9958")
 # The drawing modules: every routine that draws or moves pixels.
 GFX_DRAW_ASM = ("gfx_cmd.asm", "gfx_ellipse.asm", "gfx_text.asm",
-                "gfx_atlas_draw.asm", "gfx_upload.asm")
+                "gfx_atlas_draw.asm", "gfx_upload.asm", "gfx_upload_lz.asm")
 EXE_MK = os.path.join(ROOT, "user", "sdk", "exe.mk")
 GFX_H = os.path.join(ROOT, "user", "sdk", "include", "kos", "gfx.h")
 FONTPACK = os.path.join(ROOT, "tools", "fontpack.py")
@@ -287,6 +289,12 @@ class GfxHostTests(unittest.TestCase):
         for name in ("_gfx_upload_begin::", "_gfx_upload_write::",
                      "_gfx_upload_end::"):
             self.assertIn(name, upload)
+        # The LZ block upload is a member of its own: a program that
+        # streams plain pixels links no decoder.
+        self.assertIn("gfx_upload_lz.asm", exe_mk)
+        self.assertNotIn("_gfx_upload_lz", upload)
+        self.assertIn("_gfx_upload_lz::", read_text(
+            os.path.join(GFX_V9958, "gfx_upload_lz.asm")))
 
     def test_batch_and_primitives_surface(self):
         """The public header declares the batch and the rectangle
@@ -367,9 +375,9 @@ class GfxHostTests(unittest.TestCase):
         libgfx member references them: a program that never calls
         gfx_pointer_* links no pointer code.  The state the mode set
         clears lives in the port layer."""
-        build = os.path.join(ROOT, "build", "user", "sdk", "gfx")
+        build = os.path.join(ROOT, "build-mk2", "sys", "user", "sdk", "gfx")
         if not os.path.isdir(build):
-            self.skipTest("%s missing; run make" % build)
+            self.fail("%s missing; run make" % build)
         entries = ("_gfx_pointer_show", "_gfx_pointer_hide",
                    "_gfx_pointer_shape", "_gfx_pointer_install")
         members = {}
@@ -413,9 +421,8 @@ class VdpClockUnit(unittest.TestCase):
     duration model keeps CE busy for the modeled T-states."""
 
     def test_register_write_timestamps_are_tstates(self):
-        z = z80sim.PythonZ80(bytearray(0x10000), bytearray(0x10000))
+        z = flat_machine()
         z.vdp_peer = z80sim.V9958Peer()
-        z.latch = 0x08  # flat SRAM: writes and fetches hit bank 0
         # ld a,2Eh (7) ; out (A1h),a (11) ; ld a,AEh (7) ;
         # out (A1h),a (11) = one R#2E write, 36 T-states;
         # three nops (12), the same write again: exactly 48 apart.
@@ -467,7 +474,7 @@ class GfxReplay(HwtestReplay):
     def setUp(self):
         self.load_image()
         if not os.path.exists(GFXTEST_EXE):
-            self.skipTest("%s missing; run make" % GFXTEST_EXE)
+            self.fail("%s missing; run make" % GFXTEST_EXE)
         with open(os.path.join(MODULE_DIR, "v9958.report.json"),
                   encoding="utf-8") as handle:
             self.dispatch = json.load(handle)["endpoints"][0]["dispatch"]
@@ -517,14 +524,9 @@ class GfxReplay(HwtestReplay):
         the sdcccall(0) argument), recording the op of every hit, until
         `until(z)` is true."""
         for step in range(limit):
-            # The driver runs in OS mode (11) from bank 6; a program's own
-            # code at the same address (a placed program's home zone or
-            # far segment, 8000h-BFFFh) or the nucleus's (bank 7) is not
-            # a dispatch.
-            if (z.pc == self.dispatch and (z.latch & 0x18) == 0x18 and
-                    z.bank_of(z.pc) == 6):
+            # The physical driver domain qualifies the shared address.
+            if z.pc == self.dispatch and self.driver_here(z, self.dispatch):
                 ops.append(z.rd(z.hl))
-            self.skip_delay(z)
             self.feed(z)
             self.step(z)
             if step % 0x1FF == 0:
@@ -610,7 +612,6 @@ class GfxReplay(HwtestReplay):
         for _ in range(limit):
             if until(z):
                 return
-            self.skip_delay(z)
             self.feed(z)
             self.step(z)
         self.fail("the peer never settled (PC=%04X)" % z.pc)
@@ -688,7 +689,7 @@ class GfxReplay(HwtestReplay):
         base = {"hot": entry["hot_base"], "io": entry["io_base"] or 0,
                 "boot": entry["boot_base"]}[role]
         address = base + report["symbols"]["_v9958_state"]
-        return z.banks[6][address + 20]
+        return z.phys[self.driver_physical(z, address + 20)]
 
 
 class TestDirectInfo(GfxReplay):
@@ -734,7 +735,8 @@ class TestGfxYae(GfxReplay):
     cover whole-group: the page is rebuilt here from the picture and
     each call's effect - a masked palette pixel (old & 07h) | (index <<
     4) | 08h, a whole-group HMMV byte (index << 4) | 08h, an XOR index
-    << 4, opaque text widened to its outer group edges - and compared
+    << 4, opaque text widened to its outer group edges, GFX_TEXT_CELL
+    text keeping bits 2-0 of the groups it covers in part - and compared
     byte for byte."""
 
     @staticmethod
@@ -784,6 +786,14 @@ class TestGfxYae(GfxReplay):
                     page[y][101 + 6 * index + bit] = cells[bit]
             for x in (113, 114, 115):
                 whole(x, y, 1)
+        for row in range(8):                 # cell "Hi" at 149..160
+            y = 170 + row
+            for index, code in enumerate(b"Hi"):
+                cells = g7_text_row(font, code, row, 0xF8, 0x18)
+                for bit in range(6):
+                    x = 149 + 6 * index + bit
+                    page[y][x] = cells[bit] if 152 <= x < 160 else \
+                        cells[bit] | (page[y][x] & 0x07)
         for row in range(8):                 # transparent "OK" at 30
             for index, code in enumerate(b"OK"):
                 ink = g7_text_row(font, code, row, 1, 0)
@@ -803,7 +813,6 @@ class TestGfxYae(GfxReplay):
         steady = 0
         count = 0
         for _step in range(EXEC_BUDGET * 4):
-            self.skip_delay(z)
             self.feed(z)
             self.step(z)
             now = len(z.vdp.commands)
@@ -845,7 +854,7 @@ class TestGfxYae(GfxReplay):
                            SHELL_PROMPT in "".join(z.glyphs[since:]))
         self.settle(z, lambda z: z.vdp.regs[8] == 0x08)
         fresh = self.trace(z, since)
-        self.assertIn("gfxtest: yae 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+        self.assertIn("gfxtest: yae 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
                       "-2 0 0 -6 -2 0", fresh)
         self.assertIn("gfxtest: yae done", fresh)
         self.assertNotIn("FAIL", fresh)
@@ -870,10 +879,32 @@ class TestGfxUpload(GfxReplay):
         ops = []
         since = len(z.glyphs)
         z.hid.hid_queue.extend(b"/fs/gfxtest.exe upload\r")
+        # The stream loop's calls, timed entry to return in the
+        # program's bank (interrupt services left out): (length, T).
+        stream = read_symbols(GFXTEST_MAP)["_gfx_v9958_io_stream_vram"]
+        streams = []
+        open_call = []
+        app = []
+
+        def watch(z):
+            if not app:
+                if OPS_ACQUIRE in ops:  # the program's bank from here
+                    app.append(shell_process(self, z))
+            elif open_call:
+                length, start, sp, back = open_call[0]
+                if z.pc == back and z.sp == sp + 2:
+                    streams.append((length, z.tstates - start -
+                                    self.irq_time(start, z.tstates)))
+                    del open_call[:]
+            elif z.pc == stream and process_here(self, z) == app[0]:
+                open_call.append((z.de, z.tstates, z.sp,
+                                  z.rd(z.sp) | (z.rd(z.sp + 1) << 8)))
+            return OPS_RELEASE in ops
+
         # Each rectangle's stream starts its own pattern at offset 0
         # (gfxtest's `at` restarts per run), so every row is checked
         # against the matching slice from the pattern's beginning.
-        self.run_recording(z, ops, lambda z: OPS_RELEASE in ops)
+        self.run_recording(z, ops, watch)
         peer = z.vdp
         pattern = bytes(upload_byte(i) for i in range(4096))
         for base, rows, row_bytes, stride, _length in UPLOAD_RECTS:
@@ -893,6 +924,18 @@ class TestGfxUpload(GfxReplay):
             self.assertEqual(peer.vram[base:base + 16],
                              pattern[row * 16:(row + 1) * 16],
                              "overlong row %u" % row)
+        # The stream loop: 16 OUTIs and a JP NZ per 16 bytes.  The
+        # full-width rectangle in one 4,096-byte call pins the T-states
+        # a byte (+10 %); the 1-byte calls run the remainder loop.
+        full = [t for length, t in streams if length == 4096]
+        self.assertEqual(len(full), 1, streams)
+        per_block = full[0] / 16
+        print("gfx stream: 4096 B %d T, %.2f T a byte, %.0f T a 256-byte "
+              "block" % (full[0], full[0] / 4096, per_block))
+        self.assertLessEqual(full[0], PIN_STREAM_4096,
+                             "the 4 KiB stream %d T (target 16.6 T a byte)"
+                             % full[0])
+        self.assertTrue(any(length == 1 for length, _t in streams))
 
         self.run_recording(z, ops, lambda z:
                            SHELL_PROMPT in "".join(z.glyphs[since:]))
@@ -904,6 +947,56 @@ class TestGfxUpload(GfxReplay):
         self.assert_restored(z, before)
         self.assertEqual(self.exclusive(z), 0,
                          "the exclusive flag survived the run")
+
+
+class TestGfxUploadLz(GfxReplay):
+    """`gfxtest uploadlz`: one LZ block (literals and an overlapping
+    match) decoded and streamed into 16 full-width rows, the refusal
+    outside an upload and the decoded bytes refused past the end."""
+
+    def test_block_streams_and_refusals(self):
+        import kimglz
+        z = self.start()
+        before = self.snapshot(z)
+        ops = []
+        since = len(z.glyphs)
+        untouched = bytes(z.vdp.vram[400 * 256:400 * 256 + 2048])
+        z.hid.hid_queue.extend(b"/fs/gfxtest.exe uploadlz\r")
+        self.run_recording(z, ops, lambda z: OPS_RELEASE in ops)
+        pattern = bytes(upload_byte(i) for i in range(4096))
+        block = bytes([0xFF, 1]) + pattern[:16] + bytes([16, 0]) + \
+            bytes([0xFF] * 15 + [236, 0, 0, 0])
+        self.assertEqual(kimglz.decode_block(block), pattern)
+        start = 100 * 256
+        self.assertEqual(bytes(z.vdp.vram[start:start + 4096]), pattern)
+        self.assertEqual(bytes(z.vdp.vram[400 * 256:400 * 256 + 2048]),
+                         untouched, "the refused block wrote nothing")
+        self.run_recording(z, ops, lambda z:
+                           SHELL_PROMPT in "".join(z.glyphs[since:]))
+        self.settle(z, lambda z: z.vdp.regs[8] == 0x08)
+        fresh = self.trace(z, since)
+        self.assertIn("gfxtest: uploadlz 4096 -2 -2", fresh)
+        self.assertIn("gfxtest: uploadlz PASS", fresh)
+        self.assert_hold_sequence(ops)
+        self.assert_restored(z, before)
+
+
+class TestGfxLzRoundTrip(unittest.TestCase):
+    """tools/kimglz.py: encode and decode give the payload back, block
+    by block (a match overlapping its destination, long runs, data that
+    does not compress)."""
+
+    def test_round_trip(self):
+        import kimglz
+        import random
+        rng = random.Random(7)
+        noise = bytes(rng.randrange(256) for _ in range(5000))
+        runs = bytes([7] * 3000) + bytes(range(256)) * 20
+        for payload in (noise, runs, noise[:40] * 300, bytes(40704)):
+            data = kimglz.encode(payload)
+            self.assertEqual(kimglz.decode(data), payload)
+            self.assertEqual(len(kimglz.blocks(data)),
+                             (len(payload) + 4095) // 4096)
 
 
 class TestGfxReopen(GfxReplay):
@@ -991,9 +1084,10 @@ class TestPView(GfxReplay):
 
     def setUp(self):
         super().setUp()
-        if not os.path.exists(PVIEW_EXE):
-            self.skipTest("%s missing; run make -C UserSoftware/PView"
-                          % PVIEW_EXE)
+        reason = not_built_for(PVIEW_EXE, "mk2",
+                               "make -C UserSoftware/PView BOARD=mk2")
+        if reason:
+            self.fail(reason)
 
     def pview_keyed(self, z, ops, card_file):
         """Run pview on `card_file`; stop at the key block, where the
@@ -1571,7 +1665,6 @@ class TestGfxShapes(GfxReplay):
         steady = 0
         count = 0
         for _step in range(EXEC_BUDGET * 3):
-            self.skip_delay(z)
             self.feed(z)
             self.step(z)
             now = len(draws())
@@ -1656,7 +1749,6 @@ class TestGfxShapes(GfxReplay):
         steady = 0
         count = 0
         for _step in range(EXEC_BUDGET * 3):
-            self.skip_delay(z)
             self.feed(z)
             self.step(z)
             now = len(draws())
@@ -1869,6 +1961,9 @@ PIN_ATLAS_G6S = 13500
 PIN_ATLAS_BUILD = 80800
 PIN_ATLAS_TRANS = 9100
 PIN_ATLAS_G7 = 14400
+# The stream loop's 4,096-byte call (gfx_v9958_io_stream_vram): the
+# measured figure + 10 %.
+PIN_STREAM_4096 = 75750
 
 
 # 60 Hz at the emulated 10 MHz CPU; the retrace is the frame's last
@@ -1909,7 +2004,6 @@ class TestGfxPages(GfxReplay):
             steady = 0
             seen = 0
             for _step in range(EXEC_BUDGET * 3):
-                self.skip_delay(z)
                 self.feed(z)
                 self.step(z)
                 now = len(draws())
@@ -2351,7 +2445,6 @@ class TestGfxAtlas(GfxReplay):
             steady = 0
             seen = 0
             for _step in range(EXEC_BUDGET * 3):
-                self.skip_delay(z)
                 self.feed(z)
                 self.step(z)
                 now = len(draws())
@@ -2369,7 +2462,6 @@ class TestGfxAtlas(GfxReplay):
             between the keys are transient: the program never parks
             there, so no quiet window)."""
             for _step in range(EXEC_BUDGET):
-                self.skip_delay(z)
                 self.feed(z)
                 self.step(z)
                 if len(draws()) >= count:
@@ -2895,7 +2987,7 @@ class TestGfxMouse(GfxReplay):
     def setUp(self):
         super().setUp()
         if not os.path.exists(GFXMOUSE_EXE):
-            self.skipTest("%s missing; run make" % GFXMOUSE_EXE)
+            self.fail("%s missing; run make" % GFXMOUSE_EXE)
 
     def test_pointer_follows_paints_and_switches(self):
         with open(GFXMOUSE_EXE, "rb") as handle:
@@ -2957,7 +3049,7 @@ class TestGfxDemo(GfxReplay):
     def setUp(self):
         super().setUp()
         if not os.path.exists(GFXDEMO_EXE):
-            self.skipTest("%s missing; run make -C UserSoftware/GfxDemo"
+            self.fail("%s missing; run make -C UserSoftware/GfxDemo"
                           % GFXDEMO_EXE)
 
     def test_demo_draws_and_restores(self):

@@ -50,11 +50,11 @@ VFS_H = os.path.join(ROOT, "kernel", "vfs", "vfs.h")
 IPC_C = os.path.join(ROOT, "kernel", "ipc", "ipc.c")
 HID_JSON = os.path.join(ROOT, "drivers", "hid", "hid.json")
 HID_H = os.path.join(ROOT, "drivers", "hid", "hid_driver.h")
-MODULES = os.path.join(ROOT, "build", "modules")
+MODULES = os.path.join(ROOT, "build-mk2", "sys", "modules")
 HID_MOD = os.path.join(MODULES, "hid.mod")
 PLAN = os.path.join(MODULES, "drivers.plan.json")
-MOUSE_EXE = os.path.join(ROOT, "build", "user", "mouse.exe")
-MOUSE_MAP = os.path.join(ROOT, "build", "user", "mouse", "mouse.map")
+MOUSE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "mouse.exe")
+MOUSE_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "mouse", "mouse.map")
 
 # The script: one entry per CMD_HID_MOUSE the controller answers, a
 # (flags, buttons, pressed, dx, dy, wheel) report or a fault.  Flags 3 is
@@ -192,7 +192,7 @@ class TestMouseArtifacts(unittest.TestCase):
 
     def setUp(self):
         if not os.path.exists(PLAN) or not os.path.exists(HID_MOD):
-            self.skipTest("the driver images have not been packed; run make")
+            self.fail("the driver images have not been packed; run make")
 
     def test_the_container_publishes_both_inputs(self):
         with open(HID_MOD, "rb") as handle:
@@ -244,14 +244,14 @@ class TrackProbe:
 
     def __call__(self, z):
         if self.open is None:
-            if z.pc == self.entry and (z.latch & 0x18) == 0x10:
+            if z.pc == self.entry and (z.mapper.map_enable and z.mapper.dat_bank == 1):
                 ret = z.rd16(z.sp)
-                self.open = (ret, z.sp + 2, z.bank_of(z.pc), z.tstates,
+                self.open = (ret, z.sp + 2, z.mapper.entries[8], z.tstates,
                              z.ioc_peer.mouse_commands)
             return
         ret, sp, bank, start, commands = self.open
-        if z.pc == ret and z.sp == sp and (z.latch & 0x18) == 0x10 and \
-                z.bank_of(z.pc) == bank:
+        if z.pc == ret and z.sp == sp and (z.mapper.map_enable and z.mapper.dat_bank == 1) and \
+                z.mapper.entries[8] == bank:
             self.calls.append((z.tstates - start,
                                z.ioc_peer.mouse_commands - commands))
             self.open = None
@@ -275,7 +275,7 @@ class MarkProbe:
         self.marks = {}
 
     def __call__(self, z):
-        if z.pc != self.entry or (z.latch & 0x18) != 0x10:
+        if z.pc != self.entry or not (z.mapper.map_enable and z.mapper.dat_bank == 1):
             return
         vdp = z.vdp
         self.marks[z.rd(self.step)] = {
@@ -317,7 +317,7 @@ class TestMouseReplay(HwtestReplay):
     def setUp(self):
         self.load_image()
         if not os.path.exists(MOUSE_EXE):
-            self.skipTest("%s missing; run make" % MOUSE_EXE)
+            self.fail("%s missing; run make" % MOUSE_EXE)
 
     def test_the_stage_tracks_clamps_latches_and_backs_off(self):
         z = self.start(card=False)
@@ -330,7 +330,6 @@ class TestMouseReplay(HwtestReplay):
         z.hid.hid_queue.extend(b"mouse stage\r")
         armed = False
         for index in range(BUDGET):
-            self.skip_delay(z)
             self.feed(z)
             if armed:
                 probe(z)

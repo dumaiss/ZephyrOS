@@ -28,8 +28,27 @@ SND_ZTR_UNDERRUN    = 6
 
 	.area _CODE
 
+; Routine: _snd_tick
+; Purpose: Bound elapsed HL to16, add excess to wrapping overrun count, run manual engine then
+; active stream and flush. Exit: DE0; AF/BC/HL modified. Caller keeps only one of ZVG/ZTR
+; active: opens do not enforce this, and ZVG clobbers L before ZTR gate reloads its count. No
+; reader callbacks or allocation; BATCH can invoke provider output.
+; Entry: HL = unsigned elapsed ticks; live session descriptors/output state, at most one tick-active stream format.
+; Exit: DE0; AF/BC/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Cap caller elapsed and account excess modulo16bits.
+; 2. Save bounded HL around manual engine.
+; 3. Step ZVG with BC saved; HL is not retained for subsequent ZTR gate.
+; 4. Flush desired output and return zero; caller excludes simultaneous stream formats.
 _snd_tick::
 	; HL = elapsed
+; Phase 1: Cap caller elapsed and account excess modulo16bits.
 	ld	de, #SND_TICK_CATCHUP_MAX
 	push	hl
 	or	a
@@ -48,10 +67,11 @@ _snd_tick::
 	ld	(_snd_overruns), hl
 	pop	hl
 	ld	hl, #SND_TICK_CATCHUP_MAX
+; Phase 2: Save bounded HL around manual engine.
 _tick_bounded:
 	push	hl
 	call	_snd_engine
-	pop	hl			; HL = the bounded count (1..16)
+	pop	hl			; HL = the bounded count (0..16)
 	; an active ZVG advances by the same count: one decoder tick each
 	ld	c, l
 	ld	a, c
@@ -62,6 +82,7 @@ _tick_bounded:
 	jr	z, _tick_zvg
 	cp	#SND_ZVG_UNDERRUN
 	jr	nz, _tick_ztr_gate
+; Phase 3: Step ZVG with BC saved; HL is not retained for subsequent ZTR gate.
 _tick_zvg:
 	push	bc
 	call	_snd_zvg_tick
@@ -69,7 +90,8 @@ _tick_zvg:
 	dec	c
 	jr	nz, _tick_zvg
 _tick_ztr_gate:
-	; an active ZTR advances by the same count: one engine tick each
+	; With no active ZVG, L retains the bounded count for ZTR; the caller
+	; excludes simultaneous stream formats because ZVG clobbers HL.
 	ld	c, l
 	ld	a, c
 	or	a
@@ -85,6 +107,7 @@ _tick_ztr:
 	pop	bc
 	dec	c
 	jr	nz, _tick_ztr
+; Phase 4: Flush desired output and return zero; caller excludes simultaneous stream formats.
 _tick_flush:
 	call	_snd_output_flush
 	ld	de, #0

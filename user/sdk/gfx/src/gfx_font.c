@@ -25,26 +25,56 @@
 #include "gfx_internal.h"
 
 /* The built-in font, byte-identical to the console's pinned asset. */
+/**
+ * Immutable 6x8 glyph asset in code order at eight-byte stride; font
+ * install/reset borrows it.
+ */
 static const uint8_t gfx_font_builtin[GFX_FONT_SIZE] = {
 #include "font_builtin.inc"
 };
 
 /* The page area: GFX_TEXT_PAGES pages, aligned at run time. */
+/**
+ * Process-owned text workspace with slack for page alignment;
+ * fonts/expansion tables borrow its page slices.
+ */
 static uint8_t gfx_page_area[GFX_TEXT_PAGES * 256u + 255u];
 
+/**
+ * High-byte page base of the eight aligned 6x8 glyph row pages;
+ * initialized by font install.
+ */
 uint8_t gfx_font6_page;
+/**
+ * High-byte page base of the six 4x6 row pages within the shared text
+ * workspace.
+ */
 uint8_t gfx_font4_page;
+/**
+ * High-byte page base of the text expansion-table workspace, rebuilt on
+ * colour/kind changes.
+ */
 uint8_t gfx_pair_page;
 
 /* The 6x8 row byte for a const row byte: the pixels (bits 7..2) are
  * already the pattern times 4. */
 #define GFX_FONT6_ROW(byte) ((uint8_t)((byte) & 0xFCu))
 
+/**
+ * Return the row-major RAM page for a caller-validated glyph row. The
+ * returned pointer borrows the process-local aligned font workspace; no
+ * allocation or range check occurs.
+ */
 static uint8_t *gfx_font6_row_page(uint8_t row)
 {
 	return (uint8_t *)((uint16_t)(gfx_font6_page + row) << 8);
 }
 
+/**
+ * Align the shared text workspace into font and expansion pages and
+ * transpose the built-in 6x8 font into RAM. This resets that font copy;
+ * atlas invalidation is handled by callers of the public mutation API.
+ */
 void gfx_font_install(void)
 {
 	uint16_t base = ((uint16_t)gfx_page_area + 255u) & 0xFF00u;
@@ -55,9 +85,11 @@ void gfx_font_install(void)
 	gfx_font_transpose6(gfx_font6_page, gfx_font_builtin);
 }
 
-/* The 6x8 glyph calls' bodies (the public gfx_font_* dispatch lives
- * in gfx_font4.c, so a program that never uses the 4x6 font links
- * neither its table nor its pages' build). */
+/**
+ * Require nonnull eight-row input and place each low-six-bit row in its
+ * transposed page by shifting left two bits. The private helper does not
+ * check graphics ownership or mark atlas staleness.
+ */
 int gfx_font_set_glyph6(uint8_t code, const uint8_t rows[8])
 {
 	uint8_t row;
@@ -72,6 +104,10 @@ int gfx_font_set_glyph6(uint8_t code, const uint8_t rows[8])
 	return 0;
 }
 
+/**
+ * Copy the built-in eight-row glyph into the transposed RAM pages. The
+ * caller owns font initialization and atlas stale-bit updates.
+ */
 int gfx_font_reset_glyph6(uint8_t code)
 {
 	uint8_t row;
@@ -84,11 +120,19 @@ int gfx_font_reset_glyph6(uint8_t code)
 	return 0;
 }
 
+/**
+ * Reinstall the built-in 6x8 font and its text workspace page layout.
+ */
 void gfx_font_reset6(void)
 {
 	gfx_font_install();
 }
 
+/**
+ * Count NUL-terminated byte glyphs and multiply by the selected 4/6-pixel
+ * width modulo uint 16. NULL text or an unknown font returns zero; controls
+ * have ordinary glyph width.
+ */
 uint16_t gfx_text_width(const char *text, enum gfx_font font)
 {
 	uint8_t width;

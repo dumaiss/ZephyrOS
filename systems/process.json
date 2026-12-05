@@ -15,9 +15,9 @@
     "exe-bad-format.exe",
     "exe-bad-abi.exe",
     "exe-bad-flags.exe",
-    "exe-bad-reserved0.exe",
+    "exe-bad-board.exe",
     "exe-bad-header-size.exe",
-    "exe-bad-reserved1.exe",
+    "exe-bad-zone.exe",
     "exe-zero-image.exe",
     "exe-truncated.exe",
     "exe-padded.exe",
@@ -35,7 +35,9 @@
     "exe-far-oversize.exe",
     "exe-seg-payload.exe",
     "exe-seg-id.exe",
-    "exe-seg-flags.exe"
+    "exe-seg-flags.exe",
+    "exe-board-mk2.exe",
+    "exe-mk2-format.exe"
   ],
   "cflags": [
     "-DKOS_PROCESS_SELFTEST=1"

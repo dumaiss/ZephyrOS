@@ -53,12 +53,10 @@ MANIFEST = os.path.join(ROOT, "drivers", "hid", "hid.json")
 PRODUCTION_SYSTEM = os.path.join(ROOT, "systems", "production.json")
 TARGET_TEST_C = os.path.join(ROOT, "tests", "target", "hid",
                              "hid_test.c")
-TARGET_RUNNER = os.path.join(ROOT, "tests", "target", "support",
-                             "target_test.c")
 MAIN_C = os.path.join(ROOT, "kernel", "main.c")
 MAKEFILE = os.path.join(ROOT, "Makefile")
-MOD = os.path.join(ROOT, "build", "modules", "hid.mod")
-MAP = os.path.join(ROOT, "build", "konaos.map")
+MOD = os.path.join(ROOT, "build-mk2", "sys", "modules", "hid.mod")
+MAP = os.path.join(ROOT, "build-mk2", "konaos-mk2.map")
 
 
 def _read(path, mode="r"):
@@ -130,7 +128,7 @@ class TestHidDriverArtifact(unittest.TestCase):
 
     def test_packed_container(self):
         if not os.path.exists(MOD):
-            self.skipTest("build/modules/hid.mod missing; build it first")
+            self.fail("build/modules/hid.mod missing; build it first")
         data = _read(MOD, "rb")
         info = modpack.parse_container(data, "hid.mod")
         # The image carries its host-built publications
@@ -191,7 +189,7 @@ class TestHidDriverArtifact(unittest.TestCase):
 
     def test_production_map_has_no_linked_hid_symbols(self):
         if not os.path.exists(MAP):
-            self.skipTest("build/konaos.map missing; build first")
+            self.fail("build/konaos.map missing; build first")
         syms = _map_symbols(MAP)
         linked = [name for name in syms
                   if name.startswith("_hid_") or name.startswith("_fake")]
@@ -214,13 +212,13 @@ class TestMapcheckRules(unittest.TestCase):
     def test_hid_symbols_are_module_only(self):
         self.assertIn("_hid_", mapcheck.STATIC_HID_PREFIXES)
         with self.assertRaises(mapcheck.MapError):
-            mapcheck.check_symbols({}, {"_hid_ops": 0x2000})
+            mapcheck.check_symbol_exclusions({"_hid_ops": 0x2000})
         with self.assertRaises(mapcheck.MapError):
-            mapcheck.check_symbols({}, {"_hid_module_init": 0x3000})
+            mapcheck.check_symbol_exclusions({"_hid_module_init": 0x3000})
 
     def test_production_rejects_hid_acceptance_symbols(self):
         with self.assertRaises(mapcheck.MapError):
-            mapcheck.check_symbols({}, {"_ace_hid_selftest_result": 0x2000},
+            mapcheck.check_symbol_exclusions({"_ace_hid_selftest_result": 0x2000},
                                    production=True)
 
 

@@ -6,6 +6,10 @@
 
 #include "widget_internal.h"
 
+/**
+ * @brief Return smaller uint16 operand narrowed to uint8. Caller ensures the selected minimum is
+ * representable; this helper is not a saturating clamp to 255.
+ */
 static uint8_t w_min_u8(uint16_t a, uint16_t b)
 {
 	if (a < b) {
@@ -14,6 +18,11 @@ static uint8_t w_min_u8(uint16_t a, uint16_t b)
 	return (uint8_t)b;
 }
 
+/**
+ * @brief Blank and draw text on active window's last row using STATUS style. EINVAL rejects
+ * null/unavailable window; caller supplies representable NUL string. Internal fill errors are
+ * ignored; no flush or global cursor/style change.
+ */
 int tui_statusbar(const char *text)
 {
 	struct tui_rect window;
@@ -29,6 +38,11 @@ int tui_statusbar(const char *text)
 	return 0;
 }
 
+/**
+ * @brief Draw borrowed labels across first row, resolve selected id to highlight and blank
+ * remainder. EINVAL rejects null selected, invalid items or unavailable window. selected is read
+ * but not written; labels/count stay caller-owned and internal fill errors are ignored.
+ */
 int tui_menubar(const struct tui_menu_item *items, uint8_t count,
 		tui_id_t *selected)
 {
@@ -78,6 +92,15 @@ int tui_menubar(const struct tui_menu_item *items, uint8_t count,
 	return 0;
 }
 
+/**
+ * @brief Draw clipped bracketed label with focus style; id is ignored by this render-only call.
+ * EINVAL rejects null/unavailable window, outside succeeds unchanged. Caller bounds NUL label
+ * length/arithmetic; no input or implicit flush occurs.
+ * Implementation walkthrough:
+ * 1. Validate live window and clip outside.
+ * 2. Compute representable label/visible width and blank with focus style.
+ * 3. Draw bracket/spacing/label pieces only where they fit.
+ */
 int tui_button(uint8_t x, uint8_t y, const char *label, tui_id_t id,
 	       uint8_t focused)
 {
@@ -89,6 +112,7 @@ int tui_button(uint8_t x, uint8_t y, const char *label, tui_id_t id,
 	uint8_t drawn;
 
 	(void)id;
+	/* Phase 1: Validate live window and clip outside. */
 	if (label == (const char *)0 ||
 	    tui_get_window(&window) < 0) {
 		return -KOS_EINVAL;
@@ -96,6 +120,7 @@ int tui_button(uint8_t x, uint8_t y, const char *label, tui_id_t id,
 	if (x >= window.w || y >= window.h) {
 		return 0;
 	}
+	/* Phase 2: Compute representable label/visible width and blank with focus style. */
 	length = w_strlen(label);
 	total = (uint16_t)(length + 4u);
 	width = w_min_u8(total, (uint16_t)(window.w - x));
@@ -113,6 +138,7 @@ int tui_button(uint8_t x, uint8_t y, const char *label, tui_id_t id,
 		cell.h = 1u;
 		(void)tui_fill(&cell, '[', style);
 	}
+	/* Phase 3: Draw bracket/spacing/label pieces only where they fit. */
 	drawn = 0u;
 	if (width > 1u) {
 		struct tui_rect cell;
@@ -148,6 +174,10 @@ int tui_button(uint8_t x, uint8_t y, const char *label, tui_id_t id,
 	return 0;
 }
 
+/**
+ * @brief Draw NUL text clipped from relative x/y with NORMAL style. EINVAL rejects
+ * null/unavailable window; outside succeeds unchanged. No cursor/style change or flush.
+ */
 int tui_label(uint8_t x, uint8_t y, const char *text)
 {
 	struct tui_rect window;
@@ -165,6 +195,11 @@ int tui_label(uint8_t x, uint8_t y, const char *text)
 	return 0;
 }
 
+/**
+ * @brief Render bounded caller buffer into a clipped input field without editing or termination.
+ * EINVAL rejects null/zero size/zero width/unavailable window; outside succeeds unchanged.
+ * Capacity scan reads at most size-1 bytes; no interaction or flush occurs.
+ */
 int tui_input(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 	      uint16_t buffer_size)
 {
@@ -190,6 +225,11 @@ int tui_input(uint8_t x, uint8_t y, uint8_t width, char *buffer,
 	return 0;
 }
 
+/**
+ * @brief Render bracket, X/space and borrowed label from nonnull checked value without modifying
+ * it. EINVAL rejects null/unavailable window; outside succeeds unchanged. This is render-only
+ * and does not toggle state.
+ */
 int tui_checkbox(uint8_t x, uint8_t y, const char *label,
 		 uint8_t *checked)
 {
@@ -237,6 +277,17 @@ int tui_checkbox(uint8_t x, uint8_t y, const char *label,
 	return 0;
 }
 
+/**
+ * @brief Validate borrowed item strings, clip/frame box and normalize caller-owned selected/top
+ * to keep selection visible. EINVAL rejects pointers/items/clip failure; empty/small clips may
+ * return before normalization. Draw only; no arrow/page input loop is implemented and internal
+ * output errors can be ignored.
+ * Implementation walkthrough:
+ * 1. Validate borrowed list and every item before drawing.
+ * 2. Blank/frame clipped box; small clips return before selection normalization.
+ * 3. Clamp selection/top to visible range and persist caller state.
+ * 4. Draw only visible labels with selected-row style; no input loop.
+ */
 int tui_listbox(const struct tui_rect *rect, struct tui_list *list)
 {
 	struct tui_rect clipped;
@@ -245,6 +296,7 @@ int tui_listbox(const struct tui_rect *rect, struct tui_list *list)
 	uint16_t index;
 	uint16_t selected;
 
+	/* Phase 1: Validate borrowed list and every item before drawing. */
 	if (rect == (const struct tui_rect *)0 ||
 	    list == (struct tui_list *)0) {
 		return -KOS_EINVAL;
@@ -267,6 +319,7 @@ int tui_listbox(const struct tui_rect *rect, struct tui_list *list)
 	if (clipped.w == 0u || clipped.h == 0u) {
 		return 0;
 	}
+	/* Phase 2: Blank/frame clipped box; small clips return before selection normalization. */
 	w_blank(clipped.x, clipped.y, clipped.w, clipped.h,
 		TUI_STYLE_NORMAL);
 	if (clipped.w < 3u || clipped.h < 3u) {
@@ -280,6 +333,7 @@ int tui_listbox(const struct tui_rect *rect, struct tui_list *list)
 		list->top = 0u;
 		return 0;
 	}
+	/* Phase 3: Clamp selection/top to visible range and persist caller state. */
 	selected = list->selected;
 	if (selected >= list->count) {
 		selected = (uint16_t)(list->count - 1u);
@@ -296,6 +350,7 @@ int tui_listbox(const struct tui_rect *rect, struct tui_list *list)
 			    (uint16_t)(list->count - visible) : 0u;
 	}
 	list->selected = selected;
+	/* Phase 4: Draw only visible labels with selected-row style; no input loop. */
 	for (row = 0u; row < visible; ++row) {
 		index = (uint16_t)(list->top + row);
 		tui_style_t style = index == selected ?

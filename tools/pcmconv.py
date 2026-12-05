@@ -55,12 +55,15 @@ CHUNK = 16384            # samples per processing chunk
 
 
 class ConvError(Exception):
+    """PCM admission/conversion refusal carrying an ordinary Exception message."""
     pass
 
 
 def encode_title(title):
-    """The title in CP850, the KonaOS console's character set, cut to 63
-    bytes.  Returns (bytes, whether a character had no CP850 form)."""
+    """Return (CP850 title bytes,lossy_bool), replacing unsupported characters.
+
+    Truncate stored name to 63 bytes; lossy tests the whole original title, not
+    only the retained prefix. No NUL padding or external state changes."""
     name = title.encode("cp850", "replace")[:NAME_SIZE - 1]
     try:
         title.encode("cp850")
@@ -70,7 +73,12 @@ def encode_title(title):
 
 
 def pack_header(rate, samples, title, codec=CODEC_U8, payload=None):
-    """The 512-byte v1 header."""
+    """Return a zero-filled 512-byte little-endian PCM v1 header.
+
+    rate is Hz, samples is decoded count, title is CP850-converted text; codec
+    defaults U8 and payload byte count defaults to samples. Set mono/8-bit and
+    header offset/size 512; name starts at byte 32. No semantic range validation;
+    struct.error can reject unrepresentable values."""
     name, _lossy = encode_title(title)
     header = bytearray(HEADER_SIZE)
     struct.pack_into("<4sBBBBIIIIHHI", header, 0, MAGIC, VERSION, codec,
@@ -82,7 +90,12 @@ def pack_header(rate, samples, title, codec=CODEC_U8, payload=None):
 
 
 def parse_header(raw):
-    """dict of the header fields; ConvError when it is not PCM v1."""
+    """Return decoded metadata from borrowed PCM header bytes, without mutation.
+
+    Require at least 512 bytes, KPCM identity, version 1, mono/8-bit, known codec,
+    512 offset/size and U8 payload==samples. Name must contain NUL within 64 bytes
+    at offset 32. ConvError refuses these checks; rate range, flags/reserved,
+    remaining padding and payload bytes are not validated here."""
     if len(raw) < HEADER_SIZE:
         raise ConvError("file is shorter than the 512-byte header")
     (magic, version, codec, channels, bits, rate, samples, payload,
@@ -108,11 +121,20 @@ def parse_header(raw):
 
 
 def encode_block(block, pred):
-    """One block of 256 samples (bytes or ints) after the predictor `pred`:
-    the stored block.  A DPCM4 block is kind 1, its body length - 1, then
-    nibbles high first: n != 8 adds (n ^ 8) - 8, 8 escapes to the sample's
-    two nibbles.  A block whose body would not be smaller than the raw
-    block's 256 bytes is stored raw (kind 0, the 256 bytes)."""
+    """Return stored raw/DPCM4 bytes for a caller-supplied 256-sample block.
+
+    block supplies byte-valued samples; pred is preceding predictor (initially
+    80h). Encode -7..7 modular deltas as nibbles; nibble 8 escapes to full sample.
+    Pack high nibble first, pad odd nibble count with zero. Use raw kind 0 when
+    body exceeds 254 bytes, otherwise kind 1/body-length-minus-one. No block-size
+    validation; invalid/empty arbitrary input can raise byte conversion errors.
+    Input is unchanged; updated predictor is not returned (caller uses last sample).
+
+    Algorithm:
+        Walk samples against the previous predictor, selecting short modular delta
+        or escape/sample nibbles. Pad a half-byte tail, choose raw fallback when
+        compressed body exceeds 254 bytes, otherwise emit length-prefixed body."""
+    # Phase 1: Encode predictor-relative deltas or full-sample escapes.
     nibbles = []
     for sample in block:
         delta = (sample - pred) & 0xFF
@@ -121,6 +143,7 @@ def encode_block(block, pred):
         else:
             nibbles.extend((8, sample >> 4, sample & 0x0F))
         pred = sample
+    # Phase 2: Pad half-byte tail and choose raw versus compressed body.
     if len(nibbles) & 1:
         nibbles.append(0)
     if len(nibbles) // 2 > 254:
@@ -131,7 +154,19 @@ def encode_block(block, pred):
 
 
 def decode_block(data, at, pred):
-    """The block at data[at]: (256 samples, the offset after it)."""
+    """Return (decoded_sample_bytes,next_offset) for block at data[at].
+
+    pred is preceding sample predictor; data is borrowed and unchanged. Raw kind
+    returns up to 256 sliced bytes without checking truncation. DPCM4 reads the
+    length-prefixed body and decodes 256 samples, high nibble first; unused tail
+    nibbles are not validated. ConvError rejects unknown kind; truncated indexed
+    accesses raise IndexError. No file effects beyond local output buffer.
+
+    Algorithm:
+        Dispatch raw kind before compressed-body length/cursor setup. Consume
+        high/low nibbles until 256 samples, applying escape or modular predictor
+        delta. Return next stored-block offset without validating unused padding."""
+    # Phase 1: Dispatch raw blocks before compressed length/cursor setup.
     kind = data[at]
     if kind == BLOCK_RAW:
         return bytes(data[at + 1:at + 1 + BLOCK]), at + 1 + BLOCK
@@ -143,12 +178,16 @@ def decode_block(data, at, pred):
     nib = 0
 
     def take():
+        """Return next high-then-low nibble from captured body and advance nib.
+
+        Caller ensures enough body bytes; IndexError propagates on truncation."""
         nonlocal nib
         byte = body[nib >> 1]
         value = (byte >> 4) if (nib & 1) == 0 else (byte & 0x0F)
         nib += 1
         return value
 
+    # Phase 2: Decode high/low nibbles and advance predictor for 256 samples.
     while len(out) < BLOCK:
         n = take()
         if n == 8:
@@ -160,10 +199,15 @@ def decode_block(data, at, pred):
 
 
 class Dpcm4Writer:
-    """Samples in, DPCM4 blocks out, in 256-sample blocks; the last one is
-    padded with its final sample."""
+    """Mutable DPCM4 encoder borrowing an output handle until caller closes it.
+
+    handle is the borrowed writer; pending owns unencoded samples; pred is last
+    encoded sample (initially 80h). size counts submitted encoded bytes; blocks
+    and raw_blocks count submissions. close pads the final block but does not
+    close/flush handle. State/writes are not transactional; short counts ignored."""
 
     def __init__(self, handle):
+        """Borrow handle and initialize pending buffer, predictor 80h and zero counters."""
         self.handle = handle
         self.pending = bytearray()
         self.pred = 0x80
@@ -172,12 +216,20 @@ class Dpcm4Writer:
         self.blocks = 0
 
     def write(self, data):
+        """Append sample bytes and submit every complete 256-sample block; return None.
+
+        Remove pending block only after _block returns. A write exception can leave
+        advanced counters/predictor with unchanged pending bytes. Caller owns handle."""
         self.pending.extend(data)
         while len(self.pending) >= BLOCK:
             self._block(bytes(self.pending[:BLOCK]))
             del self.pending[:BLOCK]
 
     def _block(self, block):
+        """Encode nonempty 256-byte block against pred and write to borrowed handle.
+
+        Return None. Predictor/block counters advance before write, size afterward;
+        errors can leave partial output and advanced state. No flush; short count ignored."""
         stored = encode_block(block, self.pred)
         self.pred = block[-1]
         self.blocks += 1
@@ -186,6 +238,9 @@ class Dpcm4Writer:
         self.size += len(stored)
 
     def close(self):
+        """Pad pending bytes with last sample to 256 and submit once; return None.
+
+        Clear pending only after success. Empty pending is a no-op; no handle close/flush."""
         if self.pending:
             last = self.pending[-1]
             self._block(bytes(self.pending) +
@@ -194,20 +249,34 @@ class Dpcm4Writer:
 
 
 class U8Writer:
+    """Mutable raw writer borrowing handle, with size counting submitted bytes.
+
+    Handle stays caller-owned; no buffering/validation/cleanup. Short counts ignored."""
     def __init__(self, handle):
+        """Borrow binary handle and initialize submitted payload size to zero."""
         self.handle = handle
         self.size = 0
 
     def write(self, data):
+        """Submit data and increment size by its length; return None.
+
+        Ignore short count; an exception can leave partial bytes without size update."""
         self.handle.write(data)
         self.size += len(data)
 
     def close(self):
+        """Return None without flushing or closing the borrowed handle."""
         pass
 
 
 def payload_samples(handle, info):
-    """The stream's samples, chunk by chunk, whatever its codec."""
+    """Yield decoded byte chunks from borrowed seekable handle according to info.
+
+    Seek to 512. info supplies samples/payload/codec. U8 reads <=65536 bytes per
+    chunk; DPCM4 reads its entire encoded payload then yields blocks trimmed to
+    declared samples. Predictor starts 80h. ConvError reports early EOF; malformed
+    blocks can raise IndexError. Extra/trailing bytes are ignored. Handle position
+    changes; caller owns closure and already yielded bytes cannot be rolled back."""
     left = info["samples"]
     handle.seek(HEADER_SIZE)
     if info["codec"] == CODEC_U8:
@@ -232,10 +301,14 @@ def payload_samples(handle, info):
 
 
 class Quantizer:
-    """Float [-1, 1) samples to unsigned 8-bit: gain, TPDF dither of one
-    LSB peak each way, rounding, clipping.  Counts the clipped samples."""
+    """Seeded float-to-U8 quantizer with mutable gain/dither/statistics state.
+
+    scale=128*gain, dither enables TPDF only for exact 'tpdf', rng owns random
+    sequence, clipped accumulates saturations and peak tracks absolute input.
+    State persists across chunks. Nonfinite floats can fail math.floor."""
 
     def __init__(self, gain, dither, seed):
+        """Set linear gain scale, retain dither selector and seed owned RNG/statistics."""
         self.scale = 128.0 * gain
         self.dither = dither
         self.rng = random.Random(seed)
@@ -243,6 +316,11 @@ class Quantizer:
         self.peak = 0.0
 
     def __call__(self, floats):
+        """Return bytearray quantization of borrowed finite float samples.
+
+        Apply gain/offset, optional two-draw TPDF, floor(v+0.5), then clamp 0..255.
+        Commit peak/clipped after loop; exception can advance RNG without statistics.
+        No file effects or input mutation."""
         out = bytearray(len(floats))
         scale = self.scale
         rnd = self.rng.random
@@ -270,12 +348,15 @@ class Quantizer:
 
 
 def have_ffmpeg():
+    """Return whether ffmpeg resolves on PATH; do not launch it."""
     return shutil.which("ffmpeg") is not None
 
 
 def ffmpeg_resampler():
-    """The aresample options: SoX's resampler when this FFmpeg has it,
-    else swr with a longer filter than its default."""
+    """Return SoX/swr filter options after synchronous ffmpeg -buildconf probe.
+
+    Capture stdout, discard stderr, ignore nonzero exit. OSError falls back to
+    swr; libsoxr substring selects SoX. No actual resampling acceptance is tested."""
     try:
         conf = subprocess.run(["ffmpeg", "-hide_banner", "-buildconf"],
                               stdout=subprocess.PIPE,
@@ -288,7 +369,12 @@ def ffmpeg_resampler():
 
 
 def ffmpeg_stream(path, rate):
-    """Yield float sample chunks: `path` decoded, mono, at `rate`."""
+    """Yield float arrays decoded from path as mono at rate Hz by external FFmpeg.
+
+    Buffer incomplete f32le samples and byteswap on big-endian hosts; final partial
+    tail is discarded. ConvError wraps launch/nonzero-exit failures, possibly after
+    chunks yielded. Finally close stdout, drain stderr and wait, including early
+    generator close; no terminate/timeout. No files written; process can block."""
     command = ["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-vn",
                # One resampler does both: the rate (with its low-pass)
                # and the down-mix, which rematrix_maxval=1 makes a
@@ -319,7 +405,8 @@ def ffmpeg_stream(path, rate):
             yield floats
     finally:
         proc.stdout.close()
-        err = proc.stderr.read().decode("utf-8", "replace").strip()
+        with proc.stderr:
+            err = proc.stderr.read().decode("utf-8", "replace").strip()
         code = proc.wait()
     if code != 0:
         raise ConvError("ffmpeg could not decode %s: %s"
@@ -328,8 +415,12 @@ def ffmpeg_stream(path, rate):
 
 
 def wav_stream(path, rate):
-    """Yield float chunks from an integer PCM WAV at `rate`, down-mixed by
-    averaging its channels (standard library only)."""
+    """Yield mono float arrays from integer PCM WAV path already at rate Hz.
+
+    Accept 1..4-byte samples: U8 or signed little-endian wider values. Average
+    channels and scale by full range. ConvError wraps wave/EOF open failure or
+    rejects rate/width; other I/O errors propagate. Context closes on exhaustion/
+    close. No resampling or file writes."""
     try:
         reader = wave.open(path, "rb")
     except (wave.Error, EOFError) as error:
@@ -365,6 +456,10 @@ def wav_stream(path, rate):
 
 
 def source_stream(path, rate):
+    """Return float-chunk iterator for path at rate Hz; absent file raises ConvError.
+
+    Prefer installed FFmpeg, otherwise allow .wav only. Actual decode is lazy;
+    no fallback after FFmpeg failure and no output files."""
     if not os.path.isfile(path):
         raise ConvError("%s: no such file" % path)
     if have_ffmpeg():
@@ -376,6 +471,9 @@ def source_stream(path, rate):
 
 
 def measure_peak(path, rate):
+    """Return maximum absolute decoded float from path at rate Hz; zero if empty.
+
+    Read input/possibly launch FFmpeg; decoder errors propagate. No file writes."""
     peak = 0.0
     for floats in source_stream(path, rate):
         for x in floats:
@@ -387,6 +485,31 @@ def measure_peak(path, rate):
 
 def convert(src, dst, title, rate, gain_db, normalize, dither, seed,
             out=sys.stdout, codec=CODEC_U8):
+    """Convert src audio to dst PCM and return decoded sample count.
+
+    Args:
+        src: Input audio path, decoded by source_stream.
+        dst: Destination string; temporary path appends '.part'.
+        title: Stored CP850 text; replacements warn on stderr.
+        rate: Output Hz, admitted 4000..24000.
+        gain_db: Gain in decibels before quantization.
+        normalize: Measure source peak first and override gain for headroom.
+        dither: 'tpdf' enables triangular dither; other values disable it.
+        seed: Quantizer RNG seed.
+        out: Borrowed text report stream, default stdout.
+        codec: Supported U8(default)/DPCM4 value, validated by caller.
+    Raises:
+        ConvError: Bad rate, decoder failure or zero samples.
+        OSError/ValueError/struct.error: I/O, math or wire-range failure.
+    Algorithm:
+        Validate rate/title and optionally make a full peak pass. Open dst.part,
+        reserve header and stream quantized encoded chunks. Finish final block,
+        refuse empty decode and seek back to write definitive header. Close before
+        os.replace publishes dst; finally unlink any remaining temporary path.
+        Report after publication. Cleanup errors may mask earlier errors and report
+        errors may follow a successful replace. No fsync/parent creation; an old
+        .part is overwritten/removed. See docs/snd-sdk.md for target ownership."""
+    # Phase 1: Validate rate/title and optionally measure a separate normalization pass.
     if not RATE_MIN <= rate <= RATE_MAX:
         raise ConvError("rate %d Hz is outside the player's %d-%d Hz"
                         % (rate, RATE_MIN, RATE_MAX))
@@ -405,22 +528,26 @@ def convert(src, dst, title, rate, gain_db, normalize, dither, seed,
     samples = 0
     tmp = dst + ".part"
     try:
+        # Phase 2: Stream into unpublished temporary payload behind a reserved header.
         with open(tmp, "wb") as handle:
             handle.write(bytes(HEADER_SIZE))
             writer = (Dpcm4Writer if codec == CODEC_DPCM4 else U8Writer)(handle)
             for floats in source_stream(src, rate):
                 writer.write(quantize(floats))
                 samples += len(floats)
+            # Phase 3: Finish padded final block before committing definitive counts.
             writer.close()
             if samples == 0:
                 raise ConvError("%s decoded to no samples" % src)
             handle.seek(0)
             handle.write(pack_header(rate, samples, title, codec,
                                      writer.size))
+        # Phase 4: Publish only after file close; finally removes leftover temporary.
         os.replace(tmp, dst)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+    # Phase 5: Report only after publication; reporting errors do not undo dst.
     seconds = samples / float(rate)
     peak_db = (20.0 * math.log10(quantize.peak * gain)
                if quantize.peak > 0.0 else float("-inf"))
@@ -439,12 +566,18 @@ def convert(src, dst, title, rate, gain_db, normalize, dither, seed,
 
 
 def codec_name(codec):
+    """Return name for supported codec value; unknown value raises IndexError."""
     return [name for name, value in CODECS.items() if value == codec][0]
 
 
 def recode(src, dst, codec, out=sys.stdout):
-    """Re-encode a .pcm file's samples in `codec` (exact: both codecs are
-    lossless)."""
+    """Losslessly re-encode src PCM samples to dst using supported codec; return None.
+
+    out is borrowed report stream. Read header/payload, write placeholder/final
+    header to dst.part, close and replace dst; finally remove remaining temporary.
+    ConvError/I/O errors propagate; cleanup can mask errors and reporting can fail
+    after publication. No rate conversion/gain/dither/fsync/parent creation. Retain
+    name/rate/sample count; output flags/reserved become zero."""
     info = read_pcm(src)
     tmp = dst + ".part"
     try:
@@ -467,6 +600,9 @@ def recode(src, dst, codec, out=sys.stdout):
 
 
 def is_pcm(path):
+    """Return whether path begins KPCM; OSError returns false.
+
+    Four-byte signature only, not header/payload validation. No writes."""
     try:
         with open(path, "rb") as handle:
             return handle.read(4) == MAGIC
@@ -475,6 +611,11 @@ def is_pcm(path):
 
 
 def read_pcm(path):
+    """Return parsed path metadata after size covers declared payload bytes.
+
+    Read 512-byte header and fstat file. ConvError rejects header/short file;
+    OSError propagates. Trailing bytes allowed; no rate/flags/payload decoding
+    check. Context closes before return."""
     with open(path, "rb") as handle:
         info = parse_header(handle.read(HEADER_SIZE))
         size = os.fstat(handle.fileno()).st_size
@@ -485,6 +626,9 @@ def read_pcm(path):
 
 
 def info_command(path, out=sys.stdout):
+    """Print PCM duration/metadata to borrowed out(default stdout) and return info.
+
+    read_pcm errors propagate; zero rate divides by zero. No payload validation."""
     info = read_pcm(path)
     seconds = info["samples"] / float(info["rate"])
     out.write("%s: \"%s\" %d:%06.3f, %d samples, %d Hz, codec %s, "
@@ -496,6 +640,10 @@ def info_command(path, out=sys.stdout):
 
 
 def to_wav(src, dst, out=sys.stdout):
+    """Decode src PCM into U8 mono WAV dst and report to borrowed out; return None.
+
+    Use header rate/sample count. Contexts close on failure, but destination can
+    remain partial/truncated. No temporary publication/rollback; errors propagate."""
     info = read_pcm(src)
     with open(src, "rb") as handle, wave.open(dst, "wb") as writer:
         writer.setnchannels(1)
@@ -508,6 +656,12 @@ def to_wav(src, dst, out=sys.stdout):
 
 
 def main(argv=None):
+    """Run info/export/recode/conversion for argv(None uses process arguments).
+
+    Argparse exits 2; ConvError prints stderr/returns 1; success returns 0. Other
+    I/O/struct/math errors propagate. KPCM magic selects recode, requiring explicit
+    output; conversion defaults to source stem.pcm and filename title. Each helper's
+    publication/partial effects apply."""
     parser = argparse.ArgumentParser(
         description="Convert audio to KonaOS PCM v1 (8-bit mono).")
     parser.add_argument("input")

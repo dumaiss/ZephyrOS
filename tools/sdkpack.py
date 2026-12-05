@@ -3,8 +3,8 @@
 
 `make sdk` runs this tool; it lays out
 
-    build/kos-sdk-<version>/
-      VERSION          "<version> abi <n>", n = EXE_ABI_VERSION
+    build-mk2/sys/kos-sdk-<version>-mk2/
+      VERSION          "<version> abi <n>", n = EXE_MK2_ABI_VERSION
       include/         kos.h, tui.h, kos/*.h, klibc/*.h, and every abi/kos/
                        header they include (copied with their include
                        paths: "kos/…" and "klibc/…" resolve inside the
@@ -13,13 +13,15 @@
                        libtui_128x35.lib, libtui_widgets.lib, libgfx.lib,
                        crt0.rel
       tools/           exepack.py, exemanifest.py, exeplace.py, ihx.py,
-                       kimg.py, exerun.py (make run), pcmconv.py (KonaOS
+                       kimg.py, kimglz.py (LZ scene payloads), exerun.py (make run), pcmconv.py (KonaOS
                        PCM, libsnd's snd_pcm_*); kres, the KRES
                        container tool, an executable for the build host
       mk/kos.mk        the standalone build rules
+      mk/board.mk      the CPU board the libraries are built for
+                       (KOS_BOARD): every program is packed for it
       template/        Makefile + hello.c
       examples/        hello, fardemo (__banked), files (open/read/list),
-                       fardata (DATA1= + FAR1=, far data and a banked call),
+                       fardata (bound DATA and independent CODE views),
                        tui_demo, tui_keys, tui_dialog, tui_mouse, gfx_mouse
       docs/            sdk.md, tui.md, exe-format.md
 
@@ -29,10 +31,10 @@ they are exempt), and the header closure is proved complete by resolving
 every quoted include the way SDCC will.
 
 Usage:
-    sdkpack.py --version V --libkos FILE --libtui FILE --libtui-wide FILE
-               --libtui-widgets FILE --libgfx FILE --libkres FILE
-               --crt0 FILE --kres FILE [--root DIR] [--out DIR]
-               [--tar FILE]
+    sdkpack.py --version V [--board mk2] --libkos FILE --libtui FILE
+               --libtui-wide FILE --libtui-widgets FILE --libgfx FILE
+               --libkres FILE --crt0 FILE --kres FILE [--root DIR]
+               [--out DIR] [--tar FILE]
 
 With --tar the tree is also written as a .tar.gz with pinned metadata
 (member order, mtimes, ownership), so the same tree always packs to the
@@ -48,7 +50,8 @@ import sys
 import tarfile
 from pathlib import Path
 
-TOOL_FILES = ("exepack.py", "exemanifest.py", "exeplace.py", "ihx.py", "kimg.py",
+BOARDS = ("mk2",)
+TOOL_FILES = ("exepack.py", "exemanifest.py", "exeplace.py", "ihx.py", "kimg.py", "kimglz.py",
               "exerun.py", "pcmconv.py")
 DOC_FILES = ("sdk.md", "tui.md", "exe-format.md")
 SDK_INCLUDE = "user/sdk/include"
@@ -60,27 +63,31 @@ ABI_ROOT = "abi"
 FORBIDDEN = ("abi/", "user/sdk")
 
 INCLUDE_RE = re.compile(r'#\s*include\s+"([^"]+)"')
-ABI_RE = re.compile(r"^\s*#define\s+EXE_ABI_VERSION\s+(\d+)\s*u?\s*$", re.M)
+ABI_RE = re.compile(r"^\s*#define\s+EXE_MK2_ABI_VERSION\s+(\d+)\s*u?\s*$", re.M)
 
 
 class PackError(Exception):
+    """Standalone SDK admission refusal with ordinary Exception message lifetime."""
     pass
 
 
 def abi_version(header_text):
-    """EXE_ABI_VERSION from formats/include/exe.h, never copied by hand."""
+    """Return EXE_MK2_ABI_VERSION parsed from borrowed format-header text.
+
+    Raise PackError if the decimal #define pattern is absent; first match wins.
+    No file access or input mutation."""
     match = ABI_RE.search(header_text)
     if match is None:
-        raise PackError("formats/include/exe.h defines no EXE_ABI_VERSION")
+        raise PackError("formats/include/exe.h defines no EXE_MK2_ABI_VERSION")
     return int(match.group(1))
 
 
 def sdk_headers(root):
-    """(dest, source) for the SDK's own headers, copied flat under include/.
+    """Return ordered (relative destination,source Path) SDK header pairs.
 
-    The destination is the include path the header is reached by, so a
-    `"kos/…"` or `"klibc/…"` include inside the tree resolves to it.
-    """
+    root is a repository Path. Three top-level headers precede lexically sorted
+    kos and klibc glob results. This enumerates paths, not file contents; missing
+    fixed paths are checked by build_tree."""
     base = root / SDK_INCLUDE
     copies = [("include/kos.h", base / "kos.h"),
               ("include/tui.h", base / "tui.h"),
@@ -93,19 +100,36 @@ def sdk_headers(root):
 
 
 def abi_headers(root, headers):
-    """The abi/kos headers `headers` include, transitively.
+    """Return transitively required ABI destination/source pairs for SDK headers.
 
-    Quoted includes resolve the way SDCC resolves them for an SDK build:
-    the including file's own directory first, then the ABI root, then the
-    SDK include root (mk/kos.mk passes -I<abi> -I<include>, the same
-    order the OS tree uses).  Every include must resolve, or the header
-    closure the SDK ships would be incomplete.
-    """
+    Args:
+        root: Repository Path containing ABI and SDK include trees.
+        headers: Borrowed (destination,source Path) header pairs.
+    Returns:
+        dict: ABI headers reached by quoted-include traversal.
+    Raises:
+        PackError: A quoted include resolves nowhere among enumerated sources.
+        OSError: A traversed source cannot be read.
+
+    Resolve relative-to-includer, then ABI root, then SDK root. Only quoted
+    includes are scanned; preprocessor conditions are not evaluated. A visited
+    destination set terminates cycles. Inputs are unchanged; reads only.
+
+    Algorithm:
+        Build destination-source universe, then traverse quoted includes with a
+        visited destination set. Resolve includer-relative before ABI then SDK
+        roots; accumulate only ABI destinations, preserving shallow source Paths."""
+    # Phase 1: Enumerate destination/source universe before dependency traversal.
     sources = dict(headers)
     for path in sorted((root / ABI_ROOT / "kos").glob("*.h")):
         sources["include/%s/kos/%s" % (ABI_ROOT, path.name)] = path
 
     def resolve(dest, include):
+        """Return the first known destination for include relative to dest.
+
+        Reads captured sources; tries includer directory, ABI include root then
+        SDK include root. Raises PackError when none matches; no filesystem access
+        or mutation beyond the enclosing traversal."""
         candidates = (
             posixpath.normpath(posixpath.join(posixpath.dirname(dest),
                                               include)),
@@ -118,6 +142,7 @@ def abi_headers(root, headers):
         raise PackError('%s: #include "%s" resolves nowhere inside the SDK'
                         % (dest, include))
 
+    # Phase 2: Traverse quoted include closure, terminating cycles with seen set.
     abi = {}
     pending = list(headers)
     seen = set()
@@ -142,7 +167,13 @@ EXECUTABLES = ("tools/kres",)
 
 def tree_files(root, headers, abi, libkos, libtui, libtui_wide,
                libtui_widgets, libgfx, libkres, libsnd, crt0, kres):
-    """The complete (relative destination, source) list of the SDK tree."""
+    """Return ordered SDK (destination,source) pairs without copying files.
+
+    root is a repository Path; headers is the SDK pair list and abi is the ABI
+    destination map. libkos/libtui/libtui_wide/libtui_widgets/libgfx/libkres/
+    libsnd/crt0/kres are caller-supplied built file paths. Paths are wrapped as
+    Path objects, not validated. Includes fixed tool/template/example/doc lists;
+    input containers remain unchanged. See docs/development.md for SDK setup."""
     files = []
     files += headers
     files += sorted(abi.items())
@@ -173,9 +204,54 @@ def tree_files(root, headers, abi, libkos, libtui, libtui_wide,
     return files
 
 
+def board_mk(board):
+    """Return makefile text setting KOS_BOARD to board, without validating it."""
+    return ("# The CPU board this SDK's libraries are built for: mk/kos.mk\n"
+            "# compiles and packs every program for it.\n"
+            "KOS_BOARD := %s\n" % board)
+
+
 def build_tree(root, out, version, libkos, libtui, libtui_wide,
-               libtui_widgets, libgfx, libkres, libsnd, crt0, kres):
-    """Lay out the SDK tree under `out`; returns the destination list."""
+               libtui_widgets, libgfx, libkres, libsnd, crt0, kres,
+               board="mk2"):
+    """Validate inputs, replace out and populate a standalone SDK tree.
+
+    Args:
+        root: Repository root path.
+        out: Destination tree; an existing tree is recursively deleted.
+        version: Text written to VERSION with parsed native ABI number.
+        libkos: Built base SDK archive path.
+        libtui: Default-grid TUI archive path.
+        libtui_wide: Wide-grid TUI archive path.
+        libtui_widgets: Widgets archive path.
+        libgfx: Graphics archive path.
+        libkres: Resource archive path.
+        libsnd: Sound archive path.
+        crt0: Native startup object path.
+        kres: Host KRES executable path.
+        board: Supported board name, default mk2.
+    Returns:
+        list[str]: VERSION, board makefile and copied destinations in source-list order.
+    Raises:
+        PackError: Unsupported board, missing input/include closure, or copied
+            non-doc content containing a forbidden tree dependency.
+        OSError: Reads, removal, creation, copy or chmod fails.
+        UnicodeEncodeError: root cannot be encoded as ASCII during token checks.
+    Side effects:
+        Deletes existing out only after all listed inputs pass existence checks;
+        writes files, copies contents and applies 755 to tools/kres, 644 to others.
+    Algorithm:
+        Validate required built inputs and derive ABI/header closure. Enumerate
+        and check every copy source before deleting the destination. Create
+        metadata and copy files in declared order, then inspect non-doc bytes for
+        forbidden paths. Failure after deletion leaves a partial/rejected tree;
+        there is no staging directory, transactional publication or rollback.
+
+    Documentation copies are exempt from forbidden-token checks and can link
+    checkout-only references; this routine does not bundle all practical guides."""
+    # Phase 1: Validate board, built files and transitive quoted-header closure.
+    if board not in BOARDS:
+        raise PackError("unknown board %r" % board)
     root = Path(root)
     out = Path(out)
     for path in (root / "formats/include/exe.h", Path(libkos), Path(libtui),
@@ -192,16 +268,21 @@ def build_tree(root, out, version, libkos, libtui, libtui_wide,
         if not Path(source).is_file():
             raise PackError("%s is missing" % source)
 
+    # Phase 2: Replace the destination only after every copy source exists.
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
     (out / "VERSION").write_text("%s abi %d\n" % (version, abi))
+    (out / "mk").mkdir()
+    (out / "mk" / "board.mk").write_text(board_mk(board))
+    # Phase 3: Copy in declared order and set packaged executable/file modes.
     for dest, source in files:
         target = out / dest
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         target.chmod(0o755 if dest in EXECUTABLES else 0o644)
 
+    # Phase 4: Reject external dependencies after copying; no rollback is provided.
     for dest, _source in files:
         if dest.startswith("docs/"):
             continue
@@ -210,12 +291,15 @@ def build_tree(root, out, version, libkos, libtui, libtui_wide,
             if token.encode("ascii") in data:
                 raise PackError("%s names %r; the SDK must stand alone"
                                 % (dest, token))
-    return ["VERSION"] + [dest for dest, _source in files]
+    return ["VERSION", "mk/board.mk"] + [dest for dest, _source in files]
 
 
 def walk_tree(tree, prefix=""):
-    """The archive order: each directory's entries by name, a directory
-    before what it holds."""
+    """Yield (Path,relative_name) for tree entries in lexical preorder.
+
+    prefix defaults empty and is prepended with POSIX separators. Directories
+    are yielded before descendants; tree itself is not yielded. Filesystem errors
+    propagate during iteration. Caller retains tree ownership; no writes occur."""
     for path in sorted(Path(tree).iterdir(), key=lambda entry: entry.name):
         name = posixpath.join(prefix, path.name) if prefix else path.name
         yield path, name
@@ -224,11 +308,23 @@ def walk_tree(tree, prefix=""):
 
 
 def pack_tar(tree, tarball):
-    """Write `tree` to `tarball` with pinned member order, mtimes and
-    ownership, so the same tree packs to the same bytes."""
+    """Write tree to tarball as reproducible gzip/tar, retaining tree basename.
+
+    Args are filesystem paths. Member order uses walk_tree; timestamps, owner
+    IDs/names and gzip filename/time are fixed. Directory or owner-executable
+    entries get mode 755, others 644. Files are read in contexts. OSError/tar
+    errors propagate; the output is opened/truncated first and can remain partial.
+    Parent directories are not created and no rollback occurs.
+
+    Algorithm:
+        Open/truncate output then gzip/tar contexts. Walk lexical preorder,
+        normalize metadata and stream each non-directory input under a context.
+        Close nested streams on error; partial tarball remains."""
+    # Phase 1: Establish nested output/gzip/tar lifetimes before member traversal.
     with open(tarball, "wb") as raw:
         gz = gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0)
         with gz, tarfile.open(fileobj=gz, mode="w") as tar:
+            # Phase 2: Normalize metadata and stream each ordered member context.
             for path, name in walk_tree(tree, Path(tree).name):
                 info = tar.gettarinfo(str(path), arcname=name)
                 info.mtime = 0
@@ -244,8 +340,17 @@ def pack_tar(tree, tarball):
 
 
 def main(argv):
+    """Build SDK and optional tar from argv without program name; return status.
+
+    Argparse exits 2 on invalid/missing options. Return 1 with stderr for
+    PackError/OSError; otherwise print destinations and return 0. Without --out,
+    use root/build/kos-sdk-VERSION (the Makefile supplies its selected build path).
+    Build-tree/tar side effects and partial publication remain as their contracts
+    state; unexpected encoding/type errors propagate."""
     parser = argparse.ArgumentParser(prog="sdkpack.py")
     parser.add_argument("--version", required=True)
+    parser.add_argument("--board", default="mk2", choices=BOARDS,
+                        help="the CPU board the libraries are built for")
     parser.add_argument("--libkos", required=True)
     parser.add_argument("--libtui", required=True)
     parser.add_argument("--libtui-wide", required=True,
@@ -273,7 +378,8 @@ def main(argv):
         dests = build_tree(root, out, args.version, args.libkos,
                            args.libtui, args.libtui_wide,
                            args.libtui_widgets, args.libgfx, args.libkres,
-                           args.libsnd, args.crt0, args.kres)
+                           args.libsnd, args.crt0, args.kres,
+                           args.board)
         if args.tar:
             pack_tar(out, args.tar)
     except (PackError, OSError) as exc:

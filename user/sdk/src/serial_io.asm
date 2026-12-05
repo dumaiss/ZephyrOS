@@ -1,19 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: direct I/O on the held serial port (kos/serial.h).
-;
-; serial_hold (serial.c) stored the data and control ports KSIO_OP_INFO
-; reported; these routines read RR0 and the data port themselves, with
-; no call into the driver, because at 115,200 baud a byte arrives every
-; 868 T-states and a driver call costs more.  A port of 0 means the port
-; is not held (port 0 is the memory latch, never touched here).
-;
-; The Z80 SIO values: WR5 is register 5 (select 05h in WR0) and holds
-; DTR, 8-bit transmit, transmit enable and RTS (D1); RR0 D0 is "a byte is
-; received", D2 "the transmit buffer is empty".
-;
-; SDCC sdcccall(1): the first 8-bit argument in A, the first 16-bit in
-; HL and the second in DE; a 16-bit result in DE.
-; -----------------------------------------------------------------------------
+; serial_io.asm: native SDK entry contracts and ordered implementation below.
 
 	.module serial_io
 	.globl _serial_rts
@@ -33,7 +18,29 @@ SERIAL_POLLS_PER_TICK = 2041
 
 	.area _CODE
 
-; void serial_rts(unsigned char on);  A = on
+; ----------------------------------------------------------------------
+; Routine: _serial_rts
+; Purpose:
+;   Write holder-owned SIO WR5 with requested RTS level.
+; Entry:
+;   A=on/off; live exclusive cached serial ports.
+; Exit:
+;   No result; port0 returns without OUT.
+; Clobbers:
+;   AF, C, E
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Select WR5 before writing value; TX/DTR stay enabled. No interrupt
+;   masking, serialize register-select users.
+; ----------------------------------------------------------------------
 _serial_rts::
 	ld	e,#SERIAL_WR5_RTS_OFF
 	or	a
@@ -49,9 +56,29 @@ serial_rts_write:
 	out	(c),e
 	ret
 
-; int serial_getc_wait(unsigned int ticks);  HL = ticks, DE = byte or -1
-;   The first test is the hot path: during a stream a byte is usually
-;   already waiting.
+; ----------------------------------------------------------------------
+; Routine: _serial_getc_wait
+; Purpose:
+;   Poll holder-owned SIO for byte within bounded iteration budget.
+; Entry:
+;   HL=ticks, cached ports from live exclusive hold.
+; Exit:
+;   DE=byte0..255 orFFFFh on timeout/nohold.
+; Clobbers:
+;   AF, C, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Initial poll then2041polls per nonzero tick; IRQ service lengthens
+;   elapsed time. No syscall/DAT/IFF changes.
+; ----------------------------------------------------------------------
 _serial_getc_wait::
 	ld	a,(_serial_ctrl_port)
 	ld	c,a
@@ -87,10 +114,30 @@ serial_getc_hit:
 	ld	d,#0
 	ret
 
-; serial_tx (putc and write): B = the byte.  Waits for the transmit
-; buffer, at most 65,536 polls of 52 T-states (about a third of a
-; second); carry set when it never emptied or the port is not held.
-; Preserves DE and HL.
+; ----------------------------------------------------------------------
+; Routine: serial_tx
+; Purpose:
+;   Poll transmitter and emit B while preserving cursor/remaining count.
+; Entry:
+;   B=byte,cached ports valid or0disabled.
+; Exit:
+;   Carryclear after OUT,carryset on nohold/65536poll timeout; DE/HL
+;   preserved.
+; Clobbers:
+;   AF, C
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   One temporary DEword across poll. No IRQ masking or mapping, byte B
+;   preserved; live exclusive hold caller precondition.
+; ----------------------------------------------------------------------
 serial_tx:
 	ld	a,(_serial_ctrl_port)
 	ld	c,a
@@ -118,7 +165,29 @@ serial_tx_ready:
 	or	a			; carry clear: sent
 	ret
 
-; int serial_putc(unsigned char ch);  A = ch, DE = 0 or -1
+; ----------------------------------------------------------------------
+; Routine: _serial_putc
+; Purpose:
+;   Send one byte through bounded TX polling.
+; Entry:
+;   A=byte,cached exclusive serial hold.
+; Exit:
+;   DE=0/-1 based on serial_tx carry.
+; Clobbers:
+;   AF, BC, DE
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   No SP switch, local IFF/mapping change; HL/IX/IY and alternate sets
+;   untouched.
+; ----------------------------------------------------------------------
 _serial_putc::
 	ld	b,a
 	call	serial_tx
@@ -127,8 +196,30 @@ _serial_putc::
 	dec	de
 	ret
 
-; int serial_write(const void *buffer, unsigned int length);
-;   HL = buffer, DE = length; DE = the bytes sent.
+; ----------------------------------------------------------------------
+; Routine: _serial_write
+; Purpose:
+;   Send buffer until complete or first TX refusal, reporting prefix count.
+; Entry:
+;   HL=readable buffer,DE=length,exclusive hold.
+; Exit:
+;   DE=sent count(bit pattern); stop first TX failure.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Push original length, serial_tx preserves cursor/remaining; pop/subtract
+;   on every exit. Zero length no dereference; nonwrapping buffer required.
+;   No IRQ/mapping change.
+; ----------------------------------------------------------------------
 _serial_write::
 	push	de			; the length, for the count
 serial_write_next:

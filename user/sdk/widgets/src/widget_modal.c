@@ -2,7 +2,7 @@
  *
  * The member owns the only hidden widget backing store, one static 60 x
  * 16 cell buffer.  It saves the covered region before drawing and
- * restores it on every exit path.  Modal calls are non-reentrant.  With
+ * attempts restoration on every post-save exit path; final flush is ignored.  Modal calls are non-reentrant.  With
  * the mouse enabled, a left press on a button chooses it; the mouse is
  * reached through tui_mouse_hook only.
  */
@@ -12,17 +12,46 @@
 #define W_MODAL_COLS 60u
 #define W_MODAL_ROWS 16u
 
+/**
+ * Modal member owns60x16 saved-cell buffer, nonreentrancy latch, four click ranges and immutable
+ * OK/YES/NO/CANCEL ordering. Save precedes active claim; post-save exits attempt restore, clear
+ * active and ignore final flush. No caller cursor/style snapshot is retained.
+ */
 static struct tui_cell w_modal_cells[W_MODAL_COLS * W_MODAL_ROWS];
+/**
+ * Modal member owns60x16 saved-cell buffer, nonreentrancy latch, four click ranges and immutable
+ * OK/YES/NO/CANCEL ordering. Save precedes active claim; post-save exits attempt restore, clear
+ * active and ignore final flush. No caller cursor/style snapshot is retained.
+ */
 static uint8_t w_modal_active;
 /* Where w_modal_buttons() drew each button, for the click test: the
  * first column and the column after it; unused buttons are empty. */
+/**
+ * Modal member owns60x16 saved-cell buffer, nonreentrancy latch, four click ranges and immutable
+ * OK/YES/NO/CANCEL ordering. Save precedes active claim; post-save exits attempt restore, clear
+ * active and ignore final flush. No caller cursor/style snapshot is retained.
+ */
 static uint8_t w_modal_button_x[4];
+/**
+ * Modal member owns60x16 saved-cell buffer, nonreentrancy latch, four click ranges and immutable
+ * OK/YES/NO/CANCEL ordering. Save precedes active claim; post-save exits attempt restore, clear
+ * active and ignore final flush. No caller cursor/style snapshot is retained.
+ */
 static uint8_t w_modal_button_end[4];
 
+/**
+ * Modal member owns60x16 saved-cell buffer, nonreentrancy latch, four click ranges and immutable
+ * OK/YES/NO/CANCEL ordering. Save precedes active claim; post-save exits attempt restore, clear
+ * active and ignore final flush. No caller cursor/style snapshot is retained.
+ */
 static const tui_id_t w_button_order[4] = {
 	TUI_ID_OK, TUI_ID_YES, TUI_ID_NO, TUI_ID_CANCEL
 };
 
+/**
+ * @brief Return immutable literal for known button id or empty literal otherwise; caller never
+ * frees or modifies it.
+ */
 static const char *w_button_label(tui_id_t id)
 {
 	switch (id) {
@@ -39,6 +68,10 @@ static const char *w_button_label(tui_id_t id)
 	}
 }
 
+/**
+ * @brief Center a box limited to 60x16 inside current window. Caller has already checked window
+ * availability; this helper ignores the repeated get_window result.
+ */
 static void w_modal_box(struct tui_rect *box)
 {
 	struct tui_rect window;
@@ -50,6 +83,10 @@ static void w_modal_box(struct tui_rect *box)
 	box->y = (uint8_t)((window.h - box->h) / 2u);
 }
 
+/**
+ * @brief Attempt one normal-style model cell write for message rendering; ignores fill error and
+ * preserves global style/cursor.
+ */
 static void w_modal_put(uint8_t x, uint8_t y, char ch)
 {
 	struct tui_rect cell;
@@ -61,6 +98,15 @@ static void w_modal_put(uint8_t x, uint8_t y, char ch)
 	(void)tui_fill(&cell, ch, TUI_STYLE_NORMAL);
 }
 
+/**
+ * @brief Wrap message words/newlines into box interior, skipping repeated spaces and clipping
+ * lines. Caller supplies nonnull readable NUL string and box at least 5x5; long words split
+ * across rows, fills are best effort.
+ * Implementation walkthrough:
+ * 1. Read bounded box lines from trusted terminated message.
+ * 2. Scan next word; repeated spaces are skipped.
+ * 3. Split words at width and stop at interior line count.
+ */
 static void w_modal_message(const struct tui_rect *box, const char *message)
 {
 	uint8_t width = (uint8_t)(box->w - 4u);
@@ -69,6 +115,7 @@ static void w_modal_message(const struct tui_rect *box, const char *message)
 	uint8_t col = 0u;
 	const char *p = message;
 
+	/* Phase 1: Read bounded box lines from trusted terminated message. */
 	while (*p != '\0' && line < lines) {
 		const char *word;
 		uint16_t length = 0u;
@@ -84,6 +131,7 @@ static void w_modal_message(const struct tui_rect *box, const char *message)
 			++p;
 			continue;
 		}
+	/* Phase 2: Scan next word; repeated spaces are skipped. */
 		word = p;
 		while (word[length] != '\0' && word[length] != ' ' &&
 		       word[length] != '\n') {
@@ -102,6 +150,7 @@ static void w_modal_message(const struct tui_rect *box, const char *message)
 				++col;
 			}
 		}
+	/* Phase 3: Split words at width and stop at interior line count. */
 		while (i < length && line < lines) {
 			if (col >= width) {
 				++line;
@@ -120,6 +169,11 @@ static void w_modal_message(const struct tui_rect *box, const char *message)
 	}
 }
 
+/**
+ * @brief Center known button labels, record byte click bounds and draw focused style. Caller
+ * supplies at most four valid ids and box geometry; fill/button failures are ignored, ends clear
+ * unused hit regions.
+ */
 static void w_modal_buttons(const struct tui_rect *box,
 			    const tui_id_t *ids, uint8_t count,
 			    uint8_t focus)
@@ -158,6 +212,18 @@ static void w_modal_buttons(const struct tui_rect *box,
 	}
 }
 
+/**
+ * @brief Validate nonreentrant modal admission, save covered cells, draw and handle
+ * focus/buttons, then attempt restore on every post-save exit. Return NONE on refusal/restore
+ * failure; final flush is ignored so returned choice does not prove visible restoration. Shared
+ * 60x16 buffer and hit arrays serialize modal calls.
+ * Implementation walkthrough:
+ * 1. Validate mask/nonreentrancy/window and derive present buttons.
+ * 2. Save caller-covered region before claiming static modal storage.
+ * 3. Draw and flush box before event loop.
+ * 4. Resolve key/mouse selection and focus changes.
+ * 5. Attempt restore on every post-save exit; release active flag then ignore final flush.
+ */
 static tui_id_t w_modal_run(const char *title, const char *message,
 			    uint16_t buttons)
 {
@@ -169,6 +235,7 @@ static tui_id_t w_modal_run(const char *title, const char *message,
 	tui_id_t result = TUI_ID_NONE;
 	tui_key_t key;
 
+	/* Phase 1: Validate mask/nonreentrancy/window and derive present buttons. */
 	if (title == (const char *)0 || message == (const char *)0 ||
 	    !w_button_mask_valid(buttons) || w_modal_active != 0u) {
 		return TUI_ID_NONE;
@@ -189,6 +256,7 @@ static tui_id_t w_modal_run(const char *title, const char *message,
 	if (count == 0u) {
 		return TUI_ID_NONE;
 	}
+	/* Phase 2: Save caller-covered region before claiming static modal storage. */
 	if (tui_saved_size(&box) == 0u ||
 	    tui_saved_size(&box) > (uint16_t)sizeof(w_modal_cells) ||
 	    tui_save(&box, w_modal_cells,
@@ -197,6 +265,7 @@ static tui_id_t w_modal_run(const char *title, const char *message,
 	}
 	w_modal_active = 1u;
 
+	/* Phase 3: Draw and flush box before event loop. */
 	w_blank(box.x, box.y, box.w, box.h, TUI_STYLE_NORMAL);
 	if (tui_frame_title(&box, TUI_FRAME_SINGLE, TUI_STYLE_TITLE,
 			    title) < 0) {
@@ -208,6 +277,7 @@ static tui_id_t w_modal_run(const char *title, const char *message,
 		goto done;
 	}
 
+	/* Phase 4: Resolve key/mouse selection and focus changes. */
 	for (;;) {
 		key = tui_getkey();
 		if (key == TUI_KEY_MOUSE) {
@@ -264,6 +334,7 @@ static tui_id_t w_modal_run(const char *title, const char *message,
 		}
 	}
 
+	/* Phase 5: Attempt restore on every post-save exit; release active flag then ignore final flush. */
 done:
 	if (tui_restore(&box, w_modal_cells,
 			(uint16_t)sizeof(w_modal_cells)) < 0) {
@@ -274,12 +345,21 @@ done:
 	return result;
 }
 
+/**
+ * @brief Run a modal box for nonnull title/message and valid nonzero button mask; return chosen
+ * id or NONE on refusal/cancellation/failure. Borrows strings for blocking call, attempts cell
+ * restoration and ignores final flush; no cursor/style snapshot is saved.
+ */
 tui_id_t tui_message_box(const char *title, const char *message,
 			 uint16_t buttons)
 {
 	return w_modal_run(title, message, buttons);
 }
 
+/**
+ * @brief Run YES/NO modal with YES initially focused; ESC returns NONE. Lifetime, shared storage
+ * and best-effort restoration follow tui_message_box.
+ */
 tui_id_t tui_confirm(const char *title, const char *message)
 {
 	return w_modal_run(title, message,

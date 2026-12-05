@@ -1,18 +1,6 @@
-/* KonaOS SDK: keyboard keys from the console input.
- *
- * The keyboard reaches a program as console bytes: the HID driver
- * translates each keypress to text, with the editing and function keys
- * as VT100 sequences.  This decoder turns those bytes back into one key
- * code each - a byte (1..255) for an ordinary character, a KEY_* code for
- * the others - for any program: a graphics program, a game, a console
- * tool.  It needs no setup: it reads console_read() on demand and keeps a
- * few bytes of parser state.  libtui's tui_getkey() is this decoder with
- * the TUI's mouse events folded in, and its TUI_KEY_* codes are these.
- *
- * A lone ESC is delivered at once when no continuation byte is already
- * pending (one immediate look-ahead, no timer).  An unknown or malformed
- * sequence is delivered as KEY_ESC followed by its bytes as characters.
- * The input is text: there are no key-up events and no held-key state.
+/**
+ * key.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_KEY_H
@@ -22,6 +10,11 @@
 
 typedef uint16_t key_code_t;
 
+/**
+ * Stable uint16 key-code vocabulary:ordinary bytes1..255 and extended
+ * navigation/function codes, KEY_NONE0. Decoder owns staged key state; enum
+ * constants own no storage.
+ */
 enum {
 	KEY_NONE   = 0x0000,
 
@@ -53,19 +46,30 @@ enum {
 	KEY_F12    = 0x012C
 };
 
-/* 1 when a complete key can be read without waiting, 0 when not, or a
- * negated error from the console. */
+/**
+ * Drive shared decoder and return1 if key staged,0 if no complete key, or
+ * negative console error. Consumes input into parser/ready storage but leaves
+ * staged key unconsumed.
+ */
 int key_pending(void);
 
-/* The next key, or KEY_NONE when no complete key is pending. */
+/**
+ * Drive shared decoder, return and consume ready key; map no-input and ALL
+ * input errors to KEY_NONE. Partial CSI/SS3 state can survive those returns.
+ */
 key_code_t key_poll(void);
 
-/* The next key, waiting for one; the wait is paced like getchar()'s
- * (idle_input). */
+/**
+ * Loop key_poll with idle_input until a key appears, then reset fast pacing.
+ * Since poll suppresses errors, persistent input failure can wait
+ * indefinitely; no negative error result is exposed.
+ */
 key_code_t key_get(void);
 
-/* Drop any partly decoded sequence and pending key (a program that also
- * reads the console another way calls this before decoding again). */
+/**
+ * Reset only local parser, sequence/replay lengths and ready key; retained
+ * array bytes are outside lengths. Does not drain controller/console input.
+ */
 void key_reset(void);
 
 #endif /* KOS_SDK_KEY_H */

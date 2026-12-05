@@ -1,16 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS klibc: divide an unsigned integer in place by a small base and
-; return the remainder - one step of digit conversion, quotient and
-; remainder together (utoa, ultoa, itoa, ltoa).
-;
-;   unsigned int kos_divmod16(unsigned int *value, unsigned int base);
-;   unsigned int kos_divmod32(unsigned long *value, unsigned int base);
-;
-; sdcccall(1): HL = value pointer, DE = base (2..255), remainder in DE.
-; Long division a byte at a time from the most significant byte: the
-; running remainder stays below the base, so each step is a 16/8 division
-; with an 8-bit quotient (8 shift-subtract steps).
-; -----------------------------------------------------------------------------
+; divmod.asm: native SDK entry contracts and ordered implementation below.
 
 	.module kos_divmod
 
@@ -19,10 +7,60 @@
 
 	.area _CODE
 
+; ----------------------------------------------------------------------
+; Routine: _kos_divmod16
+; Purpose:
+;   Replace a two-byte unsigned value by quotient and return small-base
+;   remainder.
+; Entry:
+;   HL=writable little-endian16/32-bit value; DE=base2..255.
+; Exit:
+;   Value replaced by quotient; DE=remainder.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Shared byte loop processes most-significant byte first. No zero-base
+;   guard here; formatters require base<=16 for digit table. Stack unchanged
+;   except caller return.
+; ----------------------------------------------------------------------
 _kos_divmod16::
 	inc	hl			; the most significant byte
 	ld	b,#2
 	jr	kos_divmod_bytes
+; ----------------------------------------------------------------------
+; Routine: _kos_divmod32
+; Purpose:
+;   Replace a four-byte unsigned value by quotient and return small-base
+;   remainder.
+; Entry:
+;   HL=writable little-endian16/32-bit value; DE=base2..255.
+; Exit:
+;   Value replaced by quotient; DE=remainder.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Shared byte loop processes most-significant byte first. No zero-base
+;   guard here; formatters require base<=16 for digit table. Stack unchanged
+;   except caller return.
+; ----------------------------------------------------------------------
 _kos_divmod32::
 	inc	hl
 	inc	hl

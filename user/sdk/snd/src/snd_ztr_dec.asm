@@ -233,10 +233,27 @@ _zt_end_pending::
 ; ---------------------------------------------------------------------------
 ; void snd_ztr_tick(void);
 ; ---------------------------------------------------------------------------
+; Routine: _snd_ztr_tick
+; Purpose: Run only PLAYING; choose direct fast path, take first-tick row, fuse channel
+; effect/macro/render then advance row tick and final DONE latch. Exit: AF/BC/DE/HL modified.
+; UNDERRUN is inert until foreground resume; stream/source structure is trusted.
+; Entry: No register arguments; snd_ztr_state gates PLAYING, published resident order/channel/macro tables and output state are valid.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Gate PLAYING and choose output fast path.
+; 2. Decode due row only at first tick; state changes can abort.
+; 3. Advance effects/macros/render then row-tick/final-end latch.
 _snd_ztr_tick::
 	; Only PLAYING runs: an UNDERRUN holds muted until snd_service sees
 	; the due row published and resumes (the tick never consumes a row
 	; outside PLAYING).
+; Phase 1: Gate PLAYING and choose output fast path.
 	ld	a, (_snd_ztr_state)
 	cp	#SND_ZTR_PLAYING
 	ret	nz
@@ -253,10 +270,12 @@ _zt_run:
 	or	a
 	jr	nz, _zt_walk
 	; the row's first tick: consume the due record
+; Phase 2: Decode due row only at first tick; state changes can abort.
 	call	_zt_take_row
 	ld	a, (_snd_ztr_state)
 	cp	#SND_ZTR_PLAYING
 	ret	nz
+; Phase 3: Advance effects/macros/render then row-tick/final-end latch.
 _zt_walk:
 	; The oracle's effect, macro and render operations fused into one
 	; channel-order walk.  Effects/macros write nothing, and tone 2 is
@@ -284,8 +303,27 @@ _zt_walk:
 ; decodes its due event from the front order buffer's cursors.  HL
 ; clobbered.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_take_row
+; Purpose: Select front order buffer, reset row effects, decode sparse events by channel cursor,
+; apply them and advance position. Entry: valid resident raw streams and channel pages; Exit:
+; AF/BC/DE/HL modified. Cursor advances before event application; malformed payload bounds are
+; trusted, no rollback of earlier channels.
+; Entry: valid resident raw streams and channel pages; Exit: AF/BC/DE/HL modified.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Select parity buffer and reset row effects.
+; 2. Locate channel cursor and decode only matching sparse row.
+; 3. Store advanced cursor before applying decoded event.
+; 4. Advance row/order only while still PLAYING; underrun mutes and holds.
 _zt_take_row:
 	; the front order buffer: _snd_ztr_order_base[order & 1]
+; Phase 1: Select parity buffer and reset row effects.
 	ld	a, (_snd_ztr_order)
 	and	#1
 	add	a, a
@@ -304,6 +342,7 @@ _zt_take_row:
 	ld	a, (_snd_ztr_core_page)
 	ld	d, a
 	ld	e, #0			; DE = channel 0's base
+; Phase 2: Locate channel cursor and decode only matching sparse row.
 _zt_dec_loop:
 	push	de			; the channel base
 	ld	a, e
@@ -416,6 +455,7 @@ _zt_ev_no_arp:
 	ld	a, (hl)
 	inc	hl
 	ld	(_zt_event_ceil), a
+; Phase 3: Store advanced cursor before applying decoded event.
 _zt_ev_payloads:
 	; the cursor advances past the event: store the offset back
 	ex	de, hl			; DE = the cursor address
@@ -455,6 +495,7 @@ _zt_dec_next:
 	ld	e, a
 	dec	b
 	jp	nz, _zt_dec_loop
+; Phase 4: Advance row/order only while still PLAYING; underrun mutes and holds.
 _zt_dec_abort:
 	ld	a, (_snd_ztr_state)
 	cp	#SND_ZTR_PLAYING
@@ -476,6 +517,18 @@ _zt_underrun:
 ; The reference's begin_row: every channel's effect is retired; an
 ; arpeggio effect re-dirties the pitch.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_begin_row
+; Purpose: Retire each channel's one-row effect, redirty pitch/noise for prior arpeggio and
+; clear effect phase/work. Entry: initialized core/companion pages; Exit: AF/BC/DE/HL modified.
+; Persistent notation/macros remain.
+; Entry: initialized core/companion pages; Exit: AF/BC/DE/HL modified.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_begin_row:
 	ld	a, (_snd_ztr_core_page)
 	ld	h, a
@@ -533,7 +586,25 @@ _zt_br_next:
 ; One channel's event (the reference's decode_row): HL = the slot,
 ; DE = the channel base.  Returns HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_apply_event
+; Purpose: Copy decoded ten-byte slot at HL, apply modifiers/instrument/volume/effect, then OFF,
+; RELEASE or note in that priority. Entry: DE=channel base. Exit: HL=normalized channel base,
+; AF/BC/DE modified. Earlier event effects persist if STOP sets DONE; no output rollback.
+; Entry: DE=channel base.
+; Exit: HL=normalized channel base, AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Capture decoded slot in shared event scratch.
+; 2. Apply modifiers before instrument/volume/effect.
+; 3. OFF has priority over RELEASE, which precedes note logic.
+; 4. Choose pitch-only active legato or full note-on reset.
 _zt_apply_event:
+; Phase 1: Capture decoded slot in shared event scratch.
 	push	de
 	ld	a, (hl)
 	ld	(_zt_event_mask), a
@@ -565,6 +636,7 @@ _zt_apply_event:
 	ld	a, (hl)		; hairpin ceiling
 	ld	(_zt_event_ceil), a
 	pop	hl			; HL = the channel base
+; Phase 2: Apply modifiers before instrument/volume/effect.
 	ld	a, (_zt_event_mod)
 	or	a
 	call	nz, _zt_process_modifiers
@@ -618,6 +690,7 @@ _zt_ae_effect:
 	ld	a, #DY_VOLUME
 	call	_zt_dirty
 	ret
+; Phase 3: OFF has priority over RELEASE, which precedes note logic.
 _zt_ae_release:
 	ld	a, (_zt_event_mask)
 	and	#EV_RELEASE
@@ -630,6 +703,7 @@ _zt_ae_release:
 	and	#0xF0
 	ld	l, a
 	jp	_zt_release_macros
+; Phase 4: Choose pitch-only active legato or full note-on reset.
 _zt_ae_note:
 	ld	a, (_zt_event_note)
 	cp	#0xFF
@@ -664,7 +738,24 @@ _zt_ae_note_on:
 ; ---------------------------------------------------------------------------
 ; The persistent notation modifiers.  HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_process_modifiers
+; Purpose: Apply reset/clear/set persistent arpeggio and hairpin fields and derive notation work
+; bit. Entry: HL=channel base, decoded event globals; Exit: normalized HL, AF/BC/DE modified.
+; Clear precedes set when both bits are present.
+; Entry: HL=channel base, decoded event globals; Exit: normalized HL, AF/BC/DE modified.
+; Exit: normalized HL, AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Apply RESET and arpeggio clear/set in encoded priority.
+; 2. Apply hairpin clear/set after arpeggio changes.
+; 3. Derive notation work bit from resulting flags/rate.
 _zt_process_modifiers:
+; Phase 1: Apply RESET and arpeggio clear/set in encoded priority.
 	ld	a, (_zt_event_mod)
 	bit	7, a		; RESET
 	jr	z, 1$
@@ -718,6 +809,7 @@ _zt_process_modifiers:
 	ld	a, #DY_PITCH|DY_NOISE
 	call	_zt_dirty
 	pop	af
+; Phase 2: Apply hairpin clear/set after arpeggio changes.
 3$:
 	bit	3, a		; HAIRPIN_CLEAR
 	jr	z, 4$
@@ -755,6 +847,7 @@ _zt_process_modifiers:
 	ld	a, l
 	and	#0xF0
 	ld	l, a
+; Phase 3: Derive notation work bit from resulting flags/rate.
 5$:
 	; the notation work bit follows the flags and the hairpin rate
 	ld	a, l
@@ -795,6 +888,17 @@ _zt_pm_set:
 	ld	l, a
 	ret
 
+; Routine: _zt_clear_notation
+; Purpose: Clear notation flags/phases/hairpin fields and work, then mark pitch/volume/noise
+; dirty. Entry: HL=channel base; Exit: normalized HL, AF/BC modified; DE retained.
+; Entry: HL=channel base; Exit: normalized HL, AF/BC modified; DE retained.
+; Exit: normalized HL, AF/BC modified; DE retained.
+; Preserves: HL normalized to input channel base, DE, IX, IY and alternate registers.
+; Clobbers: AF, BC.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_clear_notation:
 	ld	a, l
 	or	#ZC_FLAGS
@@ -834,7 +938,26 @@ _zt_clear_notation:
 ; ---------------------------------------------------------------------------
 ; The native effects.  HL = the channel base, A = the effect.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_process_effect
+; Purpose: Dispatch STOP/LEGATO/immediate decrement or arm per-tick effect and parameter. Entry:
+; HL=channel base,A=effect; Exit: normalized HL except direct STOP leaves entry HL, AF/BC/DE
+; modified. Unknown nonzero effects can be stored but have no advance action.
+; Entry: HL=channel base,A=effect; Exit: normalized HL except direct STOP leaves entry HL,
+; AF/BC/DE modified.
+; Exit: normalized HL except direct STOP leaves entry HL, AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Dispatch immediate STOP/LEGATO/decrement before armed effects.
+; 2. Toggle persistent legato without output.
+; 3. Saturate immediate volume decrement and dirty changed volume.
+; 4. Set DONE; preceding event mutations are retained.
 _zt_process_effect:
+; Phase 1: Dispatch immediate STOP/LEGATO/decrement before armed effects.
 	cp	#FX_STOP
 	jr	z, _zt_pe_stop
 	cp	#FX_LEGATO
@@ -870,6 +993,7 @@ _zt_process_effect:
 	and	#0xF0
 	ld	l, a
 	ret
+; Phase 2: Toggle persistent legato without output.
 _zt_pe_legato:
 	ld	a, (_zt_event_param)
 	or	a
@@ -891,6 +1015,7 @@ _zt_pe_legato:
 	and	#0xF0
 	ld	l, a
 	ret
+; Phase 3: Saturate immediate volume decrement and dirty changed volume.
 _zt_pe_dec:
 	ld	a, l
 	or	#ZC_BASE_VOL
@@ -925,6 +1050,7 @@ _zt_pe_ret:
 	and	#0xF0
 	ld	l, a
 	ret
+; Phase 4: Set DONE; preceding event mutations are retained.
 _zt_pe_stop:
 	ld	a, #SND_ZTR_DONE
 	ld	(_snd_ztr_state), a
@@ -933,7 +1059,24 @@ _zt_pe_stop:
 ; ---------------------------------------------------------------------------
 ; note_on.  HL = the channel base, A = the note.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_note_on
+; Purpose: For active legato channel update note only; otherwise reset active/release state,
+; macro values and timers, then dirty all render fields. Entry: HL=channel base,A=note; Exit:
+; normalized HL, AF/BC/DE modified. Requires valid resident instrument bindings.
+; Entry: HL=channel base,A=note; Exit: normalized HL, AF/BC/DE modified.
+; Exit: normalized HL, AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Choose pitch-only path for active persistent legato.
+; 2. Publish note/active and reset per-note macro values.
+; 3. Reset bound slots before marking full render dirty.
 _zt_note_on:
+; Phase 1: Choose pitch-only path for active persistent legato.
 	ld	c, a
 	ld	a, l
 	or	#ZC_FLAGS
@@ -952,6 +1095,7 @@ _zt_note_on:
 	ld	l, a
 	ld	a, #DY_PITCH|DY_NOISE
 	jp	_zt_dirty
+; Phase 2: Publish note/active and reset per-note macro values.
 _zt_no_full:
 	ld	a, l
 	and	#0xF0
@@ -1007,6 +1151,7 @@ _zt_no_full:
 	or	#ZC_PHASE
 	ld	l, a
 	ld	(hl), a
+; Phase 3: Reset bound slots before marking full render dirty.
 	call	_zt_reset_macros
 	ld	a, l
 	and	#0xF0
@@ -1017,6 +1162,17 @@ _zt_no_full:
 ; ---------------------------------------------------------------------------
 ; The macro slot walks.  HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_macro_base
+; Purpose: Resolve shared slot/channel selectors to aligned macro record. Entry:
+; _zt_slot0..4,_zt_chl=channel<<4; Exit: HL=record, AF/DE modified, BC retained.
+; Entry: _zt_slot0.
+; Exit: HL=record, AF/DE modified, BC retained.
+; Preserves: BC, IX, IY and alternate registers.
+; Clobbers: AF, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_macro_base:		; -> HL = the macro slot base for _zt_slot/_zt_chl
 	ld	a, (_zt_slot)
 	ld	e, a
@@ -1030,12 +1186,30 @@ _zt_macro_base:		; -> HL = the macro slot base for _zt_slot/_zt_chl
 	ret
 
 ; reset_macros: every bound slot restarts at its first item.
+; Routine: _zt_reset_macros
+; Purpose: For five slots clear item position/timer and reload cached initial delay, including
+; absent slots. Entry/Exit: normalized channel HL; AF/BC/DE modified. Immutable bounds and macro
+; pointers remain bound.
+; Entry: normalized channel HL; AF/BC/DE modified.
+; Exit: normalized channel HL; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Save channel selector and begin five-slot traversal.
+; 2. Resolve slot, reset position/timer and reload cached delay.
+; 3. Restore channel base after slot traversal; absent pointers remain absent.
 _zt_reset_macros:
+; Phase 1: Save channel selector and begin five-slot traversal.
 	ld	a, l
 	and	#0xF0
 	ld	(_zt_chl), a
 	ld	l, a
 	xor	a
+; Phase 2: Resolve slot, reset position/timer and reload cached delay.
 _zt_rm_loop:
 	ld	(_zt_slot), a
 	push	af
@@ -1064,6 +1238,7 @@ _zt_rm_loop:
 	or	#ZM_DELAY
 	ld	l, a
 	ld	(hl), c
+; Phase 3: Restore channel base after slot traversal; absent pointers remain absent.
 _zt_rm_none:
 	pop	af
 	inc	a
@@ -1076,12 +1251,30 @@ _zt_rm_none:
 	ret
 
 ; release_macros: an active release jumps to its release index.
+; Routine: _zt_release_macros
+; Purpose: For each bound release-enabled macro with nonFFFF release index, jump position there
+; and clear delay/timer. Entry/Exit: normalized channel HL; AF/BC/DE modified. Does not itself
+; set channel RELEASED; caller does that first.
+; Entry: normalized channel HL; AF/BC/DE modified.
+; Exit: normalized channel HL; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Save channel selector before walking macro pages.
+; 2. Read bound macro release request/index; absent/FFFF skips.
+; 3. Balance saved words and advance slot; return normalized channel base.
 _zt_release_macros:
+; Phase 1: Save channel selector before walking macro pages.
 	ld	a, l
 	and	#0xF0
 	ld	(_zt_chl), a
 	ld	l, a
 	xor	a
+; Phase 2: Read bound macro release request/index; absent/FFFF skips.
 _zt_rl_loop:
 	ld	(_zt_slot), a
 	push	af
@@ -1134,6 +1327,7 @@ _zt_rl_loop:
 	or	#ZM_DELAY
 	ld	l, a
 	ld	(hl), #0
+; Phase 3: Balance saved words and advance slot; return normalized channel base.
 _zt_rl_none:
 	pop	de
 _zt_rl_next:
@@ -1149,6 +1343,18 @@ _zt_rl_next:
 
 ; bind_instrument: the resident entry's five macro offsets, rebound.
 ; HL = the channel base, A = the instrument number.
+; Routine: _zt_bind_instrument
+; Purpose: Read five remapped offsets from instrument page, bind present or absent slots and
+; return channel base. Entry: HL=channel base,A=instrument; Exit: AF/BC/DE modified. Instrument
+; number is nibble-indexed without full validation.
+; Entry: HL=channel base,A=instrument; Exit: AF/BC/DE modified.
+; Exit: AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_bind_instrument:
 	ld	(_zt_instr_num), a
 	ld	a, l
@@ -1198,7 +1404,24 @@ _zt_bi_next:
 	ret
 
 ; DE = the macro's resident offset.  Binds the slot's literal fields.
+; Routine: _zt_bind_one
+; Purpose: Bind nonzero resident DE offset into selected macro record; cache
+; loop/release/count/initial delay and set channel slot work. Exit: HL at channel work field,
+; AF/BC/DE modified. Caller validates header extent; caches are not independently checked.
+; Entry: DE = nonzero resident macro offset; _zt_slot 0..4 and _zt_chl = channel shifted four; resident macro base/header and pages valid.
+; Exit: HL at channel work field, AF/BC/DE modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Resolve resident offset and publish slot pointer.
+; 2. Cache immutable bounds and delay from trusted header.
+; 3. Set selected slot work bit only after binding fields.
 _zt_bind_one:
+; Phase 1: Resolve resident offset and publish slot pointer.
 	ld	hl, (_snd_ztr_macro_base)
 	add	hl, de			; HL = the macro header
 	ld	(_zt_head), hl
@@ -1215,6 +1438,7 @@ _zt_bind_one:
 	ld	(hl), d
 	; Cache the header bounds without changing macro_position's index
 	; semantics.  The due-step path reads these from the slot page.
+; Phase 2: Cache immutable bounds and delay from trusted header.
 	ld	hl, (_zt_head)
 	ld	bc, #6
 	add	hl, bc
@@ -1277,6 +1501,7 @@ _zt_bind_one:
 	ld	b, a
 	inc	b
 	ld	a, #0x02
+; Phase 3: Set selected slot work bit only after binding fields.
 _zt_bi_shift:
 	add	a, a
 	djnz	_zt_bi_shift
@@ -1284,6 +1509,18 @@ _zt_bi_shift:
 	ld	(hl), a
 	ret
 
+; Routine: _zt_bind_none
+; Purpose: Clear selected macro pointer and initial delay, then clear slot work bit. Entry:
+; shared slot/channel selectors; Exit: HL at channel work field, AF/BC/DE modified. Stale cached
+; bounds remain ignored while pointer absent.
+; Entry: shared slot/channel selectors; Exit: HL at channel work field, AF/BC/DE modified.
+; Exit: HL at channel work field, AF/BC/DE modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_bind_none:		; no macro: an absent slot
 	call	_zt_macro_base
 	ld	a, l
@@ -1321,7 +1558,24 @@ _zt_bn_shift:
 ; bound_macro_position, on indexes: DE = a position -> DE = the bounded
 ; position.  Matches the reference exactly, released state included.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_bound_position
+; Purpose: Bound DE item index using cached loop/release/count and channel RELEASED flag. Exit:
+; DE=selected index, AF/BC/HL modified. FFFF means absent loop/release; caller supplies nonzero
+; valid item count, otherwise count-1 underflows.
+; Entry: DE = candidate item index; _zt_sloth/_zt_chl select cached slot bounds and associated channel release state; valid nonzero item count.
+; Exit: DE=selected index, AF/BC/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Capture candidate and cached loop/release/count.
+; 2. Apply held-note release-bound rule before count bound.
+; 3. At end choose loop only when release absent, otherwise hold final item.
 _zt_bound_position:
+; Phase 1: Capture candidate and cached loop/release/count.
 	ld	(_zt_pos), de
 	; The literal header bounds are cached in the slot record at bind.
 	ld	a, (_zt_chl)
@@ -1349,6 +1603,7 @@ _zt_bound_position:
 	ld	a, (_zt_chl)
 	or	#ZC_FLAGS
 	ld	l, a
+; Phase 2: Apply held-note release-bound rule before count bound.
 	bit	1, (hl)		; RELEASED
 	jr	nz, _zt_bp_count
 	; not released: a release index in range rebinds the position
@@ -1376,6 +1631,7 @@ _zt_bound_position:
 	ret	z			; release 0: 0
 	dec	de
 	ret
+; Phase 3: At end choose loop only when release absent, otherwise hold final item.
 _zt_bp_count:
 	; position >= count?
 	ld	hl, (_zt_count)
@@ -1408,7 +1664,25 @@ _zt_bp_keep:
 ; advance_macro, the reference's port.  HL = the slot base.  Sets
 ; _zt_stepped and, when stepped, _zt_vflags and _zt_value.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_advance_macro
+; Purpose: Clear stepped, skip absent/delayed/waiting slot; decode due item then bound/store
+; next position and publish stepped. Entry: HL=slot base; Exit: AF/BC/DE/HL modified,
+; value/flags globals valid only when stepped. Trusted resident items have no dynamic bounds
+; check.
+; Entry: HL=slot base; Exit: AF/BC/DE/HL modified, value/flags globals valid only when stepped.
+; Exit: AF/BC/DE/HL modified, value/flags globals valid only when stepped.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Clear stepped before absent/delay/timer early returns.
+; 2. Decode current item and establish next timer from header.
+; 3. Bound next item index, store position and publish stepped last.
 _zt_advance_macro:
+; Phase 1: Clear stepped before absent/delay/timer early returns.
 	xor	a
 	ld	(_zt_stepped), a
 	ld	a, h
@@ -1444,6 +1718,7 @@ _zt_am_timer:
 	jr	z, _zt_am_due
 	dec	(hl)
 	ret
+; Phase 2: Decode current item and establish next timer from header.
 _zt_am_due:
 	; DE = bound(position)
 	ld	a, l
@@ -1497,6 +1772,7 @@ _zt_am_due:
 	ld	a, l
 	and	#0xF0
 	ld	l, a
+; Phase 3: Bound next item index, store position and publish stepped last.
 	call	_zt_bound_position
 	ld	a, (_zt_sloth)
 	ld	h, a			; the bound read left H on the core page
@@ -1512,7 +1788,24 @@ _zt_am_due:
 ; ---------------------------------------------------------------------------
 ; One slot, stepped and applied.  HL = the channel base, A = the slot.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_step_slot
+; Purpose: Advance selected macro then apply stepped volume/pitch/arpeggio/duty/phase, marking
+; changed render fields. Entry: HL=channel base,A=slot0..4; Exit: normalized channel HL,
+; AF/BC/DE modified. Volume clamps signed value; other paths narrow/retain fields as written.
+; Entry: HL=channel base,A=slot0.
+; Exit: normalized channel HL, AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Resolve selected macro and advance it.
+; 2. Skip no-item ticks; dispatch volume/pitch/arpeggio/duty/phase.
+; 3. Clamp volume and dirty only changed output fields; remaining slot branches follow.
 _zt_step_slot:
+; Phase 1: Resolve selected macro and advance it.
 	ld	(_zt_slot), a
 	ld	a, l
 	and	#0xF0
@@ -1524,6 +1817,7 @@ _zt_step_slot:
 	ld	h, a
 	ld	a, (_zt_chl)
 	ld	l, a		; HL = the channel base
+; Phase 2: Skip no-item ticks; dispatch volume/pitch/arpeggio/duty/phase.
 	ld	a, (_zt_stepped)
 	or	a
 	ret	z
@@ -1538,6 +1832,7 @@ _zt_step_slot:
 	jp	z, _zt_apply_duty
 	jp	_zt_apply_phase
 
+; Phase 3: Clamp volume and dirty only changed output fields; remaining slot branches follow.
 _zt_apply_vol:		; volume = clamp(value, 0, 15)
 	ld	de, (_zt_value)
 	ld	a, d
@@ -1691,11 +1986,30 @@ _zt_apply_done:
 ; The reference's effect/notation, macro and render work, fused into one
 ; channel-order walk.  Slot order and render order stay literal.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_walk_fused
+; Purpose: Visit sixteen channels, applying noninitial-tick effects, persistent notation, active
+; bound macro slots0..4 and dirty render. Exit: AF/BC/DE/HL modified. Channel order keeps tone2
+; before noise; shared working globals prohibit reentrant traversal.
+; Entry: No register arguments; resident core/companion/macro pages and tick-in-row/fast-output state are initialized for serialized channel traversal.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Initialize fixed channel-order traversal.
+; 2. Apply due effect and persistent notation before active macro slots.
+; 3. Step bound slots in literal0..4 order.
+; 4. Render dirty channel before advancing to next, preserving tone2/noise order.
 _zt_walk_fused:
+; Phase 1: Initialize fixed channel-order traversal.
 	ld	a, (_snd_ztr_core_page)
 	ld	h, a
 	ld	l, #0
 	ld	b, #16
+; Phase 2: Apply due effect and persistent notation before active macro slots.
 _zt_fw_chan:
 	push	bc
 	; Effect and persistent notation.
@@ -1729,6 +2043,7 @@ _zt_fw_notation:
 	and	#0xF0
 	ld	l, a
 	call	_zt_advance_notation
+; Phase 3: Step bound slots in literal0..4 order.
 _zt_fw_macros:
 	; Active channel macros, slots 0..4.
 	ld	a, l
@@ -1803,6 +2118,7 @@ _zt_fw_macros:
 	ld	l, a
 	ld	a, #4
 	call	_zt_step_slot
+; Phase 4: Render dirty channel before advancing to next, preserving tone2/noise order.
 _zt_fw_render:
 	; Dirty render, still in channel order.
 	ld	a, l
@@ -1828,7 +2144,24 @@ _zt_fw_next:
 	ret
 
 ; The effect advance (the reference's advance_effects).
+; Routine: _zt_advance_effect
+; Purpose: Advance arpeggio phase or saturated volume slide/fast slide after row's first tick.
+; Entry/Exit: channel HL normalized; AF/BC/DE modified. Other effect kinds do nothing here and
+; no output occurs until render.
+; Entry: channel HL normalized; AF/BC/DE modified.
+; Exit: channel HL normalized; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Load effect/parameter and dispatch supported per-tick kinds.
+; 2. Cycle arpeggio phase and dirty pitch/noise.
+; 3. Compute slide amount and saturate volume before dirtying changes.
 _zt_advance_effect:
+; Phase 1: Load effect/parameter and dispatch supported per-tick kinds.
 	ld	a, l
 	or	#ZC_EFFECT
 	ld	l, a
@@ -1846,6 +2179,7 @@ _zt_advance_effect:
 	and	#0xF0
 	ld	l, a
 	ret			; LEGATO, VOL_DEC and STOP have no advance
+; Phase 2: Cycle arpeggio phase and dirty pitch/noise.
 _zt_ze_arp:
 	ld	a, l
 	and	#0xF0
@@ -1867,6 +2201,7 @@ _zt_ze_arp:
 	ld	l, a
 	ld	a, #DY_PITCH|DY_NOISE
 	jp	_zt_dirty
+; Phase 3: Compute slide amount and saturate volume before dirtying changes.
 _zt_ze_vol:			; B = the parameter, C = the effect
 	ld	a, b
 	ld	e, a
@@ -1948,7 +2283,24 @@ _zt_ze_ret:
 	ret
 
 ; The notation advance (the reference's advance_notation).
+; Routine: _zt_advance_notation
+; Purpose: Advance persistent three-phase arpeggio then signed-byte hairpin offset clamped to
+; minus15..15, dirtying changed fields. Entry/Exit: channel HL normalized; AF/BC/DE modified.
+; Byte addition occurs before signed interpretation/clamp.
+; Entry: channel HL normalized; AF/BC/DE modified.
+; Exit: channel HL normalized; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Advance active notation arpeggio phase first.
+; 2. Add signed-byte hairpin rate then clamp interpreted result.
+; 3. Restore core-page normalized channel; only actual changes schedule volume.
 _zt_advance_notation:
+; Phase 1: Advance active notation arpeggio phase first.
 	ld	a, l
 	or	#ZC_FLAGS
 	ld	l, a
@@ -1972,6 +2324,7 @@ _zt_advance_notation:
 	ld	l, a
 	ld	a, #DY_PITCH|DY_NOISE
 	call	_zt_dirty
+; Phase 2: Add signed-byte hairpin rate then clamp interpreted result.
 _zt_zn_hair:
 	inc	h
 	ld	a, l
@@ -2015,6 +2368,7 @@ _zt_zn_hair:
 	ld	l, a
 	ld	a, #DY_VOLUME
 	jp	_zt_dirty
+; Phase 3: Restore core-page normalized channel; only actual changes schedule volume.
 _zt_zn_done:
 	dec	h
 	ld	a, l
@@ -2028,8 +2382,25 @@ _zt_zn_done:
 ; tone or the noise, then the volume, committed through the library's
 ; snd_put_* primitives.  HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_render
+; Purpose: For inactive channel discard pitch/noise/phase dirtiness; render tone/noise then
+; volume and retire dirty-any only when no dirty bits remain. Entry/Exit: normalized channel HL;
+; AF/BC/DE modified. Hardware effects may precede later output failure; no rollback.
+; Entry: normalized channel HL; AF/BC/DE modified.
+; Exit: normalized channel HL; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Inactive channels retain volume dirtiness only.
+; 2. Choose tone/noise renderer from channel nibble.
+; 3. Render volume after register output then retire dirty-any when clear.
 _zt_render:
 	; an inactive channel drops the pitch/noise/phase bits
+; Phase 1: Inactive channels retain volume dirtiness only.
 	ld	a, l
 	or	#ZC_FLAGS
 	ld	l, a
@@ -2045,6 +2416,7 @@ _zt_render:
 	ld	a, l
 	and	#0xF0
 	ld	l, a
+; Phase 2: Choose tone/noise renderer from channel nibble.
 _zt_zr_kind:
 	ld	a, l
 	and	#0xF0
@@ -2078,6 +2450,7 @@ _zt_zr_noise:
 	push	bc
 	call	_zt_render_noise
 	pop	bc
+; Phase 3: Render volume after register output then retire dirty-any when clear.
 _zt_zr_volume:
 	ld	a, c
 	and	#DY_VOLUME
@@ -2101,7 +2474,25 @@ _zt_zr_end:
 
 ; The tone: the effective note's divisor, the fine pitch, the period
 ; commit against last_period.  HL = the channel base.
+; Routine: _zt_render_tone
+; Purpose: Compute effective note/divisor/fine pitch, compare channel period cache, update
+; desired/shadow and emit latch/data if needed, then clear pitch dirty. Entry/Exit: channel HL
+; normalized; AF/BC/DE modified. Cache updates precede hardware or batch acknowledgment.
+; Entry: channel HL normalized; AF/BC/DE modified.
+; Exit: channel HL normalized; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Resolve divisor then fine pitch.
+; 2. Update channel period cache before desired/shadow comparison.
+; 3. Use shared primitive outside fast direct path.
+; 4. Clear pitch dirty after commit attempt, preserving channel base.
 _zt_render_tone:
+; Phase 1: Resolve divisor then fine pitch.
 	call	_zt_effective_note
 	push	hl
 	ld	l, a
@@ -2132,6 +2523,7 @@ _zt_render_tone:
 
 _zt_rt_write_back:
 	dec	l
+; Phase 2: Update channel period cache before desired/shadow comparison.
 _zt_rt_write:
 	ld	a, l
 	and	#0xF0
@@ -2200,11 +2592,13 @@ _zt_rt_fast_write:
 	rrca
 	out	(c), a
 	jr	_zt_rt_commit_done
+; Phase 3: Use shared primitive outside fast direct path.
 _zt_rt_slow:
 	call	snd_put_period
 _zt_rt_commit_done:
 	pop	hl			; the channel base
 	jr	_zt_rt_clear
+; Phase 4: Clear pitch dirty after commit attempt, preserving channel base.
 _zt_rt_clear:
 	ld	a, l
 	and	#0xF0
@@ -2218,7 +2612,24 @@ _zt_rt_clear:
 
 ; The noise: the effective note's rate and the duty, forced on a phase
 ; reset.  HL = the channel base.
+; Routine: _zt_render_noise
+; Purpose: Combine effective note low2bits and duty withE0, force on phase dirty, compare/update
+; noise cache and output, then retain only volume dirty. Entry/Exit: channel HL normalized;
+; AF/BC/DE modified. Fast/direct and shared primitive paths both rely on exclusive card.
+; Entry: channel HL normalized; AF/BC/DE modified.
+; Exit: channel HL normalized; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Resolve rate/duty and phase-force flag.
+; 2. Update channel cache before desired/shadow/output path.
+; 3. Retain only pending volume dirtiness after noise commit.
 _zt_render_noise:
+; Phase 1: Resolve rate/duty and phase-force flag.
 	call	_zt_effective_note
 	and	#0x03
 	ld	c, a			; C = the rate
@@ -2257,6 +2668,7 @@ _zt_render_noise:
 	jr	nz, _zt_rn_write
 	dec	h			; the core page
 	jr	_zt_rn_clear
+; Phase 2: Update channel cache before desired/shadow/output path.
 _zt_rn_write:
 	ld	a, l
 	and	#0xF0
@@ -2311,6 +2723,7 @@ _zt_rn_slow:
 	call	snd_put_noise
 _zt_rn_commit_done:
 	pop	hl			; the channel base
+; Phase 3: Retain only pending volume dirtiness after noise commit.
 _zt_rn_clear:
 	ld	a, l
 	and	#0xF0
@@ -2326,7 +2739,26 @@ _zt_rn_clear:
 
 ; The volume: the loudness through the table, the hairpin, the
 ; attenuation commit against last_attenuation.  HL = the channel base.
+; Routine: _zt_render_volume
+; Purpose: Resolve active base/macro loudness, apply hairpin offset/ceiling and clamp, compare
+; attenuation cache, emit changed output and clear volume dirty. Entry/Exit: channel HL
+; normalized; AF/BC/DE modified. Inactive starts with zero loudness but still applies hairpin
+; offset.
+; Entry: channel HL normalized; AF/BC/DE modified.
+; Exit: channel HL normalized; AF/BC/DE modified.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Resolve active loudness through table or inactive zero.
+; 2. Apply signed hairpin and ceiling then clamp loudness.
+; 3. Update cache and emit only changed attenuation.
+; 4. Retire volume dirtiness after commit attempt.
 _zt_render_volume:
+; Phase 1: Resolve active loudness through table or inactive zero.
 	push	hl		; the channel base survives the table lookup
 	xor	a
 	ld	e, a			; E = the loudness
@@ -2358,6 +2790,7 @@ _zt_render_volume:
 	ld	e, (hl)		; the loudness
 _zt_zv_inactive:
 	pop	hl			; HL = the channel base again
+; Phase 2: Apply signed hairpin and ceiling then clamp loudness.
 _zt_zv_adj:
 	inc	h
 	ld	a, l
@@ -2406,6 +2839,7 @@ _zt_zv_clamp:
 	jr	nz, _zt_zv_write
 	dec	h			; the core page
 	jr	_zt_zv_clear
+; Phase 3: Update cache and emit only changed attenuation.
 _zt_zv_write:
 	ld	(hl), c
 	dec	h			; the core page
@@ -2440,6 +2874,7 @@ _zt_zv_slow:
 _zt_zv_commit_done:
 	pop	hl			; the channel base
 	jr	_zt_zv_clear
+; Phase 4: Retire volume dirtiness after commit attempt.
 _zt_zv_clear:
 	ld	a, l
 	and	#0xF0
@@ -2454,7 +2889,25 @@ _zt_zv_clear:
 ; effective_note, the reference's port: A = the note (0..95).
 ; HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_effective_note
+; Purpose: Combine fixed/relative macro note, effect arpeggio and notation, then clamp final
+; byte to95. Entry: HL=channel base; Exit: A=note0..95, HL restored, BC/DE modified.
+; Intermediate additions narrow to byte; signed test precedes later additions.
+; Entry: HL=channel base; Exit: A=note0.
+; Exit: A=note0.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Choose fixed/relative macro note and initial signed clamp.
+; 2. Apply per-row arpeggio offsets in byte arithmetic.
+; 3. Add persistent notation offsets.
+; 4. Clamp final byte to95 and restore caller channel HL.
 _zt_effective_note:
+; Phase 1: Choose fixed/relative macro note and initial signed clamp.
 	push	hl
 	ld	a, l
 	or	#ZC_ARP_FLAGS
@@ -2484,6 +2937,7 @@ _zt_en_clamp0:
 	jp	p, _zt_en_effect
 	xor	a
 	ld	e, a
+; Phase 2: Apply per-row arpeggio offsets in byte arithmetic.
 _zt_en_effect:
 	ld	a, l
 	and	#0xF0
@@ -2533,6 +2987,7 @@ _zt_en_effect_y:
 	jr	_zt_en_notation
 _zt_en_effect_done:
 	dec	h
+; Phase 3: Add persistent notation offsets.
 _zt_en_notation:
 	ld	a, l
 	and	#0xF0
@@ -2579,6 +3034,7 @@ _zt_en_not_y:
 	jr	_zt_en_final
 _zt_en_not_done:
 	dec	h
+; Phase 4: Clamp final byte to95 and restore caller channel HL.
 _zt_en_final:
 	ld	a, c
 	cp	#96
@@ -2594,7 +3050,24 @@ _zt_en_done:
 ; multiply: a bounded 6-step shift-and-add, only when the pitch is
 ; non-zero and within +-255.  HL = the channel base (kept normalized).
 ; ---------------------------------------------------------------------------
+; Routine: _zt_fine_pitch
+; Purpose: Adjust DE divisor by bounded six-step magnitude product shifted11, clamping resulting
+; period1..1023 on adjustment. Entry/Exit: normalized channel HL; AF/BC modified, DE=result.
+; Zero or pitch outside minus255..255 leaves period; supported magnitude caps63.
+; Entry: normalized channel HL; AF/BC modified, DE=result.
+; Exit: normalized channel HL; AF/BC modified, DE=result.
+; Preserves: HL normalized to input channel base; IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Load signed pitch and skip unsupported magnitudes.
+; 2. Cap supported magnitude63 and multiply by six shift/add steps.
+; 3. Scale product then add/subtract and clamp adjusted period.
 _zt_fine_pitch:
+; Phase 1: Load signed pitch and skip unsupported magnitudes.
 	ld	a, l
 	or	#ZC_PITCH_LO
 	ld	l, a
@@ -2624,6 +3097,7 @@ _zt_fp_neg:
 	ld	a, #1
 	ld	(_zt_sign), a
 	ld	a, c
+; Phase 2: Cap supported magnitude63 and multiply by six shift/add steps.
 _zt_fp_mag:
 	cp	#64
 	jr	c, 1$
@@ -2646,6 +3120,7 @@ _zt_fp_mag:
 	djnz	2$
 	; DE = period * magnitude, HL = period << 6
 	ex	de, hl			; HL = the product
+; Phase 3: Scale product then add/subtract and clamp adjusted period.
 	ld	b, #11
 4$:
 	srl	h
@@ -2683,6 +3158,17 @@ _zt_fp_ret:
 ; ---------------------------------------------------------------------------
 ; The dirty marker: A = the dirty bits to set.  HL = the channel base.
 ; ---------------------------------------------------------------------------
+; Routine: _zt_dirty
+; Purpose: OR A dirty bits into channel and set dirty-any work. Entry/Exit: normalized channel
+; HL; AF/C modified, B/DE retained. No hardware or immediate render occurs.
+; Entry: normalized channel HL; AF/C modified, B/DE retained.
+; Exit: normalized channel HL; AF/C modified, B/DE retained.
+; Preserves: B, DE, H; HL returns normalized channel base. IX, IY and alternate registers.
+; Clobbers: AF, C, L during field addressing.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_dirty:
 	ld	c, a
 	ld	a, l
@@ -2708,7 +3194,24 @@ _zt_dirty:
 ; an order not yet published is an underrun (muted, held at its first
 ; row).
 ; ---------------------------------------------------------------------------
+; Routine: _zt_advance_position
+; Purpose: Advance byte row/order, take published next-order buffer or enter counted/muted
+; UNDERRUN; latch final end until row ticks finish. Exit: AF/BC/DE/HL may change. Comparison
+; uses low bytes of pattern/order lengths; caller validates representable song geometry.
+; Entry: No register arguments; current song row/order, low-byte geometry, published/consumed indices and end-pending state are valid.
+; Exit: AF/BC/DE/HL may change.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Advance byte row against low-byte pattern length.
+; 2. Require next order publication or enter UNDERRUN.
+; 3. Publish next row; final-order path separately latches pending end.
 _zt_advance_position:
+; Phase 1: Advance byte row against low-byte pattern length.
 	ld	a, (_snd_ztr_row)
 	inc	a
 	ld	c, a
@@ -2729,6 +3232,7 @@ _zt_advance_position:
 	ld	a, #1
 	ld	(_zt_end_pending), a
 	ret
+; Phase 2: Require next order publication or enter UNDERRUN.
 _zt_ap_order_change:
 	; the next order's buffer must be published
 	ld	a, (_snd_ztr_published)
@@ -2738,6 +3242,7 @@ _zt_ap_order_change:
 	ld	a, c
 	ld	(_snd_ztr_consumed), a
 	ret
+; Phase 3: Publish next row; final-order path separately latches pending end.
 _zt_ap_row:
 	ld	a, c
 	ld	(_snd_ztr_row), a
@@ -2746,9 +3251,28 @@ _zt_ap_row:
 ; ---------------------------------------------------------------------------
 ; void snd_ztr_mute(void): the mask's voices to attenuation 15.
 ; ---------------------------------------------------------------------------
+; Routine: _snd_ztr_mute
+; Purpose: Walk mask low-to-high, emit attenuation15 and update channel cache. Entry:
+; initialized descriptors/core and mask; Exit: AF/BC/DE/HL modified. Output primitive can
+; clobber B before channel cache index is rederived, so caller cannot infer cache correctness
+; from intended loop index alone.
+; Entry: initialized descriptors/core and mask; Exit: AF/BC/DE/HL modified.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Walk low-to-high voice claims.
+; 2. Emit attenuation15 through primitive; B may be clobbered before cache index derivation.
+; 3. Restore saved mask/loop state after each selected voice.
 _snd_ztr_mute::
+; Phase 1: Walk low-to-high voice claims.
 	ld	hl, (_snd_ztr_mask)
 	ld	b, #16
+; Phase 2: Emit attenuation15 through primitive; B may be clobbered before cache index derivation.
 _zt_mute_loop:
 	srl	h
 	rr	l			; carry = this voice's low-to-high mask bit
@@ -2786,6 +3310,7 @@ _zt_mute_loop:
 	ld	(hl), #15
 	pop	bc
 	pop	hl
+; Phase 3: Restore saved mask/loop state after each selected voice.
 _zt_mute_next:
 	djnz	_zt_mute_loop
 	ret
@@ -2794,9 +3319,27 @@ _zt_mute_next:
 ; void snd_ztr_restore(void): re-render the mask's channels from the
 ; held state (pause muted them; resume restores them).
 ; ---------------------------------------------------------------------------
+; Routine: _snd_ztr_restore
+; Purpose: Walk selected channels, dirty active full output or inactive volume and render held
+; state. Exit: AF/BC/DE/HL modified; does not restart clock or fetch missing order. Preserves
+; traversal words around render calls.
+; Entry: No register arguments; snd_ztr_mask selects held initialized channel/descriptor state to render; live exclusive card.
+; Exit: AF/BC/DE/HL modified; does not restart clock or fetch missing order.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Walk selected channels in voice order.
+; 2. Dirty active full state or inactive silent volume.
+; 3. Balance traversal state after rendering each selected channel.
 _snd_ztr_restore::
+; Phase 1: Walk selected channels in voice order.
 	ld	hl, (_snd_ztr_mask)
 	ld	b, #16
+; Phase 2: Dirty active full state or inactive silent volume.
 _zt_rs_loop:
 	srl	h
 	rr	l			; carry = this voice's low-to-high mask bit
@@ -2830,6 +3373,7 @@ _zt_rs_loop:
 	call	_zt_render
 	pop	bc
 	pop	hl
+; Phase 3: Balance traversal state after rendering each selected channel.
 _zt_rs_next:
 	djnz	_zt_rs_loop
 	ret
@@ -2838,7 +3382,24 @@ _zt_rs_next:
 ; void snd_ztr_reset_channels(void): the reference player_start's
 ; per-channel initialization, verbatim.
 ; ---------------------------------------------------------------------------
+; Routine: _snd_ztr_reset_channels
+; Purpose: Clear end latch, two core pages and five macro pages, then initialize per-channel
+; notes/instruments, volumes, dirty fields and caches. Exit: AF/BC/DE/HL modified. Requires
+; published aligned pages and quiescent engine; does not itself clear song reservations.
+; Entry: No register arguments; published writable core, companion and five macro page identities valid; engine quiescent.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Clear final-end latch and core pages.
+; 2. Clear five macro pages with valid aligned pointers.
+; 3. Initialize note/instrument sentinels, volumes and register caches.
 _snd_ztr_reset_channels::
+; Phase 1: Clear final-end latch and core pages.
 	xor	a
 	ld	(_zt_end_pending), a
 	ld	a, (_snd_ztr_core_page)
@@ -2850,6 +3411,7 @@ _snd_ztr_reset_channels::
 	; the five macro pages
 	ld	b, #5
 	ld	hl, #_snd_ztr_macro_page
+; Phase 2: Clear five macro pages with valid aligned pointers.
 _zt_zc_loop:
 	push	bc
 	push	hl
@@ -2867,6 +3429,7 @@ _zt_zc_loop:
 	ld	h, a
 	ld	b, #16
 	ld	l, #0
+; Phase 3: Initialize note/instrument sentinels, volumes and register caches.
 _zt_zc_chan:
 	ld	a, l
 	or	#ZC_NOTE
@@ -2918,6 +3481,17 @@ _zt_zc_chan:
 	ret
 
 ; One 256-byte page at HL, zeroed.
+; Routine: _zt_zero_page
+; Purpose: Zero256 bytes at page-aligned HL using one byte then255-byte LDIR. Exit: HL/DE/BC/AF
+; modified; no validation and no zero-count copy hazard.
+; Entry: HL = writable 256-byte page base with L zero; caller owns page and keeps it mapped.
+; Exit: HL/DE/BC/AF modified; no validation and no zero-count copy hazard.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zt_zero_page:
 	ld	(hl), #0
 	ld	e, l

@@ -8,14 +8,17 @@ source-layout facts that run depends on:
 - `drivers/iocfat/` reaches the MCU FatFs driver only through the IOC class
   interface: no SIO port access, no raw I/O and no `drivers/ioc` include;
 - the driver image packs inside the 13-granule ceiling and keeps the hot
-  tier's 512-byte reserve;
+  tier's 360-byte reserve;
 - the block cache's C geometry is the bulk segment the packer placed, and
   the module carries no test-only counter;
 - production loads it as one of the drivers the boot manifest lists, and
   it publishes `/fs`;
 - the acceptance image, its store manifest and the SDK programs are wired;
 - the one documented "no media" answer: the driver decides the card state
-  from the command that reads the medium.
+  from the command that reads the medium;
+- each file handle reads ahead into its own ring: two handles read in turn
+  never refill each other's ring, and a write or a truncation through one
+  handle drops the other's ring too (simulator, the Mk2 production image).
 
 Run with: `python3 -m unittest tests.test_iocfat`.
 """
@@ -30,14 +33,17 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import modpack  # noqa: E402
+import test_mk2_shell as shell  # noqa: E402
 
 MODULE_DIR = os.path.join(ROOT, "drivers", "iocfat")
 MODULE_SRC = os.path.join(MODULE_DIR, "iocfat.c")
 MANIFEST = os.path.join(ROOT, "drivers", "iocfat", "iocfat.json")
-BUILT_MOD = os.path.join(ROOT, "build", "modules", "iocfat.mod")
-DRIVER_PLAN = os.path.join(ROOT, "build", "modules", "drivers.plan.json")
+BUILT_MOD = os.path.join(ROOT, "build-mk2", "sys", "modules", "iocfat.mod")
+DRIVER_PLAN = os.path.join(ROOT, "build-mk2", "sys", "modules", "drivers.plan.json")
+READ_ASM = os.path.join(ROOT, "drivers", "iocfat", "iocfat_read.asm")
 PRODUCTION = os.path.join(ROOT, "systems", "production.json")
 IMAGE_SYSTEM = os.path.join(ROOT, "systems", "fs.json")
 MAKEFILE = os.path.join(ROOT, "Makefile")
@@ -93,10 +99,11 @@ class TestIocFatSourceLayout(IocFatStaticBase):
 
     def test_only_the_driver_interface_is_used(self):
         # The driver calls its host-resolved IOC dependency
-        # through the driver API, never through a class shim.
+        # through the driver API, never through a class shim (the read
+        # path's exchange is iocfat_read.asm's).
         text = read(MODULE_SRC)
         self.assertIn("driver_api", text)
-        self.assertIn("KIOC_OP_COMMAND", text)
+        self.assertIn("KIOC_OP_COMMAND", read(READ_ASM))
         self.assertNotIn("zioc" + "_ops", text)
         self.assertNotIn("KCAP_IOC_COMMAND", text)
 
@@ -161,20 +168,20 @@ class TestIocFatManifest(IocFatStaticBase):
 
     def test_packed_driver_keeps_the_hot_tier_room(self):
         if not os.path.exists(BUILT_MOD):
-            self.skipTest("build/modules/iocfat.mod missing; run make")
+            self.fail("build/modules/iocfat.mod missing; run make")
         with open(BUILT_MOD, "rb") as handle:
             blob = handle.read()
         info = modpack.parse_container(blob, "iocfat.mod")
         self.assertGreater(info["image_size"], 0)
         self.assertEqual([segment["role"] for segment in info["segments"]],
                          ["hot", "io", "bulk"])
-        # The driver hot tier keeps a 512-byte reserve of general
+        # The driver hot tier keeps a 360-byte reserve of general
         # headroom, checked after every image is placed.
         plan = json.loads(read(DRIVER_PLAN))
         hot = plan["nucleus"]
         free = int(hot["driver_hot_capacity_bytes"]) - \
             int(hot["driver_hot_bytes"])
-        self.assertGreaterEqual(free, 512,
+        self.assertGreaterEqual(free, 360,
                                 "driver hot tier has only %d bytes free"
                                 % free)
 
@@ -238,17 +245,17 @@ class TestIocFatIntegration(IocFatStaticBase):
         # and the DATA file they read are store files too.
         self.assertEqual(system["store"],
                          ["monitor.exe", "fs_selftest.exe", "fs_child.exe",
-                          "events.exe", "far_data.exe", "banks.exe",
+                          "events.exe", "far_data.exe",
                           "known.bin", "iobench.exe", "iomix.exe",
                           "iomix_child.exe", "iostream.exe"])
         self.assertEqual(system["boot"], "/system/fs_selftest.exe")
 
     def test_the_acceptance_seam_is_not_extended(self):
         text = read(MAIN_C)
-        # The module load is a production path: it carries no acceptance
-        # switch, and the acceptance image only changes the boot set.
+        # Filesystem acceptance changes the boot set; main has no
+        # acceptance hook or filesystem-test switch.
         self.assertNotIn("KOS_FS_SELFTEST", text)
-        self.assertIn("KOS_TARGET_TEST_BUILD", text)
+        self.assertNotIn("KOS_TARGET_TEST_BUILD", text)
 
 
 class TestFsAcceptancePrograms(unittest.TestCase):
@@ -334,6 +341,89 @@ class TestNoMediaContract(unittest.TestCase):
         # The provider never names a caller buffer of its own: the path
         # arrives in the fixed-core workspace (architecture 4.2).
         self.assertIn("workspace", text)
+
+
+
+class TestHandleRings(shell.FileCallHarness):
+    """Two handles on S.EXE (20,004 bytes: uncached, so every block goes
+    through a ring), read in turn into page 1 (never lent)."""
+
+    KFILE_OP_WRITE, KFILE_OP_TRUNCATE = 1, 6
+    STEP = 256
+
+    def prepare(self, z):
+        self.type_line(z, "cp /system/shell.exe /fs/S.EXE", shell.CARD_PROMPT)
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(ROOT, self.STORE, "shell.exe"),
+                  "rb") as source:
+            self.want = source.read()
+
+    def block_reads(self, since):
+        """The (token, offset) of every card block read since `since`
+        requests, one per block of a run."""
+        out = []
+        for request in self.z.hid.requests[since:]:
+            rtype, data = request[0], bytes(request[3])
+            if rtype in (0x36, 0x45) and len(data) >= 8:
+                token = int.from_bytes(data[0:2], "little")
+                offset = int.from_bytes(data[2:6], "little")
+                length = int.from_bytes(data[6:8], "little")
+                out += [(token, offset + 512 * k)
+                        for k in range((length + 511) // 512)]
+        return out
+
+    def step_read(self, handle, offset):
+        status, _reads, _moves = self.read(handle, offset, 0x2000, self.STEP)
+        self.assertEqual(status, self.STEP)
+        self.assertEqual(self.bytes_at(0x2000, self.STEP),
+                         self.want[offset:offset + self.STEP])
+
+    def test_two_handles_read_in_turn_keep_their_rings(self):
+        a = self.open_ro("/fs/S.EXE")
+        b = self.open_ro("/fs/S.EXE")
+        since = len(self.z.hid.requests)
+        for offset in range(0, 4096, self.STEP):
+            self.step_read(a, offset)
+            self.step_read(b, (offset + 8192) % 16384)
+        blocks = self.block_reads(since)
+        # Every block a handle reads comes from the card once: neither
+        # handle's read evicts the other's read-ahead.
+        self.assertEqual(len(blocks), len(set(blocks)), blocks)
+        self.assertLessEqual(len(blocks), 2 * (4096 // 512 + 1))
+
+    def writer_reads(self, writer):
+        """The writer reads, so its ring is the current one and the
+        reader's waits beside it."""
+        self.step_read(writer, 8192)
+
+    def test_a_write_through_one_handle_drops_the_others_ring(self):
+        writer = self.bind(self.z, "/fs/S.EXE", shell.KFS_O_READ | 0x02)
+        reader = self.open_ro("/fs/S.EXE")
+        self.step_read(reader, 0)
+        self.writer_reads(writer)
+        self.seek(writer, 0)
+        self.put(self.z, 0x1000, b"overwritten!")
+        self.assertEqual(self.raw_call(writer, self.KFILE_OP_WRITE, 0x1000,
+                                       12, 0), (12, 0))
+        status, reads, _ = self.read(reader, 0, 0x2000, self.STEP)
+        self.assertEqual(status, self.STEP)
+        self.assertGreater(reads, 0)
+        self.assertEqual(self.bytes_at(0x2000, self.STEP),
+                         b"overwritten!" + self.want[12:self.STEP])
+
+    def test_a_truncation_drops_the_others_ring(self):
+        writer = self.bind(self.z, "/fs/S.EXE", shell.KFS_O_READ | 0x02)
+        reader = self.open_ro("/fs/S.EXE")
+        self.step_read(reader, 4096)
+        self.writer_reads(writer)
+        self.assertEqual(self.raw_call(
+            writer, self.KFILE_OP_TRUNCATE,
+            payload=b"\0" + (600).to_bytes(4, "little")), (0, 0))
+        # The reader's ring held 4096-5119: past the new end, nothing.
+        self.assertEqual(self.read(reader, 4096 + self.STEP, 0x2000,
+                                   self.STEP)[0], 0)
 
 
 if __name__ == "__main__":

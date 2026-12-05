@@ -38,8 +38,8 @@ from replay import STEP_LIMIT, ConsoleReplay, Replay  # noqa: E402
 from z80sim import IocCommandPeer  # noqa: E402
 
 SYSTEMS_DIR = os.path.join(ROOT, "systems")
-PRODUCTION_DIR = "build"
-PRODUCTION_IMAGE = "konaos.bin"
+PRODUCTION_DIR = "build-mk2"
+PRODUCTION_IMAGE = "konaos-mk2.bin"
 MISSING_DIR = "build-boot-missing-selftest"
 MISSING_IMAGE = "konaos-boot-missing-selftest.bin"
 CORRUPT_DIR = "build-boot-corrupt-selftest"
@@ -173,12 +173,12 @@ class TestGeneratedBootSetting(unittest.TestCase):
     def read(self, build_dir, name):
         path = os.path.join(ROOT, build_dir, name)
         if not os.path.exists(path):
-            raise unittest.SkipTest("%s has not been generated" % path)
+            raise AssertionError("%s has not been generated" % path)
         with open(path, encoding="utf-8") as handle:
             return handle.read()
 
     def test_production_builds_the_shell_and_a_relaunch(self):
-        mk = self.read(PRODUCTION_DIR, "system.mk")
+        mk = self.read(PRODUCTION_DIR, "sys/system.mk")
         self.assertIn("KOS_BOOT_PROGRAM := /system/shell.exe\n", mk)
         self.assertIn("KOS_BOOT_AFTER_EXIT := relaunch\n", mk)
         header = self.read(PRODUCTION_DIR, "boot_program.h")
@@ -188,7 +188,7 @@ class TestGeneratedBootSetting(unittest.TestCase):
 
     def test_a_monitor_image_selects_the_monitor_branch(self):
         for build_dir in (MISSING_DIR, CORRUPT_DIR, FS_DIR):
-            mk = self.read(build_dir, "system.mk")
+            mk = self.read(build_dir, "sys/system.mk")
             self.assertIn("KOS_BOOT_AFTER_EXIT := monitor\n", mk, build_dir)
             header = self.read(build_dir, "boot_program.h")
             self.assertIn("#define KOS_BOOT_AFTER_MONITOR 1\n", header,
@@ -203,9 +203,9 @@ class TestGeneratedBootSetting(unittest.TestCase):
         self.assertIn(systemgen.MONITOR_NAME, names)
 
     def store_names(self, build_dir):
-        path = os.path.join(ROOT, build_dir, "recovery.romfs")
+        path = os.path.join(ROOT, build_dir, "sys", "recovery.romfs")
         if not os.path.exists(path):
-            raise unittest.SkipTest("%s has not been built" % path)
+            raise AssertionError("%s has not been built" % path)
         with open(path, "rb") as handle:
             _header, entries = romfspack.parse_image(handle.read())
         return [entry["name"] for entry in entries]
@@ -294,15 +294,13 @@ class TestProductionBootPolicy(ProductionBootBase):
         self.assertNotIn("boot: ", fresh)
 
 
-class FallbackBootBase(Replay, unittest.TestCase):
+class FallbackBootBase(Replay):
     """A fallback store on the serial console: the failed line names the
     program the launcher could not run, and the monitor starts anyway."""
 
     FAILED = b""
 
     def setUp(self):
-        if type(self) is FallbackBootBase:
-            self.skipTest("abstract fallback harness")
         self.load_image()
 
     def start(self):
@@ -334,7 +332,7 @@ class FallbackBootBase(Replay, unittest.TestCase):
         self.assertEqual(sio.count(self.FAILED), 2, sio[-200:])
 
 
-class TestMissingBootProgram(FallbackBootBase):
+class TestMissingBootProgram(FallbackBootBase, unittest.TestCase):
     """`boot-missing`: the boot setting names a file the store omits."""
 
     IMAGE_SUBDIR = MISSING_DIR
@@ -342,7 +340,7 @@ class TestMissingBootProgram(FallbackBootBase):
     FAILED = MISSING_FAILED
 
 
-class TestCorruptBootProgram(FallbackBootBase):
+class TestCorruptBootProgram(FallbackBootBase, unittest.TestCase):
     """`boot-corrupt`: the boot setting names a malformed container."""
 
     IMAGE_SUBDIR = CORRUPT_DIR
@@ -363,7 +361,7 @@ class TestAcceptanceImageEndsAtTheMonitor(Replay, unittest.TestCase):
     IMAGE_NAME = FS_IMAGE
     EXIT = b"boot: /system/fs_selftest.exe exit 0\r\n"
     VERDICT = b"fs-selftest: PASS\r\n"
-    OWN_MONITOR = b"KonaOS native monitor\r\nbank=01 pid=1 "
+    OWN_MONITOR = b"KonaOS native monitor\r\nbank=00 pid=1 "
     LAUNCHER_MONITOR = b"KonaOS native monitor\r\nbank=00 pid=0 "
 
     def setUp(self):
@@ -391,7 +389,6 @@ class TestAcceptanceImageEndsAtTheMonitor(Replay, unittest.TestCase):
         sio = self.run_to_prompt(z, since=start)
         self.assertIn(self.EXIT, sio)
         self.assertIn(self.LAUNCHER_MONITOR, sio)
-
 
 if __name__ == "__main__":
     unittest.main()

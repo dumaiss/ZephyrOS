@@ -14,7 +14,7 @@ module holds the outcome checks:
   the same variable writes);
 * the ABI table is the documented shape (`KFILE_OP_PHASES`, the ten phase
   ids in stamp order, a 24-byte packed table);
-* the card program's own data stays clear of the aperture address its
+* the card program's own data stays clear of the high-buffer address its
   second pass reads into;
 * the instrumented image, replayed with a card, runs `readph`, and the
   report has every phase row the semantics require - a row's sample count
@@ -54,10 +54,10 @@ DRIVER_SOURCES = ("drivers/ioc/ioc.c", "drivers/ioc/ioc_boot.c",
                   "drivers/iocfat/iocfat.c", "kernel/vfs/fs.c")
 
 PHASE_SUBDIR = "build-phase"
-PHASE_IMAGE = "konaos.bin"
-PRODUCTION_IMAGE = os.path.join(ROOT, "build", PHASE_IMAGE)
-PROGRAM = os.path.join(ROOT, "build", "user", "readphase.exe")
-PROGRAM_MAP = os.path.join(ROOT, "build", "user", "readphase",
+PHASE_IMAGE = "konaos-mk2.bin"
+PRODUCTION_IMAGE = os.path.join(ROOT, "build-mk2", PHASE_IMAGE)
+PROGRAM = os.path.join(ROOT, "build-mk2", "sys", "user", "readphase.exe")
+PROGRAM_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "readphase",
                            "readphase.map")
 
 # The card's names: the medium is FAT 8.3, so the program is truncated to
@@ -71,11 +71,9 @@ DATA_BYTES = 8192
 BLOCKS = 2
 READS = (BLOCKS, BLOCKS, BLOCKS * 4)
 
-# The nucleus's per-outcome copy counters (kernel/ipc/ipc.c), read by
-# symbol from the instrumented map: B for the two same-bank passes, C for
-# the aperture-range one.  Console traffic lands in the fast counters too,
-# so only lower bounds are asserted.
-PATH_COUNTERS = {"B": "_ipc_copy_aperture", "C": "_ipc_copy_slow"}
+# Native descriptor-copy accounting (kernel/ipc/ipc.c desc_copy). Console
+# traffic also copies descriptors, so the file-read count is a lower bound.
+PATH_COUNTERS = {"D": "_ipc_copy_window"}
 
 # The phases the bulk receive stamps inline (KFILE_PHASE_* ids, pinned to
 # abi/kos/protocol.h below) and the byte offset of the table's second
@@ -101,7 +99,7 @@ RECEIVE_STAMP_BUDGET_TSTATES = 2 * BYTE_T
 RECEIVE_GAP_BUDGET_TSTATES = 3 * BYTE_T
 RECEIVE_STAMP_INSTRUCTION_T = (11, 4, 11, 4, 4, 8, 13, 4, 8, 13)
 
-# The ports the receive's window is found by (platform/zephyr80/public/
+# The ports the receive's window is found by (platform/zephyr80mk2/public/
 # hardware.h): the bulk lane's data and control, the two CTC counter
 # ports the stamps read, and the WR5 data the driver writes to raise RTS
 # at the head of the masked receive and to drop it again at its end
@@ -116,7 +114,7 @@ WR5_BULK_RTS_ON = 0xEB
 WR5_BULK_IDLE = 0xE0
 
 PASS_RE = re.compile(
-    r"^pass\s+(\d):\s+(\d+)-byte reads into ([0-9a-fA-F]{4})h,\s+path ([ABC]),"
+    r"^pass\s+(\d):\s+(\d+)-byte reads into ([0-9a-fA-F]{4})h,\s+path (D),"
     r"\s+(\d+) reads,\s+(\d+) misses,\s+(\d+) hits$")
 SUM_RE = re.compile(
     r"^sum\s+(\d+) of (\d+) fully stamped,\s+(\d+) mismatch,"
@@ -189,7 +187,7 @@ class TestPhaseBuildWiring(unittest.TestCase):
     def test_the_flag_defaults_to_empty_and_reaches_every_audience(self):
         text = read(MAKEFILE)
         self.assertIn("KOS_PHASE_FLAGS ?=", text)
-        self.assertIn("CFLAGS    += $(KOS_PHASE_FLAGS)", text)
+        self.assertIn("$(KOS_SYSTEM_CFLAGS) $(KOS_PHASE_FLAGS)", text)
         self.assertIn("DRV_CFLAGS += $(KOS_PHASE_FLAGS)", text)
 
     def test_only_the_phase_image_passes_the_flag(self):
@@ -197,7 +195,7 @@ class TestPhaseBuildWiring(unittest.TestCase):
         # The variable is set once, in the phase-image recipe, to the
         # option's own define.
         self.assertEqual(text.count("KOS_PHASE_FLAGS="), 1)
-        recipe = text.split("phase-image:", 1)[1].split("\n\n", 1)[0]
+        recipe = next(line for line in text.splitlines() if "call ACCEPTANCE_IMAGE,phase," in line)
         self.assertIn("KOS_PHASE_FLAGS=-DKOS_IOC_PHASES=1", recipe)
         for name in sorted(os.listdir(os.path.join(ROOT, "systems"))):
             if name.endswith(".json"):
@@ -372,21 +370,21 @@ class TestReadphaseProgram(unittest.TestCase):
 
     def setUp(self):
         if not os.path.exists(PROGRAM_MAP):
-            self.skipTest("build the card program first (make phase-image)")
+            self.fail("build the card program first (make phase-image)")
 
     def test_the_card_name_is_8_3(self):
         base, _, extension = PROGRAM_CARD_NAME.partition(".")
         self.assertLessEqual(len(base), 8, PROGRAM_CARD_NAME)
         self.assertLessEqual(len(extension), 3, PROGRAM_CARD_NAME)
 
-    def test_the_program_data_stays_clear_of_the_aperture_pass(self):
+    def test_the_program_data_stays_clear_of_the_high_buffer_pass(self):
         areas = re.findall(r"^(\S+)\s+([0-9A-F]{8})\s+([0-9A-F]{8}) =",
                            read(PROGRAM_MAP), re.M)
         self.assertTrue(areas, "the map has no areas")
         for name, base, size in areas:
             end = int(base, 16) + int(size, 16)
             self.assertLessEqual(end, 0x7C00,
-                                 "%s ends at %04X, inside the aperture "
+                                 "%s ends at %04X, inside the high-buffer "
                                  "range the second pass reads into"
                                  % (name, end))
 
@@ -492,9 +490,9 @@ class TestInstrumentedReadPath(ReadphaseReplay):
 
     def setUp(self):
         if not os.path.exists(PROGRAM):
-            self.skipTest("build the card program first (make phase-image)")
+            self.fail("build the card program first (make phase-image)")
         if not os.path.exists(os.path.join(ROOT, PHASE_SUBDIR, PHASE_IMAGE)):
-            self.skipTest("build the instrumented image first "
+            self.fail("build the instrumented image first "
                           "(make phase-image)")
 
     def test_the_report_covers_every_phase_step(self):
@@ -510,9 +508,9 @@ class TestInstrumentedReadPath(ReadphaseReplay):
 
         # Every pass read the file from the start into the buffer its
         # copy-path claim needs.
-        for number, size, path, reads in ((1, 512, "B", READS[0]),
-                                          (2, 512, "C", READS[1]),
-                                          (3, 128, "B", READS[2])):
+        for number, size, path, reads in ((1, 512, "D", READS[0]),
+                                          (2, 512, "D", READS[1]),
+                                          (3, 128, "D", READS[2])):
             line = passes[number]["line"]
             self.assertEqual(int(line.group(2)), size, line.group(0))
             self.assertEqual(line.group(4), path, line.group(0))
@@ -591,13 +589,9 @@ class TestInstrumentedReadPath(ReadphaseReplay):
             self.assertLessEqual(worst, 4, match.group(0))
             self.assertLessEqual(torn, stamped // 2, match.group(0))
 
-        # The nucleus's own counters: the two same-bank passes copied one
-        # descriptor per read, and the aperture-range pass one per read
-        # through the staged gate.  Nothing else can make these lower
-        # bounds hold.
-        self.assertGreaterEqual((after["B"] - before["B"]) % 0x10000,
-                                5 * BLOCKS)
-        self.assertGreaterEqual((after["C"] - before["C"]) % 0x10000, BLOCKS)
+        # Each read copies its descriptor through the native DAT path.
+        self.assertGreaterEqual((after["D"] - before["D"]) % 0x10000,
+                                sum(READS))
 
         # The receiver's budget: every masked receive in the replay -
         # the boot's file loads as much as the program's own reads -
@@ -630,7 +624,7 @@ class TestInstrumentedReadPath(ReadphaseReplay):
         # the program exits as soon as it has printed its last line - and
         # the check is about what follows the report's own end.
         stream = "".join(z.glyphs)[since:]
-        if SHELL_PROMPT not in stream:
+        if SHELL_PROMPT not in stream.split("readphase: end", 1)[-1]:
             self.run_to(z, SHELL_PROMPT, since=len(z.glyphs))
             stream = "".join(z.glyphs)[since:]
         tail = stream.split("readphase: end", 1)[-1]
@@ -645,12 +639,12 @@ class TestProductionRefusesTheFetch(ReadphaseReplay):
 
     def setUp(self):
         if not os.path.exists(PROGRAM):
-            self.skipTest("build the card program first (make phase-image)")
+            self.fail("build the card program first (make phase-image)")
         if not os.path.exists(PRODUCTION_IMAGE):
-            self.skipTest("build the production image first (make)")
+            self.fail("build the production image first (make)")
 
     def test_the_fetch_answers_nothing_and_the_program_says_so(self):
-        z = self.start("build", PHASE_IMAGE)
+        z = self.start("build-mk2", PHASE_IMAGE)
         trace = self.type_line(z, "readph %s 1" % DATA_NAME,
                                "readphase: end")
         self.assertIn("readphase: no phase table", trace)
@@ -672,7 +666,7 @@ class TestTheCacheServesAReread(ReadphaseReplay):
 
     def setUp(self):
         if not os.path.exists(PRODUCTION_IMAGE):
-            self.skipTest("build the production image first (make)")
+            self.fail("build the production image first (make)")
 
     def card_reads(self, z):
         return sum(1 for request in z.ioc_peer.requests
@@ -694,7 +688,7 @@ class TestTheCacheServesAReread(ReadphaseReplay):
         return lines, reads
 
     def test_a_reread_stays_off_the_card_until_a_write(self):
-        z = self.start("build", PHASE_IMAGE,
+        z = self.start("build-mk2", PHASE_IMAGE,
                        {self.NOTE: self.TEXT.encode("ascii")})
         expected = re.findall(r"line \d{4} of the cached note", self.TEXT)
         first, reads = self.cat(z, "MARK1")

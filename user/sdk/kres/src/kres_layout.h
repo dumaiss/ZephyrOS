@@ -59,6 +59,10 @@
 
 /* The records a catalog of `count` entries fills: ceil(count / 8),
  * in 16-bit arithmetic. */
+/**
+ * Round uint 16 entry count up to whole eight-entry catalog records;
+ * argument appears twice and must have no side effects.
+ */
 #define kres_catalog_fill(count) \
 	((uint16_t)(((uint16_t)(count) >> 3) + \
 		    (((uint16_t)(count) & 7u) != 0u ? 1u : 0u)))
@@ -84,15 +88,32 @@ _Static_assert(KRES_ENT_RESERVED == 62u, "entry reserved offset");
 _Static_assert(KRES_ENTRY_SIZE == 64u, "entry size");
 #endif /* __SDCC */
 
-/* Little-endian accessors; the host edition shares these byte-for-byte
- * helpers so both sides agree on the format by construction. */
+/**
+ * Store the unsigned value as little-endian bytes at caller-provided
+ * writable storage. No alignment or capacity check occurs.
+ */
 void kres_put16(uint8_t *at, uint16_t value);
+/**
+ * Store the unsigned value as little-endian bytes at caller-provided
+ * writable storage. No alignment or capacity check occurs.
+ */
 void kres_put32(uint8_t *at, uint32_t value);
+/**
+ * Decode little-endian bytes from caller-provided readable storage without
+ * alignment assumptions or bounds checks.
+ */
 uint16_t kres_get16(const uint8_t *at);
+/**
+ * Decode little-endian bytes from caller-provided readable storage without
+ * alignment assumptions or bounds checks.
+ */
 uint32_t kres_get32(const uint8_t *at);
 
-/* The header check: CRC-16/CCITT (polynomial 1021h, initial FFFFh, no
- * reflection) over bytes 00h..2Bh. */
+/**
+ * Compute CRC-16/CCITT over header bytes before the check field, starting
+ * FFFFh with polynomial 1021h and no reflection. Caller provides those
+ * readable bytes.
+ */
 uint16_t kres_header_check(const uint8_t *header);
 
 #endif /* KRES_LAYOUT_H */

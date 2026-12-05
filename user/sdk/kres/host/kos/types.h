@@ -1,3 +1,6 @@
+/** Host KRES integer-type shim: hosted stdint definitions supply the same
+ * fixed-width byte/word types used by portable disk serializers. This header
+ * owns no storage and does not define a packed host struct wire ABI. */
 /* KRES host-build shim for the native ABI's kos/types.h.
  *
  * The real header (abi/kos/types.h) defines the fixed-width types in

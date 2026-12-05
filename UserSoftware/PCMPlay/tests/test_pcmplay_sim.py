@@ -1,6 +1,7 @@
 """PCMPlay on the production image in the Zephyr-80 simulator.
 
-Boots ZephyrOS's build/konaos.bin with the emulated Afternoon Blend card,
+Boots the native Mk2 production image with the
+emulated Afternoon Blend card,
 the CTC and the IOC card peer (tests/snd_harness.py), runs pcmplay.exe
 (a client of libsnd's snd_pcm_*) from the card and checks the DAC's byte
 stream against the file for both codecs, the report, and the state every
@@ -20,9 +21,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ZEPHYR = os.path.abspath(os.path.join(ROOT, "..", ".."))
 EXE = os.path.join(ROOT, "build", "user", "pcmplay.exe")
-IMAGE = os.path.join(ZEPHYR, "build", "konaos.bin")
-sys.path.insert(0, os.path.join(ROOT, "build", "kos-sdk-0.2.0", "tools"))
 sys.path.insert(0, os.path.join(ZEPHYR, "tests"))
+
+from replay import BOARDS, Mk2Board, app_board  # noqa: E402
+
+BOARD = app_board()
+SPEC = BOARDS[BOARD]
+IMAGE = os.path.join(ZEPHYR, SPEC["subdir"], SPEC["image"])
+sys.path.insert(0, os.path.join(ROOT, "build", SPEC["sdk"], "tools"))
 
 import pcmconv  # noqa: E402
 
@@ -32,6 +38,9 @@ try:
 except ImportError:
     SndReplay = unittest.TestCase
     HARNESS = False
+if HARNESS:
+    class SndReplay(Mk2Board, SndReplay):  # noqa: F811
+        """The sound harness on the Mk2 image."""
 
 DAC = 0xE4
 RT_VECTOR = 0xEF08              # JP target: the handler, or the idle RETN
@@ -47,8 +56,11 @@ def pattern(count, seed=0):
 
 
 @unittest.skipUnless(HARNESS and os.path.isfile(EXE),
-                     "needs ZephyrOS build/konaos.bin and pcmplay.exe")
+                     "needs ZephyrOS build-mk2/konaos-mk2.bin and pcmplay.exe")
 class PcmPlaySim(SndReplay):
+
+    def setUp(self):
+        self.load_image(SPEC["subdir"], SPEC["image"], SPEC["map"])
 
     def run_player(self, files, args, before=None, during=None, end=END):
         with open(EXE, "rb") as handle:
@@ -68,7 +80,7 @@ class PcmPlaySim(SndReplay):
         return z, text, dac
 
     def word(self, z, address):
-        return z.bank0[address] | (z.bank0[address + 1] << 8)
+        return z.rd16(address)
 
     def assert_restored(self, z):
         self.assertEqual(self.word(z, RT_VECTOR + 1), RT_IDLE)
@@ -82,7 +94,7 @@ class PcmPlaySim(SndReplay):
         z, text, dac = self.run_player({"T.PCM": pcm}, "/fs/t.pcm")
         self.assertIn("Title: Sim tone", text)
         self.assertIn("Codec: u8, 20000 bytes", text)
-        self.assertIn("Rate: 16000 Hz on the RT clock, gap 20 us", text)
+        self.assertIn("Rate: 16000 Hz on the RT clock, gap 16 us", text)
         self.assertIn("Playback complete.", text)
         self.assertIn("Samples 20000  underruns 0", text)
         start = dac.find(payload[:256])
@@ -97,7 +109,7 @@ class PcmPlaySim(SndReplay):
         # Every tick was an NMI, and the lane lost no byte.
         self.assertEqual(z.nmi_count, z.rt_ticks)
         self.assertEqual(z.ioc_peer.a_overruns, 0)
-        self.assertEqual(z.ioc_peer.rt_requests[0], (16000, 20))
+        self.assertEqual(z.ioc_peer.rt_requests[0], (16000, 16))
 
     def test_plays_dpcm4_byte_for_byte(self):
         samples = 20000

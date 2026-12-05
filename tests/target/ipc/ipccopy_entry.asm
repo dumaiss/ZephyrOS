@@ -1,7 +1,7 @@
 ; KonaOS IPC acceptance: the caller-buffer probe's entry stub (test
 ; artifact).
 ;
-; The probe links with NO_CRT0, LOWBASE=0x0300 and CODEBASE=0x0344, so the
+; The probe links with NO_CRT0, LOWBASE=0x0300 and CODEBASE=0x0360, so the
 ; SDK startup is absent and the program owns its entry.  This is an
 ; assembly label without the C underscore prefix, which is what the
 ; exe_program rule's ENTRY= option names in the link map.

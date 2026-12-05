@@ -1,7 +1,12 @@
-/* Shared bounded string, clipping and drawing helpers for widgets. */
+/* Shared widget string/clipping/drawing helpers. String callers provide a NUL
+ * before uint16 index wrap; scans have no general source-capacity bound. */
 
 #include "widget_internal.h"
 
+/**
+ * @brief Scan a caller-readable NUL-terminated string with uint16 index. Caller guarantees
+ * termination before index wrap; no capacity limit or null check occurs.
+ */
 uint16_t w_strlen(const char *text)
 {
 	uint16_t length = 0u;
@@ -12,6 +17,10 @@ uint16_t w_strlen(const char *text)
 	return length;
 }
 
+/**
+ * @brief Clip nonzero widget rectangle to active window and initialize out. Null output, zero
+ * extent or unavailable window returns EINVAL; fully outside succeeds with zero dimensions.
+ */
 int w_clip(uint8_t x, uint8_t y, uint8_t w, uint8_t h,
 	   struct tui_rect *out)
 {
@@ -47,6 +56,11 @@ int w_clip(uint8_t x, uint8_t y, uint8_t w, uint8_t h,
 	return 0;
 }
 
+/**
+ * @brief Attempt at most max NUL-string bytes via one-cell tui_fill, stopping on its first
+ * error. Return successful fill-call count, including fully clipped cells; x+at narrows to byte,
+ * so caller bounds coordinate addition. Does not change global style.
+ */
 uint8_t w_text(uint8_t x, uint8_t y, const char *text, uint8_t max,
 	       tui_style_t style)
 {
@@ -66,6 +80,10 @@ uint8_t w_text(uint8_t x, uint8_t y, const char *text, uint8_t max,
 	return at;
 }
 
+/**
+ * @brief Attempt rectangular space fill using supplied style and ignore its result. No
+ * allocation, cursor movement or implicit flush occurs.
+ */
 void w_blank(uint8_t x, uint8_t y, uint8_t w, uint8_t h,
 	     tui_style_t style)
 {
@@ -78,6 +96,10 @@ void w_blank(uint8_t x, uint8_t y, uint8_t w, uint8_t h,
 	(void)tui_fill(&rect, ' ', style);
 }
 
+/**
+ * @brief Accept nonzero button masks containing only OK/CANCEL/YES/NO bits; return zero for
+ * foreign bits or empty mask.
+ */
 int w_button_mask_valid(uint16_t mask)
 {
 	uint16_t allowed = (uint16_t)(TUI_BUTTON(TUI_ID_OK) |

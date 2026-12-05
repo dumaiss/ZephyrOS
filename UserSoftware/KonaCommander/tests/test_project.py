@@ -20,12 +20,14 @@ class ProjectTests(unittest.TestCase):
     def test_the_mouse_member_stays_resident(self):
         # tui_shutdown and the widgets reach libtui's mouse member
         # through a pointer the placer cannot follow: it must be
-        # resident, below 8000h, from wherever they run.
+        # resident, below 8000h (Zephyr-80 Mk2: permanent, outside the
+        # CODE zone at 8000h-BFFFh), from wherever they run.
         listing = (ROOT / "build/user/kc/kc.map").read_text()
         address = re.search(r"^\s+([0-9A-F]{8})\s+_tui_mouse_enable\s",
                             listing, re.M)
         self.assertIsNotNone(address)
-        self.assertLess(int(address.group(1), 16), 0x8000)
+        at = int(address.group(1), 16)
+        self.assertFalse(0x8000 <= at < 0xC000, hex(at))
 
     def test_local_and_remote_panes_and_fast_navigation_are_present(self):
         source = (ROOT / "src/kc_ui.c").read_text()
@@ -36,10 +38,11 @@ class ProjectTests(unittest.TestCase):
     def test_ui_uses_the_tui_sdk_without_terminal_sequences(self):
         source = (ROOT / "src/kc_ui.c").read_text()
         makefile = (ROOT / "Makefile").read_text()
+        sdk_mk = (ROOT.parent / "sdk.mk").read_text()
         self.assertIn('#include "tui.h"', source)
         self.assertIn('#include "tui_widgets.h"', source)
         self.assertIn("LIBS=tui_widgets:tui", makefile)
-        self.assertIn("kos-sdk-0.2.0.tar.gz", makefile)
+        self.assertIn("kos-sdk-0.2.0", sdk_mk)
         self.assertNotIn("\\033", source)
         self.assertNotIn("console_write", source)
         self.assertNotIn("getchar()", source)

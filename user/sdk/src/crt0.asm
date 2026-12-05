@@ -1,18 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: C runtime startup.
-;
-; The launch gate enters here in mode 10 with HL = KOS_STARTUP_BASE, the
-; startup block v1.  crt0 saves the block for startup(), copies the raw
-; tail into program data (the kernel's page-zero copy is not preserved
-; across a syscall), runs the documented splitter (quotes and escapes,
-; docs/exe-format.md section 5) over that copy into a bounded argv
-; (KOS_ARGV_MAX entries in BSS), calls int main(int argc, char **argv),
-; and exits with the low 16 bits of the result.  A program never writes
-; entry assembly.
-;
-; crt0 is linked first so it lands at 0100h (entry_offset 0) and its BSS
-; (tail copy, argv) sits at the start of the data area.
-; -----------------------------------------------------------------------------
+; crt0.asm: native SDK entry contracts and ordered implementation below.
 
 	.module kos_crt0
 
@@ -21,10 +7,50 @@
 	.globl _splitargs
 	.globl _exit
 	.globl _kos_startup_block
+	.ifdef	KOS_SEG_START
+	.globl	kos_seg_start
+	.endif
 
 	.area _CODE
 
+; ----------------------------------------------------------------------
+; Routine: kos_entry
+; Purpose:
+;   Copy startup tail, initialize segment support, call C main and terminate.
+; Entry:
+;   HL=startup block0080h; valid process stack, zeroed program BSS, permanent
+;   code/data.
+; Exit:
+;   Nonreturning exit after main; malformed startup gives empty tail.
+; Clobbers:
+;   AF, BC, DE, HL, IY via called code
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Copy raw tail before first syscall; clamp argc16 after splitter total
+;   count. argv has no sentinel. Segment hook initializes CODE caches before
+;   main. No local stack switch; uses supplied permanent stack.
+; Implementation walkthrough:
+;   1. Save raw startup pointer and validate version/length before copying
+;   tail.
+;   2. Copy bounded raw bytes to permanent program BSS before any crossing.
+;   3. Initialize CODE cache hook after tail is safe, before main can call
+;   segments.
+;   4. Split tail into16pointer slots, then clamp total argc to stored
+;   capacity.
+;   5. Call main using owned argument copy, then attempt flush/exit; trap
+;   unexpected return.
+; ----------------------------------------------------------------------
 kos_entry::
+	; Phase 1 — Save raw startup pointer and validate version/length before
+	; copying tail.
 	ld	(_kos_startup_block),hl
 	; Validate version and length; anything unexpected yields an empty
 	; command line instead of reading past the block.
@@ -40,6 +66,8 @@ kos_entry::
 	; Copy tail_length bytes (B) from the block to the program buffer,
 	; then NUL-terminate it: page zero is only valid until the first
 	; syscall, and argv must survive the calls main() makes.
+	; Phase 2 — Copy bounded raw bytes to permanent program BSS before any
+	; crossing.
 	ld	b,a
 001$:
 	ld	a,b
@@ -59,13 +87,22 @@ kos_entry::
 	xor	a			; empty command line
 	ld	(de),a
 004$:
+	; Phase 3 — Initialize CODE cache hook after tail is safe, before main can
+	; call segments.
+	.ifdef	KOS_SEG_START
+	call	kos_seg_start		; no register is live here
+	.endif
 	ld	hl,#_kos_tail_buffer
 	ld	(_kos_tail),hl
 	; splitargs(tail, argv, KOS_ARGV_MAX): the third argument is a stack
 	; argument on the SDCC Z80 and the callee pops it.
+	; Phase 4 — Split tail into16pointer slots, then clamp total argc to stored
+	; capacity.
 	ld	hl,#16
 	push	hl
 	ld	hl,#_kos_tail_buffer
+	; Phase 5 — Call main using owned argument copy, then attempt flush/exit;
+	; trap unexpected return.
 	ld	de,#_kos_argv
 	call	_splitargs
 	; DE = total word count; clamp argc to the stored capacity.

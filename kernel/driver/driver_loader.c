@@ -1,42 +1,13 @@
-/* KonaOS resident-driver loader and boot manifest reader.
- *
- * Architecture 5.2, 5.3 and 3.2.  This
- * cold-half nucleus loader turns the flat load plans the recovery store
- * carries into the bank-6 resident domain, in manifest order:
- *
- *   1. read the boot manifest (KOS_DRIVER_MANIFEST_NAME) with the
- *      bootstrap ROMFS reader: a flat DATA file of 24-byte ROMFS name
- *      records, the load order;
- *   2. read each image's flat plan (formats/include/mod.h) and
- *      iterate it: copy every segment image to its host-assigned base and
- *      zero its BSS through the common application-bank copy gate,
- *      install the host-built endpoint records into the nucleus endpoint
- *      table, install the publications and the resolved dependency
- *      numbers, run the boot entry once through the mode-10 gate with
- *      Q = 6, and run the hot init entry once through the fixed upcall
- *      shim with the boot bundle (interface table and dependency array)
- *      in HL.  A non-zero init status (the entrant's uint8_t return,
- *      published by the shim) refuses the image: a required driver that
- *      fails to initialize is a boot failure (5.3);
- *   3. keep the two architecture-9 ledgers in acceptance builds,
- *      `driver hot` (hot plus io bytes) and `driver boot/bulk` (boot plus
- *      bulk bytes); production takes them from the packer's report.
- *
- * The host computed everything: the container
- * carries no version, no module type, no relocation records and no
- * placement policy, and there is no magic check - the ROMFS entry's MOD
- * flag (validated by romfs_init) is what proves the file is a driver
- * image.  The loader reads each plan once and checks only the bounds that
- * protect the nucleus and the fixed driver-bank layout - the header's
- * table counts against the loader's tables, each segment's allocation
- * inside its tier, each called entry inside the region it will run in,
- * each dependency number against what the nucleus has installed, each
- * endpoint number nonzero and the dispatch entry inside the driver window
- * (ipc_install_endpoint).
- *
- * Boot-tier code runs with bank 7 unmapped (see kernel/driver/
- * driver_boot.asm): the boot entry may touch bank 6, the common region
- * and I/O ports, and it must not call the bootstrap interface.
+/*
+ * KonaOS Mk2 resident-driver loader and boot manifest reader. The
+ * recovery-store manifest orders flat host-built driver plans. The loader
+ * checks table and tier bounds, allocates nucleus-owned domain pages, installs
+ * low vectors in domain page zero, copies payloads through DAT windows and
+ * zeroes BSS. Endpoint/publication tables and dependencies are installed
+ * before boot/init run through ipc_driver_run. Logical hot, boot/bulk and
+ * mapped tiers retain their host-assigned addresses. A failed required driver
+ * prevents normal boot. Acceptance ledgers use KOS_DRIVER_TEST_EVIDENCE;
+ * production keeps error reporting.
  */
 
 #include "mod.h"
@@ -47,14 +18,15 @@
 #include "romfs.h"
 
 #include "kernel/ipc/ipc.h"
-#include "kernel/memory/upcall.h"
+#include "kernel/memory/mk2/pages.h"
 #include "kernel/syscall/diag.h"
 #include "kernel/vfs/vfs.h"
 
-/* The plan and ledger lines are acceptance evidence the replay pins
- * against the packer's report; production links only the error lines
- *.  Target images normally inherit the shared
- * KOS_TARGET_TEST_BUILD guard. */
+/*
+ * The plan and ledger lines are acceptance evidence the replay pins against
+ * the packer's report; production links only the error lines . Target images
+ * normally inherit the shared KOS_TARGET_TEST_BUILD guard.
+ */
 #ifndef KOS_TARGET_TEST_BUILD
 #define KOS_TARGET_TEST_BUILD 0
 #endif
@@ -62,32 +34,34 @@
 #define KOS_DRIVER_TEST_EVIDENCE KOS_TARGET_TEST_BUILD
 #endif
 
-/* Bank 6 is the resident driver domain (revision 13: bank = KOS_BANK_MASK
- * - window page; the same derivation kernel/ipc/ipc.c uses). */
-#define DRIVER_BANK (uint8_t)(KOS_BANK_MASK - 1u)
-
-/* Destination tiers (architecture 5.2): the hot tier 6000h-DFFFh (the io
- * role lives inside 8000h-BFFFh, which the hot-tier bound already
- * contains), the boot/bulk tier 0000h-5FFFh.  The host computed each
- * address; these are the ranges the loader checks. */
-#define DRIVER_HOT_BASE  KOS_REV13_WINDOW_BASE /* 6000h */
-#define DRIVER_HOT_END   KOS_BANK7_RUNTIME_END /* E000h */
-#define DRIVER_BOOT_END  KOS_REV13_WINDOW_BASE /* 6000h */
-/* The mapped range (5.2): what a bulk-map span shows at 0000h-1FFFh, above
- * bank 6's reserved page zero. */
+/*
+ * Destination tiers: the hot tier 6000h-DFFFh (the io role lives inside
+ * 8000h-BFFFh, which the hot-tier bound already contains), the boot/bulk tier
+ * 0000h-5FFFh. The host computed each address; these are the ranges the loader
+ * checks.
+ */
+#define DRIVER_HOT_BASE  0x6000u
+#define DRIVER_HOT_END   0xE000u
+#define DRIVER_BOOT_END  0x6000u
+/*
+ * The mapped range (5.2): what a bulk-map span shows at 0000h-1FFFh, above the
+ * driver domain's reserved page zero.
+ */
 #define DRIVER_MAPPED_BASE 0x0100u
 #define DRIVER_MAPPED_END  0x2000u
 
-/* The boot gate (kernel/driver/driver_boot.asm) and the upcall shim's
- * fixed-core request block and entry point (kernel/memory/upcall.h). */
-extern uint8_t kos_driver_run_boot(uint16_t entry);
-extern struct kos_upcall_req kos_driver_upcall_block;
 
-/* Manifest entry N's logical offset: 24 = 16 + 8, computed with shifts
- * because the kernel links no multiply runtime (kernel/romfs/romfs.c). */
+/*
+ * Manifest entry N's logical offset: 24 = 16 + 8, computed with shifts because
+ * the kernel links no multiply runtime (kernel/romfs/romfs.c).
+ */
 #define DRIVER_MANIFEST_AT(n) \
 	((uint16_t)(((uint16_t)(n) << 4) + ((uint16_t)(n) << 3)))
 
+/**
+ * Boot loader completion latch; set only after all manifest images succeed.
+ * Failed loads retain partial permanent state with latch clear.
+ */
 static uint8_t driver_loader_ran;
 #if KOS_DRIVER_TEST_EVIDENCE
 static uint16_t driver_hot_ledger;
@@ -100,8 +74,10 @@ static uint16_t driver_role_base[5];
 static const uint8_t *driver_report_name;
 #endif
 
-/* --- reporting (early console, written before any driver exists) --------- */
-
+/**
+ * Attempt borrowed NUL-terminated early-console diagnostic text; delivery
+ * timeout can drop bytes silently. No allocation or result.
+ */
 static void driver_puts(const char *text)
 {
 	early_console_puts(text);
@@ -146,14 +122,11 @@ static void driver_put_dec16(uint16_t value)
 }
 #endif /* KOS_DRIVER_TEST_EVIDENCE */
 
-/* One failure line: "driver loader: <name>: <what>", the boot error the
- * contract requires on the early console.  The class carries the text, so
- * every failing step only returns its code; the words are short because
- * the loader's byte budget is an architectural resource (2.3):
- * "no image" the store does not hold the manifest's file, "copy" a segment
- * that does not fit or a refused copy, "endpoint" the endpoint table is
- * full, "publication" the namespace refused the row, "invalid" a corrupt
- * or truncated container (docs/module-format.md section 7). */
+/**
+ * Emit one loader error line with optional borrowed name and result-class
+ * text. Printing is best effort; result is not changed and no resources are
+ * rolled back.
+ */
 static void driver_fail(const uint8_t *name, int result)
 {
 	driver_puts("driver loader: ");
@@ -177,9 +150,11 @@ static void driver_fail(const uint8_t *name, int result)
 
 /* --- container reads ----------------------------------------------------- */
 
-/* Read one plan record of `size` bytes at `at`, advancing `at`.  The
- * reader bounds the file itself (romfs_read rejects a request that leaves
- * the file), so this only has to walk the tables the header declared. */
+/**
+ * Read size bytes at borrowed file/at into writable record. Return EFORMAT on
+ * short/error read, otherwise advance 16-bit at and return MOD_OK. Caller
+ * validates table layout and nonwrapping offsets.
+ */
 static int driver_record(const romfs_file_t *file, uint16_t *at,
 			  void *record, uint8_t size)
 {
@@ -190,50 +165,122 @@ static int driver_record(const romfs_file_t *file, uint16_t *at,
 	return MOD_OK;
 }
 
-/* --- bank-6 access through the common copy gate -------------------------- */
+/* --- the driver domain's pages ------------------------------------------- */
 
-static uint8_t driver_bank_op(uint8_t op, uint16_t addr, uint16_t length)
+/**
+ * The system page-0 image's page, the source of the low entry stubs a domain
+ * page 0 carries.
+ */
+static const uint8_t driver_stub_page[1] = { KOS_SYSTEM_PAGE0 };
+
+/**
+ * Ensure nucleus-owned physical page for each nonempty logical extent, sharing
+ * already allocated domain pages and installing low stubs when page 0 is
+ * allocated. Return ENOTSUP on allocation refusal without freeing earlier
+ * pages. Caller supplies tier-bounded nonwrapping extent; domain survives for
+ * boot lifetime.
+ *
+ * Implementation walkthrough:
+ * 1. Ignore empty extents; caller already validated tier bounds.
+ * 2. Reuse domain pages or allocate nucleus ownership one page at a time.
+ * 3. Install page-zero stubs before later driver use; earlier pages persist on
+ * allocation failure.
+ */
+static int driver_domain_pages(uint16_t base, uint16_t length)
 {
-	struct kos_bank_copy_req req;
+	uint8_t first = (uint8_t)(base >> KOS_DAT_PAGE_SHIFT);
+	uint8_t last = (uint8_t)((uint16_t)(base + length - 1u) >>
+				 KOS_DAT_PAGE_SHIFT);
 
-	req.bank = DRIVER_BANK;
-	req.op = op;
-	req.addr = addr;
-	req.buffer = kos_user_copy_staging;
-	req.length = length;
-	return kos_bank_copy(&req);
-}
-
-/* Copy `length` container bytes to bank-6 `dst` through the common
- * staging buffer and the gate (which validates the bank and restores the
- * exact latch, stack and interrupt state). */
-static int driver_place(const romfs_file_t *file, uint16_t offset,
-			 uint16_t dst, uint16_t length)
-{
-	uint16_t done = 0u;
-
-	while (done < length) {
-		uint16_t chunk = (uint16_t)(length - done);
-
-		if (chunk > KOS_SYSCALL_STAGE_SIZE) {
-			chunk = KOS_SYSCALL_STAGE_SIZE;
+	/*
+	 * Phase 1 — Ignore empty extents; caller already validated tier bounds.
+	 */
+	if (length == 0u) {
+		return MOD_OK;
+	}
+	kos_driver_domain[KOS_DAT_ENTRIES - 1u] = kos_dat_common_page();
+	/*
+	 * Phase 2 — Reuse domain pages or allocate nucleus ownership one page at a
+	 * time.
+	 */
+	for (; first <= last; ++first) {
+		if (kos_driver_domain[first] != 0u) {
+			continue;
 		}
-		if (romfs_read(file, (uint16_t)(offset + done),
-			       kos_user_copy_staging, chunk) != (int)chunk) {
-			return MOD_EFORMAT;
+		if (kos_pages_alloc(KOS_PAGE_PID_NUCLEUS, 1u,
+				    &kos_driver_domain[first]) != 0) {
+			return MOD_ENOTSUP;
 		}
-		if (driver_bank_op(KOS_BANK_OP_WRITE,
-				    (uint16_t)(dst + done), chunk) != 0u) {
-			return MOD_EFORMAT;
+		/*
+		 * Phase 3 — Install page-zero stubs before later driver use; earlier pages
+		 * persist on allocation failure.
+		 */
+		if (first == 0u) {
+			kos_pages_copy(driver_stub_page, 0u, kos_driver_domain,
+				       0u, KOS_PAGE_ZERO_END);
 		}
-		done = (uint16_t)(done + chunk);
 	}
 	return MOD_OK;
 }
 
-/* The plan line the acceptance transcript pins: the roles in the order
- * tools/modpack.py's `drivers` command prints them, absent roles left
- * out.  Evidence only: production does not link it. */
+/**
+ * Allocate domain pages then copy borrowed file payload at offset into
+ * dst/length. Return ENOTSUP for allocation or EFORMAT for short read; partial
+ * pages/data remain owned by permanent boot domain.
+ */
+static int driver_place(const romfs_file_t *file, uint16_t offset,
+			 uint16_t dst, uint16_t length)
+{
+	if (driver_domain_pages(dst, length) != MOD_OK) {
+		return MOD_ENOTSUP;
+	}
+	if (romfs_read_pages(file, offset, kos_driver_domain, dst,
+			     length) != (int)length) {
+		return MOD_EFORMAT;
+	}
+	return MOD_OK;
+}
+
+/**
+ * Allocate domain pages then zero dst/length; return MOD_OK or ENOTSUP. Caller
+ * supplies bounded extent; previously acquired pages are retained on refusal.
+ */
+static int driver_zero(uint16_t dst, uint16_t length)
+{
+	if (driver_domain_pages(dst, length) != MOD_OK) {
+		return MOD_ENOTSUP;
+	}
+	kos_pages_zero(kos_driver_domain, dst, length);
+	return MOD_OK;
+}
+
+/**
+ * Invoke validated boot entry masked through ipc_driver_run, discard its
+ * result and return MOD_OK. Boot callback has no acknowledged failure
+ * convention here.
+ */
+static int driver_run_boot(uint16_t entry)
+{
+	(void)ipc_driver_run(entry, 0u, 1u);
+	return MOD_OK;
+}
+
+/**
+ * Invoke validated hot init with fixed bootstrap bundle; translate nonzero
+ * 8-bit result to MOD_EINVAL, zero to MOD_OK. Boot domain remains installed on
+ * failure.
+ */
+static int driver_run_init(uint16_t entry)
+{
+	return ipc_driver_run(entry, (uint16_t)driver_boot(), 0u) != 0u
+		? MOD_EINVAL : MOD_OK;
+}
+
+/*
+ * The plan line the acceptance transcript pins: the roles in the order
+ * tools/modpack.py's `drivers` command prints them, absent roles left out.
+ * Evidence only: production does not link it.
+ */
 #if KOS_DRIVER_TEST_EVIDENCE
 static void driver_report(void)
 {
@@ -264,12 +311,21 @@ static void driver_report(void)
 
 /* --- one image's flat plan ------------------------------------------------ */
 
-/* Copy the segments, install the tables and run the entries of one image.
- * `source` is the container; every address is host-final, so the checks
- * here are the ones that keep a bad plan out of the nucleus: the tier
- * bounds, the boot/init entry bounds, the endpoint numbers and the
- * dependency numbers.  A failure returns a loader error code and the one
- * caller prints the line. */
+/**
+ * Consume validated nonnull flat file/header plan: place segments/BSS,
+ * endpoints, dependencies and publications before boot/init. Return first
+ * MOD_* error. Allocated domain pages, installed tables and successful
+ * peripheral effects persist on failure; caller treats required image failure
+ * as fatal boot refusal. Metadata records are stack copies that survive
+ * cold/provider remaps.
+ *
+ * Implementation walkthrough:
+ * 1. Place each validated tier segment and BSS before endpoint installation.
+ * 2. Install host endpoints with owning bulk extent; prior pages/rows persist
+ * on failure.
+ * 3. Resolve dependency array then install publications before executing code.
+ * 4. Run boot then init; failure returns without undoing permanent boot state.
+ */
 static int driver_load_image(const romfs_file_t *file,
 			      const struct mod_header *header)
 {
@@ -290,8 +346,14 @@ static int driver_load_image(const romfs_file_t *file,
 	}
 #endif
 
-	/* Segment pass: place before installing, so a segment that fails
-	 * its bounds costs no table state. */
+	/*
+	 * Segment pass: place before installing, so a segment that fails its bounds
+	 * costs no table state.
+	 */
+	/*
+	 * Phase 1 — Place each validated tier segment and BSS before endpoint
+	 * installation.
+	 */
 	for (index = 0u; index < count; ++index) {
 		uint16_t end;
 		uint16_t payload_at;
@@ -303,9 +365,11 @@ static int driver_load_image(const romfs_file_t *file,
 		if (segment.role == 0u || segment.role > MOD_SEGMENT_MAPPED) {
 			return MOD_EINVAL;
 		}
-		/* The whole allocation must sit in the segment's tier: this
-		 * is what protects the fixed driver-bank layout.  The sum
-		 * wrapping (end < base) would put it outside every tier. */
+		/*
+		 * The whole allocation must sit in the segment's tier: this is what protects
+		 * the fixed driver-bank layout. The sum wrapping (end < base) would put it
+		 * outside every tier.
+		 */
 		end = (uint16_t)(segment.base + segment.image_size +
 				 segment.bss_size);
 		if (end < segment.base ||
@@ -328,17 +392,20 @@ static int driver_load_image(const romfs_file_t *file,
 					       segment.bss_size);
 		}
 		if (segment.entry != MOD_NO_ENTRY) {
-			/* Only the boot role carries one, and it runs with
-			 * the whole bank 6 visible (mode 10, Q = 6). */
+			/*
+			 * Only the boot role carries this entry. ipc_driver_run maps the domain
+			 * page zero and domain entries for the call.
+			 */
 			if (segment.role != MOD_SEGMENT_BOOT ||
 			    segment.entry >= DRIVER_BOOT_END) {
 				return MOD_EINVAL;
 			}
 			boot_entry = segment.entry;
 		}
-		/* The copy walks the container with 16-bit offsets: refuse
-		 * a payload range that wraps (the reader refuses a range
-		 * that leaves the file). */
+		/*
+		 * The copy walks the container with 16-bit offsets: refuse a payload range
+		 * that wraps (the reader refuses a range that leaves the file).
+		 */
 		payload_at = (uint16_t)(header->payload_offset +
 					segment.payload_offset);
 		if (payload_at < header->payload_offset ||
@@ -348,10 +415,8 @@ static int driver_load_image(const romfs_file_t *file,
 			return MOD_ENOTSUP;
 		}
 		if (segment.bss_size != 0u &&
-		    driver_bank_op(KOS_BANK_OP_ZERO,
-				    (uint16_t)(segment.base +
-					       segment.image_size),
-				    segment.bss_size) != 0u) {
+		    driver_zero((uint16_t)(segment.base + segment.image_size),
+				segment.bss_size) != MOD_OK) {
 			return MOD_ENOTSUP;
 		}
 #if KOS_DRIVER_TEST_EVIDENCE
@@ -380,9 +445,15 @@ static int driver_load_image(const romfs_file_t *file,
 		return MOD_EINVAL;
 	}
 
-	/* Endpoint table: ipc_install_endpoint validates the dispatch entry
-	 * and the table shape; the loader refuses number 0 (the nucleus
-	 * reads 0 as "no endpoint"). */
+	/*
+	 * Endpoint table: ipc_install_endpoint validates the dispatch entry and the
+	 * table shape; the loader refuses number 0 (the nucleus reads 0 as "no
+	 * endpoint").
+	 */
+	/*
+	 * Phase 2 — Install host endpoints with owning bulk extent; prior pages/rows
+	 * persist on failure.
+	 */
 	for (index = 0u, count = header->endpoint_count; index < count;
 	     ++index) {
 		struct mod_endpoint endpoint;
@@ -411,9 +482,15 @@ static int driver_load_image(const romfs_file_t *file,
 		}
 	}
 
-	/* Dependency table: the host resolved each declaration to an
-	 * endpoint number the nucleus already has, and zeroed the unused
-	 * tail so the init always reads a full array. */
+	/*
+	 * Dependency table: the host resolved each declaration to an endpoint number
+	 * the nucleus already has, and zeroed the unused tail so the init always
+	 * reads a full array.
+	 */
+	/*
+	 * Phase 3 — Resolve dependency array then install publications before
+	 * executing code.
+	 */
 	for (index = 0u; index < MOD_MAX_DEPENDENCIES; ++index) {
 		uint16_t number = 0u;
 
@@ -432,9 +509,11 @@ static int driver_load_image(const romfs_file_t *file,
 		kos_driver_deps[index] = (uint8_t)number;
 	}
 
-	/* Publication table: the DEVICE and FS providers validate the name,
-	 * the type and the number; the loader only keeps the provider from
-	 * scanning past the record. */
+	/*
+	 * Publication table: the DEVICE and FS providers validate the name, the type
+	 * and the number; the loader only keeps the provider from scanning past the
+	 * record.
+	 */
 	for (index = 0u, count = header->publication_count; index < count;
 	     ++index) {
 		struct mod_publication publication;
@@ -452,25 +531,21 @@ static int driver_load_image(const romfs_file_t *file,
 		}
 	}
 
-	/* The boot segment once, through the mode-10 gate, then the hot
-	 * init once, through the fixed upcall shim. */
+	/*
+	 * Run the boot segment once, then the hot init, with the domain mapped
+	 * through ipc_driver_run.
+	 */
+	/*
+	 * Phase 4 — Run boot then init; failure returns without undoing permanent
+	 * boot state.
+	 */
 	if (boot_entry != MOD_NO_ENTRY &&
-	    kos_driver_run_boot(boot_entry) != 0u) {
+	    driver_run_boot(boot_entry) != MOD_OK) {
 		return MOD_EINVAL;
 	}
-	if (header->init_entry != MOD_NO_ENTRY) {
-		/* The mode-11 window shows bank 6 and the fixed core stays
-		 * visible, so the driver reads its boot bundle and claims
-		 * its IRQs here.  The init's uint8_t return is published by
-		 * the upcall shim; a non-zero status fails the image and
-		 * the boot (5.3). */
-		kos_driver_upcall_block.page = KOS_UPCALL_PAGE_DRIVER;
-		kos_driver_upcall_block.entry = header->init_entry;
-		kos_driver_upcall_block.args = (void *)driver_boot();
-		if (kos_upcall(&kos_driver_upcall_block) != 0u ||
-		    kos_upcall_ret_a != 0u) {
-			return MOD_EINVAL;
-		}
+	if (header->init_entry != MOD_NO_ENTRY &&
+	    driver_run_init(header->init_entry) != MOD_OK) {
+		return MOD_EINVAL;
 	}
 #if KOS_DRIVER_TEST_EVIDENCE
 	driver_report();
@@ -480,14 +555,12 @@ static int driver_load_image(const romfs_file_t *file,
 
 /* --- the loader ---------------------------------------------------------- */
 
-/* Read and bound one image's flat plan header: it must hold the header,
- * the table counts must fit the loader's tables, and the payload must
- * start inside the image.  There is no magic and no version check: the
- * ROMFS entry's MOD flag (validated by romfs_init) is what proves the
- * file is a driver image, and the packer is its only writer.  The
- * endpoint and publication counts are not bounded here: the nucleus
- * tables (ipc_install_endpoint, vfs_ns_install_publication) refuse an
- * overflow themselves. */
+/**
+ * Read header and require file size agreement, bounded segment/dependency
+ * counts and payload start. Return MOD_OK/EFORMAT; output may contain invalid
+ * metadata on refusal. ROMFS MOD flag/packer establish image identity; no
+ * magic/version or endpoint/publication count check here.
+ */
 static int driver_read_header(const romfs_file_t *file, uint16_t size,
 			       struct mod_header *header)
 {
@@ -505,6 +578,20 @@ static int driver_read_header(const romfs_file_t *file, uint16_t size,
 	return MOD_OK;
 }
 
+/**
+ * Load manifest_name once in record order; return MOD_OK after complete boot,
+ * or first MOD_* with early-console diagnostic. Once ran, subsequent calls
+ * ignore name. Validate DATA manifest length and MOD files, then place/run
+ * each plan. Failed boot retains partial permanent state and leaves ran clear;
+ * no recovery rollback is implemented here.
+ *
+ * Implementation walkthrough:
+ * 1. Respect completed boot latch; partial failures leave it clear.
+ * 2. Validate whole manifest record count before any image plan.
+ * 3. Load/execute in manifest order, stop at first error with permanent
+ * partial state retained.
+ * 4. Publish completion only after every image succeeds.
+ */
 int driver_load_all(const char *manifest_name)
 {
 	romfs_file_t manifest;
@@ -516,6 +603,9 @@ int driver_load_all(const char *manifest_name)
 	uint16_t index;
 	int result;
 
+	/*
+	 * Phase 1 — Respect completed boot latch; partial failures leave it clear.
+	 */
 	if (driver_loader_ran) {
 		return MOD_OK; /* drivers are permanent: load once */
 	}
@@ -531,9 +621,14 @@ int driver_load_all(const char *manifest_name)
 		driver_fail((const uint8_t *)0, MOD_EFORMAT);
 		return MOD_EFORMAT;
 	}
-	/* Entry count by repeated subtraction: the kernel links no SDCC
-	 * division helpers, so the count is taken from the
-	 * size and the manifest must be whole records. */
+	/*
+	 * Entry count by repeated subtraction: the kernel links no SDCC division
+	 * helpers, so the count is taken from the size and the manifest must be whole
+	 * records.
+	 */
+	/*
+	 * Phase 2 — Validate whole manifest record count before any image plan.
+	 */
 	entries = 0u;
 	{
 		uint16_t remaining = (uint16_t)manifest.size;
@@ -549,10 +644,15 @@ int driver_load_all(const char *manifest_name)
 		}
 	}
 
-	/* Load pass, in manifest order: resolve the name record in the
-	 * recovery store, read the image's flat plan, then copy the
-	 * host-linked segments, install the host-built tables and run the
-	 * boot and init entries. */
+	/*
+	 * Load pass, in manifest order: resolve the name record in the recovery
+	 * store, read the image's flat plan, then copy the host-linked segments,
+	 * install the host-built tables and run the boot and init entries.
+	 */
+	/*
+	 * Phase 3 — Load/execute in manifest order, stop at first error with
+	 * permanent partial state retained.
+	 */
 	for (index = 0u; index < entries; ++index) {
 		if (romfs_read(&manifest, DRIVER_MANIFEST_AT(index), name,
 			       KOS_DRIVER_MANIFEST_ENTRY) !=
@@ -560,9 +660,10 @@ int driver_load_all(const char *manifest_name)
 			driver_fail((const uint8_t *)0, MOD_EFORMAT);
 			return MOD_EFORMAT;
 		}
-		/* The name field is fixed-width; the ROMFS reader and the
-		 * packer both terminate it, so this only keeps the print
-		 * inside it. */
+		/*
+		 * The name field is fixed-width; the ROMFS reader and the packer both
+		 * terminate it, so this only keeps the print inside it.
+		 */
 		name[KOS_DRIVER_MANIFEST_ENTRY - 1u] = '\0';
 		if (romfs_lookup_ci((const char *)name, &file) != 0 ||
 		    file.flags != ROMFS_FLAG_MOD ||
@@ -584,6 +685,9 @@ int driver_load_all(const char *manifest_name)
 		}
 	}
 
+	/*
+	 * Phase 4 — Publish completion only after every image succeeds.
+	 */
 	driver_loader_ran = 1u;
 #if KOS_DRIVER_TEST_EVIDENCE
 	/* Evidence only: the ledger tail the replay pins against the

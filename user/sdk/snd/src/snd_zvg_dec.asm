@@ -9,9 +9,8 @@
 ; batch - so the chip bypasses the shadow (the stop path invalidates
 ; it).  An incomplete command at the head is an underrun: mute, count,
 ; resume when snd_service refills; never a partial command.  A
-; malformed opcode (or a stream that ends without its END) is an error
-; state, muted, with the offset kept.  END finishes playback: DONE,
-; with no writes (the reference's last tick is silent).
+; malformed opcode (or missing END) sets ERROR and attempts tone-only mute.
+; END sets DONE without emitting mute bytes; already sounding state persists.
 ;
 ; The ring indices and the publication contract are bytes, so the
 ; producer/consumer pair needs no masking, and the ring is 256-byte
@@ -73,6 +72,19 @@ _zvg_port::
 ; One byte to the ZVG chip, off the run loop (WRITE and the mute):
 ; A = value.  DIRECT: OUT to the tick's port; BATCH: _zvg_append.
 ; ---------------------------------------------------------------------------
+; Routine: _zvg_write
+; Purpose: Emit A to cached ZVG port or append via _zvg_append. Entry: live exclusive card and
+; port selected for command tick; Exit: AF/BC and via batch DE/HL modified. BATCH failure is not
+; returned.
+; Entry: live exclusive card and port selected for command tick; Exit: AF/BC and via batch DE/HL
+; modified.
+; Exit: AF/BC and via batch DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zvg_write:
 	ld	b, a
 	ld	a, (_snd_output_mode)
@@ -85,6 +97,18 @@ _zvg_write:
 
 ; B = value: append {chip, value} to the tick's batch; a full batch goes
 ; out first (catch-up can run 16 ticks at once).  Clobbers A, DE, HL.
+; Routine: _zvg_append
+; Purpose: Append B as selected chip/value, sending full batch first. Exit: BC retained around
+; send, AF/DE/HL modified. Count publishes before pair bytes but serialized tick/output owns
+; this queue; not a reentrant producer.
+; Entry: B = output byte; snd_zvg_chip selects valid chip, snd_batch/count and output mode belong to serialized tick.
+; Exit: BC retained around send, AF/DE/HL modified.
+; Preserves: BC, IX, IY and alternate registers.
+; Clobbers: AF, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zvg_append:
 	ld	a, (_snd_batch_count)
 	cp	#SND_BATCH_MAX
@@ -108,6 +132,17 @@ _zvg_append:
 	ret
 
 ; (HL) += A, 32-bit.  Clobbers A, HL.
+; Routine: _add32
+; Purpose: Add unsigned A to little-endian32-bit counter at HL, propagating carry until clear.
+; Exit: AF/HL modified, BC/DE retained; overflow wraps.
+; Entry: A = unsigned addend; HL = writable four-byte little-endian counter; caller proves extent.
+; Exit: AF/HL modified, BC/DE retained; overflow wraps.
+; Preserves: BC, DE, IX, IY and alternate registers.
+; Clobbers: AF, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _add32:
 	add	a, (hl)
 	ld	(hl), a
@@ -124,6 +159,18 @@ _add32:
 
 ; One command's bookkeeping: B = its head, A = its bytes, E = the bytes
 ; it wrote.  head, consumed and writes move once per command.  Keeps BC.
+; Routine: _zvg_account
+; Purpose: Advance byte head and consumed count once per complete command, adding E emitted
+; bytes to writes. Entry: B=old head, A=consumed bytes, E=writes. Exit: BC retained, AF/DE/HL
+; modified; tail remains producer-owned.
+; Entry: B=old head, A=consumed bytes, E=writes.
+; Exit: BC retained, AF/DE/HL modified; tail remains producer-owned.
+; Preserves: BC, IX, IY and alternate registers.
+; Clobbers: AF, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zvg_account:
 	ld	d, a
 	add	a, b
@@ -138,6 +185,17 @@ _zvg_account:
 	jp	_add32
 
 ; error_offset = consumed + the header, 32-bit.
+; Routine: _zvg_error_at_head
+; Purpose: Store consumed+16 as32-bit absolute error offset. Exit: AF/DE/HL modified, BC
+; retained; does not change state, opcode or source ownership.
+; Entry: No register arguments; snd_zvg_consumed is current stream byte count, writable error_offset stores count plus header16.
+; Exit: AF/DE/HL modified, BC retained; does not change state, opcode or source ownership.
+; Preserves: BC, IX, IY and alternate registers.
+; Clobbers: AF, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zvg_error_at_head:
 	ld	hl, (_snd_zvg_consumed)
 	ld	de, #SND_ZVG_HEADER
@@ -149,8 +207,20 @@ _zvg_error_at_head:
 	ld	(_snd_zvg_error_offset + 2), hl
 	ret
 
-; The chip's mute: the three tone attenuators.  (The noise channel
-; follows channel 3's attenuator, so 9F/BF/DF silences all four.)
+; Three tone attenuator writes. No FF noise-attenuation write occurs here;
+; independent noise output is not universally silenced.
+; Routine: _zvg_mute
+; Purpose: Emit9F/BF/DF via selected output path. Entry: cached chip port valid. Exit:
+; AF/BC/DE/HL may change. These three tone attenuation writes do not explicitly send FF for
+; independent noise attenuation; no universal four-voice silence guarantee.
+; Entry: cached chip port valid.
+; Exit: AF/BC/DE/HL may change.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _zvg_mute:
 	ld	a, #0x9F
 	call	_zvg_write
@@ -162,7 +232,29 @@ _zvg_mute:
 ; ---------------------------------------------------------------------------
 ; void snd_zvg_tick(void);
 ; ---------------------------------------------------------------------------
+; Routine: _snd_zvg_tick
+; Purpose: Advance PLAYING/UNDERRUN wait and decode complete ring commands until
+; wait/end/incomplete. Entry: published byte ring and stable selected chip; Exit: AF/BC/DE/HL
+; modified. Account whole commands after output; incomplete command retains head, counts
+; underrun and emits three tone mutes. Bad/truncated input latches error; END sets DONE without
+; mute writes. Loop has no per-tick instruction/write budget for repeated write commands beyond
+; finite resident bytes.
+; Entry: published byte ring and stable selected chip; Exit: AF/BC/DE/HL modified.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Gate state and advance wrapping tick/wait counters.
+; 2. Snapshot available bytes and validate complete command admission.
+; 3. Output/account whole WRITE or RUN, looping until wait/end.
+; 4. Keep incomplete command head; underrun or truncate/error with tone-only mute.
+; 5. Account END and set DONE without issuing mute bytes.
 _snd_zvg_tick::
+; Phase 1: Gate state and advance wrapping tick/wait counters.
 	ld	a, (_snd_zvg_state)
 	cp	#SND_ZVG_PLAYING
 	jr	z, _zvg_run
@@ -200,6 +292,7 @@ _zvg_first:				; the wait elapsed: continue this tick
 	ld	(_zvg_port), a
 
 ; The command loop: B = head, C = available, HL = &ring[head].
+; Phase 2: Snapshot available bytes and validate complete command admission.
 _zvg_cmd:
 	ld	a, (_snd_zvg_head)
 	ld	b, a
@@ -234,6 +327,7 @@ _zvg_decode:
 	jp	_zvg_bad
 
 ; --- the incomplete-command paths ----------------------------------------
+; Phase 4: Keep incomplete command head; underrun or truncate/error with tone-only mute.
 _zvg_incomplete:
 	ld	a, (_snd_zvg_eof)
 	or	a
@@ -277,6 +371,7 @@ _zvg_bad:
 	jp	_zvg_mute
 
 ; --- END: done, like the reference (no writes on the END tick) ------------
+; Phase 5: Account END and set DONE without issuing mute bytes.
 _zvg_end_op:
 	ld	a, #1
 	ld	e, #0
@@ -286,6 +381,7 @@ _zvg_end_op:
 	ret
 
 ; --- WRITE b --------------------------------------------------------------
+; Phase 3: Output/account whole WRITE or RUN, looping until wait/end.
 _zvg_write_op:
 	ld	a, c
 	cp	#2

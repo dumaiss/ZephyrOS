@@ -22,7 +22,7 @@
  * checks that the bytes arrive.
  *
  * The program is linked with its code above the buffer window
- * (LOWBASE=0x0300, CODEBASE=0x0344, NO_CRT0), so 0100h-02FFh is a plain
+ * (LOWBASE=0x0300, CODEBASE=0x0360, NO_CRT0), so 0100h-02FFh is a plain
  * 512-byte buffer
  * with no code or data of this program in it: that is the only way a EXE
  * can exercise the caller window itself.

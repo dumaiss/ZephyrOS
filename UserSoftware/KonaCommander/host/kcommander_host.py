@@ -55,6 +55,9 @@ COMMAND_NAMES = {
 
 
 def crc16(data: bytes) -> int:
+    """Return the unsigned KCP1 CRC of data bytes (initial FFFFh, polynomial 1021h).
+
+    The input is borrowed and unchanged; there is no reflected or final XOR."""
     value = 0xFFFF
     for byte in data:
         value ^= byte << 8
@@ -65,6 +68,10 @@ def crc16(data: bytes) -> int:
 
 
 def cobs_encode(data: bytes) -> bytes:
+    """Return COBS record bytes for data, without a terminating zero delimiter.
+
+    The borrowed byte sequence is unchanged; each 254-byte nonzero run gets a
+    separate code byte. Empty input encodes as a single 01h byte."""
     output = bytearray(b"\0")
     code_at = 0
     code = 1
@@ -87,6 +94,14 @@ def cobs_encode(data: bytes) -> bytes:
 
 
 def cobs_decode(data: bytes) -> bytes:
+    """Return decoded bytes from a COBS record without its wire delimiter.
+
+    Args:
+        data: Borrowed encoded bytes; empty input yields empty bytes.
+    Raises:
+        ValueError: A zero code or a run extending past data is encountered.
+
+    Embedded run bytes are copied as supplied; only run codes are validated."""
     output = bytearray()
     offset = 0
     while offset < len(data):
@@ -103,6 +118,18 @@ def cobs_decode(data: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class Frame:
+    """Immutable KCP1 frame fields and payload, retained for this frame's lifetime.
+
+    Attributes:
+        kind: Request/response byte; serialization does not restrict its meaning.
+        command: Operation byte.
+        sequence: Request correlation byte.
+        status: Response status byte, default 0.
+        flags: Flags byte, default 0.
+        payload: Borrowed immutable payload bytes, default empty.
+
+    Dataclass construction does not validate fields. pack checks payload size and
+    byte conversion; unpack checks magic, version, size and CRC, not semantics."""
     kind: int
     command: int
     sequence: int
@@ -111,6 +138,10 @@ class Frame:
     payload: bytes = b""
 
     def pack(self) -> bytes:
+        """Return raw frame bytes with little-endian payload length and trailing CRC.
+
+        Raises ValueError for payloads over 768 bytes or non-byte header values;
+        no service state or caller-owned payload is changed."""
         if len(self.payload) > MAX_PAYLOAD:
             raise ValueError("payload too large")
         header = MAGIC + bytes((VERSION, self.kind, self.command,
@@ -120,6 +151,11 @@ class Frame:
 
     @staticmethod
     def unpack(raw: bytes) -> "Frame":
+        """Return a Frame parsed from borrowed raw bytes, excluding COBS framing.
+
+        Raises ValueError for fewer than 14 bytes, wrong magic/version, a payload
+        length over 768 or inconsistent with the record, or a CRC mismatch. Header
+        kind, command, status and flags are left for dispatch to validate."""
         if len(raw) < 14 or raw[:4] != MAGIC:
             raise ValueError("bad frame header")
         if raw[4] != VERSION:
@@ -133,13 +169,24 @@ class Frame:
 
 
 class RequestError(Exception):
+    """Protocol refusal carrying integer status alongside the exception message.
+
+    status remains mutable for the exception lifetime; process translates it
+    into a response only when dispatch raises this exception."""
     def __init__(self, status: int, message: str):
+        """Retain status and initialize Exception with the human-readable message."""
         super().__init__(message)
         self.status = status
 
 
 @dataclass
 class OpenHandle:
+    """Mutable service-owned open stream and optional upload transaction state.
+
+    stream is owned until close/abort/commit or service teardown. writable selects
+    sequential upload semantics. temp_path/final_path identify an unpublished
+    upload and its destination; position counts successfully accepted bytes.
+    Construction retains inputs without checking their relationships."""
     stream: BinaryIO
     writable: bool = False
     temp_path: Path | None = None
@@ -148,10 +195,28 @@ class OpenHandle:
 
 
 class FileService:
-    """Protocol engine with no serial dependency."""
+    """Own a sandbox root, up to eight open handles and one response replay cache.
+
+    root is a resolved existing directory; display_name is UTF-8 bytes truncated
+    to 63 bytes; allow_write gates CREATE. handles owns streams and temporary
+    upload files. last_request/last_response cache the last completed raw request
+    and response until superseded. Call close to release remaining handles.
+    Mutable service state is intended for serial request processing; no lock or
+    filesystem race protection is supplied."""
 
     def __init__(self, root: Path, display_name: str | None = None,
                  allow_write: bool = False):
+        """Resolve root and initialize an empty handle table and replay cache.
+
+        Args:
+            root: Existing directory Path, expanded and resolved with strict lookup.
+            display_name: Optional label; None uses the resolved directory basename.
+            allow_write: Whether CREATE may stage uploads; default false.
+        Raises:
+            ValueError: Resolved root is not a directory.
+            OSError: Root resolution fails.
+
+        No file handles or directories are created."""
         self.root = root.expanduser().resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("root must be a directory")
@@ -163,6 +228,10 @@ class FileService:
         self.last_response: bytes | None = None
 
     def close(self) -> None:
+        """Close all owned streams, unlink pending uploads and clear handles.
+
+        Returns None. Close/unlink OSError propagates and can leave later handles
+        unprocessed; the request replay cache is retained."""
         for opened in self.handles.values():
             opened.stream.close()
             if opened.temp_path is not None:
@@ -170,6 +239,10 @@ class FileService:
         self.handles.clear()
 
     def _new_handle(self) -> int:
+        """Return the lowest unused handle in 1..8 without reserving it.
+
+        Raises RequestError(NO_HANDLES) when the table is full; the caller inserts
+        the stream only after its open operation succeeds."""
         handle = next((number for number in range(1, 9)
                        if number not in self.handles), None)
         if handle is None:
@@ -177,6 +250,18 @@ class FileService:
         return handle
 
     def _path(self, encoded: bytes) -> Path:
+        """Resolve encoded virtual path beneath root, allowing a missing final path.
+
+        Args:
+            encoded: Absolute UTF-8 virtual path,1..191 bytes including leading slash.
+        Returns:
+            Path: Resolved host path, including root for slash-only input.
+        Raises:
+            RequestError: BAD_REQUEST for malformed encoding/path; DENIED for escape.
+            OSError: Host path resolution fails.
+
+        Symlinks are resolved before the containment check; subsequent filesystem
+        operations are separate and do not lock the resolved path."""
         if not encoded or len(encoded) > MAX_PATH or encoded[:1] != b"/":
             raise RequestError(BAD_REQUEST, "bad path")
         try:
@@ -193,6 +278,16 @@ class FileService:
 
     @staticmethod
     def _take_path(payload: bytes, offset: int = 0) -> tuple[bytes, int]:
+        """Return (path_bytes, next_offset) from a length-prefixed payload path.
+
+        Args:
+            payload: Borrowed request bytes; trailing fields are permitted.
+            offset: Nonnegative caller-supplied length index, default 0; negative
+            indices are not explicitly rejected.
+        Raises:
+            RequestError: BAD_REQUEST for absent, zero, over 191 or truncated length.
+
+        The bytes are not decoded or checked for root containment here."""
         if offset >= len(payload):
             raise RequestError(BAD_REQUEST, "missing path")
         length = payload[offset]
@@ -202,6 +297,10 @@ class FileService:
         return payload[offset:offset + length], offset + length
 
     def _hello(self, payload: bytes) -> bytes:
+        """Return little-endian maximum payload, label and write-capability bytes.
+
+        Raises RequestError(BAD_REQUEST) unless payload is empty; reads service
+        configuration without modifying it."""
         if payload:
             raise RequestError(BAD_REQUEST, "HELLO takes no payload")
         capabilities = CAP_WRITE if self.allow_write else 0
@@ -209,6 +308,28 @@ class FileService:
                 self.display_name + bytes((capabilities,)))
 
     def _list(self, payload: bytes) -> bytes:
+        """Return a bounded, cursor-based directory page from a LIST payload.
+
+        Args:
+            payload: Length-prefixed path followed by little-endian u32 cursor and
+                requested record count 1..32.
+        Returns:
+            bytes: u32 next cursor (0 at end), u8 count, then type/u32 size/u8 name
+                length/name records, never exceeding MAX_PAYLOAD.
+        Raises:
+            RequestError: Malformed request/cursor, missing/non-directory path,
+                sandbox escape, denied access or scandir failure.
+            OSError: Path checks outside the scandir handler can propagate.
+        Side effects:
+            Reads directory metadata; creates no files and retains no iterator.
+        Algorithm:
+            Validate the request and directory before enumeration. Collect only
+            encodable, root-contained entries; skip per-entry resolution/stat errors.
+            Sort directories first and then casefolded names before applying cursor.
+            Pack whole records until count or byte limit, then publish next cursor.
+            Cursors index this fresh listing; concurrent filesystem changes can alter
+            subsequent pages. The scandir context closes on failure."""
+        # Phase 1: Validate request shape and resolve the sandbox directory.
         encoded, offset = self._take_path(payload)
         if len(payload) != offset + 5:
             raise RequestError(BAD_REQUEST, "bad LIST payload")
@@ -220,6 +341,7 @@ class FileService:
             raise RequestError(NOT_FOUND, "directory not found")
         if not directory.is_dir():
             raise RequestError(NOT_DIRECTORY, "not a directory")
+        # Phase 2: Snapshot admissible entries; per-entry failures are skipped.
         try:
             entries = []
             with os.scandir(directory) as iterator:
@@ -242,6 +364,7 @@ class FileService:
             raise RequestError(DENIED, "directory access denied") from error
         except OSError as error:
             raise RequestError(IO_ERROR, str(error)) from error
+        # Phase 3: Page the sorted snapshot without splitting an entry record.
         if cursor > len(entries):
             raise RequestError(BAD_REQUEST, "LIST cursor out of range")
         packed = bytearray(b"\0\0\0\0\0")
@@ -256,12 +379,23 @@ class FileService:
             packed.extend(record)
             index += 1
             count += 1
+        # Phase 4: Publish continuation and count after complete records only.
         next_cursor = index if index < len(entries) else 0
         struct.pack_into("<I", packed, 0, next_cursor)
         packed[4] = count
         return bytes(packed)
 
     def _open(self, payload: bytes) -> bytes:
+        """Open a sandboxed regular file for reading and return handle/u32 size bytes.
+
+        Args:
+            payload: Exactly one length-prefixed path.
+        Raises:
+            RequestError: Bad path/length, missing/non-file path, full handle table,
+                denied access or open/stat error.
+
+        On success the table owns the stream; size is clamped toFFFFFFFFh. A stat
+        failure after open does not explicitly close the unregistered stream."""
         encoded, offset = self._take_path(payload)
         if offset != len(payload):
             raise RequestError(BAD_REQUEST, "bad OPEN payload")
@@ -282,6 +416,12 @@ class FileService:
         return bytes((handle,)) + struct.pack("<I", size)
 
     def _read(self, payload: bytes) -> bytes:
+        """Read a file slice and return little-endian offset/u16 count followed by data.
+
+        payload is handle/u32 offset/u16 wanted, exactly 7 bytes; wanted is 1..762.
+        Raises RequestError for malformed payload, count, non-read handle or I/O
+        failure. Seeks the owned stream, changing its position; short reads and EOF
+        are successful responses. The handle remains open."""
         if len(payload) != 7:
             raise RequestError(BAD_REQUEST, "bad READ payload")
         handle = payload[0]
@@ -299,6 +439,10 @@ class FileService:
         return struct.pack("<IH", offset, len(data)) + data
 
     def _close(self, payload: bytes) -> bytes:
+        """Remove a one-byte handle, closing its stream and unlinking any upload.
+
+        Return empty bytes even for an unknown handle. Raise RequestError on wrong
+        payload length; close/unlink OSError propagates after removal from the table."""
         if len(payload) != 1:
             raise RequestError(BAD_REQUEST, "bad CLOSE payload")
         opened = self.handles.pop(payload[0], None)
@@ -309,6 +453,13 @@ class FileService:
         return b""
 
     def _create(self, payload: bytes) -> bytes:
+        """Stage an upload beside its destination and return its allocated handle byte.
+
+        payload is exactly one length-prefixed sandbox path. Requires allow_write,
+        an existing directory parent and a missing or regular-file destination.
+        Raises RequestError for protocol/path/table errors or translated temporary
+        file creation failures. The table owns the w+b temporary stream and path;
+        no destination is replaced until COMMIT. Path-check OSError can propagate."""
         if not self.allow_write:
             raise RequestError(DENIED, "host writes disabled; restart with --write")
         encoded, offset = self._take_path(payload)
@@ -337,6 +488,12 @@ class FileService:
         return bytes((handle,))
 
     def _write(self, payload: bytes) -> bytes:
+        """Append one sequential WRITE chunk and acknowledge its offset/count.
+
+        payload is handle/u32 offset/u16 count/data; count is 1..761 and must match
+        data length. Raises RequestError for bad shape/count/handle/offset or failed
+        write. position advances only after a full write; a short write can leave
+        partial temporary-file bytes while position remains unchanged. No flush."""
         if len(payload) < 7:
             raise RequestError(BAD_REQUEST, "bad WRITE payload")
         handle = payload[0]
@@ -358,6 +515,13 @@ class FileService:
         return struct.pack("<IH", offset, written)
 
     def _commit(self, payload: bytes) -> bytes:
+        """Flush, fsync, close and replace an upload destination; return empty bytes.
+
+        payload is one writable handle byte. Invalid handles raise BAD_HANDLE and
+        existing unsuitable handles are restored. A valid upload is removed before
+        I/O. PermissionError/OSError trigger close/unlink then DENIED/IO_ERROR;
+        cleanup errors can propagate. Successful os.replace publishes the file;
+        there is no directory fsync or rollback after replacement."""
         if len(payload) != 1:
             raise RequestError(BAD_REQUEST, "bad COMMIT payload")
         opened = self.handles.pop(payload[0], None)
@@ -382,6 +546,10 @@ class FileService:
         return b""
 
     def _abort(self, payload: bytes) -> bytes:
+        """Remove the payload's one-byte handle, close it and discard any upload.
+
+        Return empty bytes for unknown handles. Wrong length raises BAD_REQUEST;
+        close/unlink failures propagate after the handle is removed."""
         if len(payload) != 1:
             raise RequestError(BAD_REQUEST, "bad ABORT payload")
         opened = self.handles.pop(payload[0], None)
@@ -392,6 +560,12 @@ class FileService:
         return b""
 
     def dispatch(self, request: Frame) -> Frame:
+        """Execute request and return a matching successful response Frame.
+
+        request must have REQUEST kind and zero status/flags; invalid fields raise
+        BAD_REQUEST, unknown command UNSUPPORTED, and PING over 32 bytes TOO_LARGE.
+        Operations may mutate handles/files and raise RequestError or host errors;
+        this method does not translate failures or cache responses."""
         if request.kind != REQUEST or request.status != 0 or request.flags != 0:
             raise RequestError(BAD_REQUEST, "bad request header")
         operations = {
@@ -414,6 +588,13 @@ class FileService:
         return Frame(RESPONSE, request.command, request.sequence, OK, 0, payload)
 
     def process(self, decoded_request: bytes) -> bytes:
+        """Return packed response bytes, replaying an identical last raw request.
+
+        decoded_request excludes COBS framing. Invalid frame ValueError propagates;
+        dispatch RequestError becomes a response with a UTF-8 message truncated
+        to 96 bytes. Other host errors propagate. Cache updates only after packing
+        succeeds, preventing immediately repeated successful uploads from reapplying
+        the operation; it is a single-entry byte-equality cache, not sequence history."""
         if decoded_request == self.last_request and self.last_response is not None:
             return self.last_response
         try:
@@ -433,13 +614,17 @@ class FileService:
 
 
 def write_paced(writer: BinaryIO, data: bytes, pace_seconds: float) -> None:
-    """Write target-bound bytes, optionally one at a time with a pause.
+    """Write data to borrowed writer, flush, and optionally pause per byte.
 
-    With RTS/CTS flow control the target holds the line itself (it raises
-    RTS only while it waits for a response), so no pacing is needed.  An
-    adapter without flow control needs a pause after each byte: the Z80
-    SIO's receive FIFO holds three bytes.
-    """
+    Args:
+        writer: Binary writable stream, retained by caller.
+        data: Borrowed target-bound bytes.
+        pace_seconds: Delay after each byte if positive; otherwise one bulk write.
+    Returns:
+        None.
+    Side effects:
+        Writes/flushes and sleeps; write counts are ignored and stream errors
+        propagate. RTS/CTS users normally pass 0 and let hardware pace traffic."""
     if pace_seconds <= 0:
         writer.write(data)
         writer.flush()
@@ -452,6 +637,21 @@ def write_paced(writer: BinaryIO, data: bytes, pace_seconds: float) -> None:
 
 def serve_stream(reader: BinaryIO, writer: BinaryIO, service: FileService,
                  pace_seconds: float = 0.0, trace: bool = False) -> None:
+    """Serve zero-delimited COBS requests until borrowed reader reaches EOF.
+
+    Args:
+        reader: Binary input stream read one byte at a time.
+        writer: Binary response stream, flushed by write_paced.
+        service: Mutable request engine; caller retains cleanup ownership.
+        pace_seconds: Per-response-byte delay, default 0.
+        trace: Whether valid RX/TX summaries go to stderr, default false.
+    Returns:
+        None at EOF; an incomplete trailing record is discarded.
+    Side effects:
+        Reads/writes streams and services host files. ValueError drops a frame
+        with stderr diagnostics; other exceptions propagate. Encoded overflow
+        clears the buffer and drops byte 901, then immediately collects subsequent
+        bytes without waiting for a delimiter. No stream or service is closed here."""
     encoded = bytearray()
     while True:
         chunk = reader.read(1)
@@ -486,6 +686,15 @@ def serve_stream(reader: BinaryIO, writer: BinaryIO, service: FileService,
 
 
 def main() -> int:
+    """Run the host service from command-line options and return 0 on completion.
+
+    Argparse rejects invalid transport selection or negative pacing with exit 2.
+    Stdio mode borrows binary standard streams; serial mode requires pyserial
+    and owns the serial context. Root setup errors propagate. Service handles
+    are closed in finally; interruption returns 0 only if cleanup succeeds.
+    A close failure can replace the return or original error. Serial mode writes link status
+    to stderr and may block awaiting target flow control. --write enables
+    staged uploads; --trace logs protocol traffic."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path,
                         help="host directory exported as virtual /")

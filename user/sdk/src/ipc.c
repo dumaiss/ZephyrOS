@@ -1,29 +1,68 @@
-/* KonaOS libkos: object and namespace client wrappers.
- *
- * Owns the low-window argument blocks every object syscall marshals
- * through (bind, unbind, ns_enum, chdir, getcwd; the call block is the
- * stage-3 one, unchanged) and the one raw gate stub.  There is no lookup
- * and no cache: a program names the object it wants with its namespace
- * path, and endpoint numbers never reach it.
+/**
+ * ipc.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
 #include "kos_internal.h"
 
-/* The syscall argument blocks live in the fixed _KOS_SDK_DATA area
- * (runtime.asm and nsgate.asm).  They are declared here with their ABI
- * types so the C marshalling stays checked, while the explicitly linked
- * objects own every gate-visible byte and place it before executable
- * code. */
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_ipc_call_req kos_ipc_raw_req;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_ipc_call_args kos_ipc_call_block;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_bind_args kos_bind_block;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_unbind_args kos_unbind_block;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_ns_enum_args kos_ns_enum_block;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_chdir_args kos_chdir_block;
+/**
+ * SDK runtime/nsgate-owned low0100h..1FFFh singleton marshaling storage. C
+ * wrappers stage request and read reply around raw gate; foreground use is
+ * serialized. Event trampoline temporarily saves this section only; pointers
+ * inside borrow caller storage.
+ */
 extern struct kos_getcwd_args kos_getcwd_block;
 
+/**
+ * Stage syscall number/block in shared raw request, clear error then invoke
+ * raw gate. Return signed primary result or negative carried errno; inspect
+ * raw_req.error to distinguish structural rejection from carry-clear negative
+ * provider status. Serialized wrapper use required.
+ */
 int kos_ipc_raw(unsigned char number, void *block)
 {
 	kos_ipc_raw_req.number = number;
@@ -32,8 +71,10 @@ int kos_ipc_raw(unsigned char number, void *block)
 	return kos_ipc_raw_call(&kos_ipc_raw_req);
 }
 
-/* NUL-terminated length in 1..(KOS_PATH_MAX-1), or 0xFFFF for a
- * null/empty/over-long path (the rule every path wrapper applies). */
+/**
+ * Measure a borrowed readable NUL-terminated path of1..127 bytes. Return FFFFh
+ * for NULL, empty or overlong path; no normalization or allocation.
+ */
 static unsigned int src_path_len(const char *path)
 {
 	unsigned int n = 0;
@@ -53,6 +94,11 @@ static unsigned int src_path_len(const char *path)
 	return n;
 }
 
+/**
+ *  Validate borrowed path1..127, stage shared BIND block and return handle or
+ * negative error.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int bind(const char *path, unsigned int flags, unsigned char *type)
 {
 	unsigned int length = src_path_len(path);
@@ -76,6 +122,11 @@ int bind(const char *path, unsigned int flags, unsigned char *type)
 	return result;
 }
 
+/**
+ *  Stage8-bit handle in shared low-data block and return raw carried error
+ * or0.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int unbind(unsigned char handle)
 {
 	int result;
@@ -88,6 +139,10 @@ int unbind(unsigned char handle)
 	return 0;
 }
 
+/**
+ *  Require nonnull cookie/out, max_entries>0 and valid path.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int list(const char *path, unsigned int *cookie,
 		struct kos_ns_entry *out, unsigned int max_entries)
 {
@@ -114,6 +169,11 @@ int list(const char *path, unsigned int *cookie,
 	return (int)kos_ns_enum_block.count;
 }
 
+/**
+ *  Validate path1..127, invoke shared CHDIR block and return0 or negative
+ * carried errno.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int chdir(const char *path)
 {
 	unsigned int length = src_path_len(path);
@@ -131,6 +191,11 @@ int chdir(const char *path)
 	return 0;
 }
 
+/**
+ *  Require writable nonnull buffer with length>0; return copied canonical CWD
+ * length excluding NUL or negative syscall result.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int getcwd(char *buffer, unsigned int length)
 {
 	int result;
@@ -147,6 +212,11 @@ int getcwd(char *buffer, unsigned int length)
 	return result;
 }
 
+/**
+ *  Require nonnull request; marshal frame and optional caller buffer into
+ * global44-byte block.
+ * @see user/sdk/include/kos/ipc.h for caller contract.
+ */
 int call(unsigned char handle, struct kos_ipc_request *req)
 {
 	int result;
@@ -170,8 +240,6 @@ int call(unsigned char handle, struct kos_ipc_request *req)
 		return result;
 	}
 	req->frame = kos_ipc_call_block.frame;
-	/* The primary result and the reply status carry the same value;
-	 * the primary result also reports an early kernel refusal, which
-	 * never reaches the frame. */
+
 	return result;
 }

@@ -1,7 +1,7 @@
 /* KonaOS ROMFS read-only recovery filesystem.
  *
  * ROMFS v1 is the tiny, allocation-free boot/recovery store placed in the
- * platform's recovery ROM pages (platform/zephyr80/private/memory.h).  The image
+ * platform's recovery ROM pages (platform/zephyr80mk2/private/memory.h).  The image
  * is built by tools/romfspack.py from the store manifest
  * tools/systemgen.py generates for the image's system file
  * (systems/<name>.json); the kernel reader here only looks up and reads
@@ -15,10 +15,9 @@
  *                    logical_offset:u32, size:u32, flags:u16, reserved:u16=0
  *   payloads         packed in manifest order without alignment gaps
  *
- * `logical_offset` is measured across the concatenated 0000h-BFFFh windows
- * of the configured recovery pages.  Reads stage bounded chunks through
- * the common ROM-access primitive (rom_access_copy); no ROM byte is ever
- * mapped into the bank-7 address space.
+ * `logical_offset` spans the configured 8 KiB recovery ROM pages. Reads
+ * resolve those pages through DAT copy windows while fixed nucleus code
+ * and stacks remain visible.
  *
  * The API is deliberately small and is not the native filesystem ABI.
  * There is exactly one lookup (`romfs_lookup_ci`, ASCII case-folded) and
@@ -47,43 +46,65 @@
 #define ROMFS_FLAG_EXE  2u
 #define ROMFS_FLAG_DATA 3u
 
-/* Bounded common staging buffer used by the ROM-access primitive.  The
- * size is a platform memory reservation (memory.h/.inc) shared with
- * kernel/romfs/rom_access.asm; the host tests and mapcheck enforce the
- * pairing. */
+/* Bounded nucleus staging filled through the DAT source copy window.
+ * Its size is the platform reservation KOS_ROMFS_STAGING_SIZE. */
 #define ROMFS_STAGING_SIZE KOS_ROMFS_STAGING_SIZE
 
-/* Immutable metadata identifying one ROMFS entry. */
+/**
+ * Immutable validated entry metadata {logical ROM offset,size,flags}; caller
+ * owns copied record, recovery ROM owns bytes. It is not an open handle and
+ * has no close lifetime; reads borrow singleton staging/windows. Native SDCC
+ * layout is packed without inserted field padding; multibyte fields are
+ * little-endian. Size/offset assertions pin the layout where present. This
+ * record owns no allocation.
+ */
 typedef struct romfs_file {
 	uint32_t offset; /* logical offset of the payload        */
 	uint32_t size;   /* payload bytes (32-bit bounded)       */
 	uint16_t flags;  /* ROMFS_FLAG_*                         */
 } romfs_file_t;
 
-/* Validate the complete ROMFS header and directory, then publish the
- * filesystem.  Returns 0 or a negative error (the image is rejected as a
- * whole; a partially valid image is never published). */
+/**
+ * Validate ROMFS metadata and publish ready state only after full directory
+ * checks. Return0 or negative native error; shared staging/window state
+ * requires serialized nucleus use. No dynamic ownership acquired by caller.
+ */
 int romfs_init(void);
 
-/* The one ROMFS lookup: resolve a native name with ASCII case-folded
- * comparison (architecture sections 4.10 and 4.6).  It serves the VFS
- * ROMFS provider, the EXE launcher and the module resource imports; there
- * is no case-sensitive variant beside it.  Returns 0 on success, or
- * -KOS_ENOENT / a negative error. */
+/**
+ * Require valid name/output, ready ROMFS and ASCII case-folded lookup; return0
+ * copying immutable entry metadata or negative native error/ENOENT. No file
+ * handle allocation; output can be partially affected by underlying reader
+ * failure.
+ */
 int romfs_lookup_ci(const char *name, romfs_file_t *out);
 
-/* Bounded read from `offset` (file-relative) into `dst`.  Returns the
- * number of bytes copied (0 at EOF when offset == size and length == 0),
- * or a negative error.  Requests that leave the file are rejected; reads
- * across the 48-KiB recovery-page windows are staged internally. */
+/**
+ * Read a validated file-relative bounded extent; reject out-of-range instead
+ * of clamping. Return length or negative native error; zero length at exact
+ * end accepted. Page reader resolves dst_map (NULL for nucleus) per
+ * logical8KiB page. Serialized copy windows/staging may remain remapped; late
+ * error can leave partial output.
+ */
 int romfs_read(const romfs_file_t *file, uint32_t offset, void *dst,
 	       uint16_t length);
 
-/* --- provider support ---------------------------------------------------
- * Indexed access to the validated directory.  It exists for the VFS ROMFS
- * provider's `readdir`, which is the only consumer that needs to enumerate;
- * ROMFS-boot builds only.  Returns 0, or -KOS_ENOENT past the end of the
- * directory (which the provider reports as end-of-stream). */
+/**
+ * Read a validated file-relative bounded extent; reject out-of-range instead
+ * of clamping. Return length or negative native error; zero length at exact
+ * end accepted. Page reader resolves dst_map (NULL for nucleus) per
+ * logical8KiB page. Serialized copy windows/staging may remain remapped; late
+ * error can leave partial output.
+ */
+int romfs_read_pages(const romfs_file_t *file, uint32_t offset,
+		     const uint8_t *dst_map, uint16_t dst, uint16_t length);
+
+/**
+ * Require ready ROMFS/nonnull out else ENOENT; return ENOENT past directory or
+ * reader error. Copy metadata and optionally a silently truncated NUL name
+ * when buffer/size permit. Caller owns output; partial outputs on late read
+ * failure are not rolled back.
+ */
 int romfs_entry_at(uint16_t index, romfs_file_t *out, char *name,
 		   uint16_t name_size);
 
@@ -96,29 +117,31 @@ int romfs_entry_at(uint16_t index, romfs_file_t *out, char *name,
  * complete ROMFS image at init, so a lookup can never be driven by
  * unvalidated metadata. */
 
-/* Size lookup by name.  Returns 0 and stores the 16-bit size, or a
- * negative error (-KOS_EINVAL invalid/not DATA, -KOS_ENOENT missing,
- * -KOS_ENOSPC size > 0xFFFF, -KOS_EINVAL before romfs_init()). */
+/**
+ * Lookup DATA-only named resource and write required nonnull size output on
+ * success; reject >65535 with ENOSPC, wrong kind/invalid with EINVAL, missing
+ * with ENOENT. Borrowed metadata/staging only; no handle.
+ */
 int romfs_resource_size(const char *name, uint16_t *out_size);
 
-/* Bounded read by name: `offset + length` may not leave the resource.
- * Returns the number of bytes copied, or a negative error (-KOS_EINVAL
- * invalid/not DATA/out of bounds, -KOS_ENOENT missing). */
+/**
+ * Lookup DATA-only resource and copy bounded requested extent; return count or
+ * negative error. Reject nonDATA/outside range; caller supplies writable
+ * target-addressable dst. Serialized shared staging and partial-output failure
+ * rules match romfs_read.
+ */
 int romfs_resource_read(const char *name, uint16_t offset, void *dst,
 			uint16_t length);
 
-/* --- internal ROM-access ABI -------------------------------------------
- * kernel/romfs/rom_access.asm owns the mapping transition: it validates
- * the request, locks interrupts, saves the exact latch/IFF state, enters
- * the mode-00 ROM window through the fixed mirrored stub, copies through
- * the common staging buffer (SRAM bank 0), and restores everything
- * exactly.  It is common-resident, stackless inside the ROM window, and
- * non-reentrant.
+/**
+ * Five-byte internal request for recovery ROM page,in-page offset,positive
+ * length<=staging reservation. Caller owns record; copy fills singleton
+ * staging and can leave DAT window changed. Native SDCC layout is packed
+ * without inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
  */
-
 struct rom_access_req {
 	uint8_t page;    /* recovery ROM page (KOS_ROMFS_FIRST_PAGE..) */
-	uint16_t offset; /* byte offset within the 0000h-BFFFh window  */
+	uint16_t offset; /* byte offset within an 8 KiB ROM page  */
 	uint16_t length; /* bytes to stage, 1..ROMFS_STAGING_SIZE      */
 };
 
@@ -133,10 +156,19 @@ _Static_assert(__builtin_offsetof(struct rom_access_req, length) == 3,
 	       "rom_access_req length field");
 #endif
 
-/* Returns 0 or a positive KOS_E* error code (0 = staged OK). */
+/**
+ * Require nonnull recovery-page request, in-page nonzero length<=staging
+ * capacity; validate before copying to singleton staging via DAT window.
+ * Return0 or POSITIVE native errno, not signed byte count. Caller serializes
+ * staging lifetime; copy helper leaves its window mapping changed.
+ */
 uint8_t rom_access_copy(const struct rom_access_req *req);
 
-/* Bounded common staging buffer filled by rom_access_copy(). */
+/**
+ * Nucleus-owned platform-sized singleton staging, filled by rom_access_copy.
+ * Consumers borrow only until next ROM access; DAT windows/staging require
+ * serialized use.
+ */
 extern uint8_t rom_access_staging[];
 
 #endif /* KONAOS_ROMFS_H */

@@ -1,14 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: a game controller's latch byte, read directly.
-;
-; uint8_t joy_read(int joy);  HL = the handle, A = the byte
-;   joy_open stored the pad's port at joy_port[handle] (joy.c); this is
-;   one IN from it, with no call into the driver, because a game reads
-;   its pads every frame.  The handle's low four bits index the table,
-;   and a slot joy_open did not fill (port 0) reads JOY_IDLE, so a stray
-;   handle never reads another device's port.  Its own archive member: a
-;   program that reads only through joy_read_call never links it.
-; -----------------------------------------------------------------------------
+; joy_read.asm: native SDK entry contracts and ordered implementation below.
 
 	.module joy_read
 	.globl _joy_read
@@ -18,6 +8,29 @@ JOY_IDLE = 0x7F
 
 	.area _CODE
 
+; ----------------------------------------------------------------------
+; Routine: _joy_read
+; Purpose:
+;   Read cached JOY port selected by actual handle low nibble.
+; Entry:
+;   HL=actual live joy_open handle; singleton cache valid.
+; Exit:
+;   A=raw pad byte, or7Fh for cached port0.
+; Clobbers:
+;   AF, C, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Indexes ONLY low4bits: unrelated integers can alias live cache. BC high
+;   byte survives; no syscall, mapping or IRQ change.
+; ----------------------------------------------------------------------
 _joy_read::
 	ld	a,l
 	and	#0x0F

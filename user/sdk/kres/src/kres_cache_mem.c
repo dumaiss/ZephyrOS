@@ -15,14 +15,27 @@
 
 #define MEM_STORES 2u
 
+/**
+ * Private host heap-store owner. data NULL marks free, capacity counts
+ * entries in whole-record multiples and ctx keys identity; release frees
+ * the allocation.
+ */
 struct mem_store {
 	void *ctx;
 	uint8_t *data;
 	uint32_t capacity; /* entries, a multiple of eight */
 };
 
+/**
+ * Two host heap catalog stores keyed by stable context pointers;
+ * mem_release owns allocation teardown.
+ */
 static struct mem_store stores[MEM_STORES];
 
+/**
+ * Find one of two host heap stores by stable context identity, or NULL when
+ * absent.
+ */
 static struct mem_store *store_of(void *ctx)
 {
 	unsigned int i;
@@ -35,7 +48,11 @@ static struct mem_store *store_of(void *ctx)
 	return (struct mem_store *)0;
 }
 
-/* Room for `entries`, rounded up to whole records. */
+/**
+ * Double heap capacity until complete requested entries fit, realloc and
+ * zero the added capacity. ENOSPC leaves the old allocation intact; caller
+ * bounds size_t multiplication and doubling arithmetic.
+ */
 static int reserve(struct mem_store *s, uint32_t entries)
 {
 	uint32_t capacity = s->capacity != 0u ? s->capacity : 8u;
@@ -59,6 +76,17 @@ static int reserve(struct mem_store *s, uint32_t entries)
 	return 0;
 }
 
+/**
+ * Find/reuse a host store, reserve catalog records plus a spare entry and
+ * read the catalog. A read/seek refusal retains the allocated store and any
+ * partially read data for release by its owner.
+ *
+ * Implementation walkthrough:
+ * 1. Find a free host store only when the context has none.
+ * 2. Associate storage and reserve capacity before reading.
+ * 3. Read complete catalog records; retain allocation for owner release on
+ * failure.
+ */
 static int mem_load(void *ctx, uint16_t start, uint16_t count)
 {
 	struct mem_store *s = store_of(ctx);
@@ -66,6 +94,7 @@ static int mem_load(void *ctx, uint16_t start, uint16_t count)
 	uint16_t i;
 	int result;
 
+	/* Phase 1 — Find a free host store only when the context has none. */
 	if (s == (struct mem_store *)0) {
 		for (i = 0u; i < MEM_STORES; ++i) {
 			if (stores[i].data == (uint8_t *)0) {
@@ -78,6 +107,7 @@ static int mem_load(void *ctx, uint16_t start, uint16_t count)
 		}
 		s->capacity = 0u;
 	}
+	/* Phase 2 — Associate storage and reserve capacity before reading. */
 	s->ctx = ctx;
 	result = reserve(s, (uint32_t)fill * KRES_ENTRIES_PER_RECORD + 1u);
 	if (result < 0) {
@@ -86,6 +116,7 @@ static int mem_load(void *ctx, uint16_t start, uint16_t count)
 	if (fill == 0u) {
 		return 0;
 	}
+	/* Phase 3 — Read complete catalog records; retain allocation for owner release on failure. */
 	result = kres_io->seek(ctx, kres_record_offset(start));
 	if (result < 0) {
 		return result;
@@ -97,6 +128,11 @@ static int mem_load(void *ctx, uint16_t start, uint16_t count)
 	return 0;
 }
 
+/**
+ * Require a context store and index below allocated capacity, then copy one
+ * 64-byte entry. The caller supplies valid entry storage; live-count
+ * validation belongs to the core.
+ */
 static int mem_entry(void *ctx, uint16_t index, uint8_t *out)
 {
 	struct mem_store *s = store_of(ctx);
@@ -109,6 +145,11 @@ static int mem_entry(void *ctx, uint16_t index, uint8_t *out)
 	return 0;
 }
 
+/**
+ * Require a context store and index below allocated capacity, then copy one
+ * 64-byte entry. The caller supplies valid entry storage; live-count
+ * validation belongs to the core.
+ */
 static int mem_put(void *ctx, uint16_t index, const uint8_t *entry)
 {
 	struct mem_store *s = store_of(ctx);
@@ -121,6 +162,11 @@ static int mem_put(void *ctx, uint16_t index, const uint8_t *entry)
 	return 0;
 }
 
+/**
+ * Grow for one more entry and memmove the suffix upwards. Caller supplies
+ * count within the existing live array; a successful growth precedes the
+ * overlapping move.
+ */
 static int mem_insert(void *ctx, uint16_t index, uint16_t count)
 {
 	struct mem_store *s = store_of(ctx);
@@ -139,6 +185,11 @@ static int mem_insert(void *ctx, uint16_t index, uint16_t count)
 	return 0;
 }
 
+/**
+ * Validate index/count against capacity and memmove the suffix down one
+ * slot. Capacity is retained; the final duplicate slot is outside the live
+ * count.
+ */
 static int mem_remove(void *ctx, uint16_t index, uint16_t count)
 {
 	struct mem_store *s = store_of(ctx);
@@ -153,6 +204,11 @@ static int mem_remove(void *ctx, uint16_t index, uint16_t count)
 	return 0;
 }
 
+/**
+ * Validate capacity, zero unused entries in the last record, seek and write
+ * complete records. Earlier bytes remain on failure; the zero padding also
+ * changes the in-memory unused tail.
+ */
 static int mem_store_out(void *ctx, uint16_t start, uint16_t count)
 {
 	struct mem_store *s = store_of(ctx);
@@ -175,6 +231,10 @@ static int mem_store_out(void *ctx, uint16_t start, uint16_t count)
 	return result < 0 ? result : 0;
 }
 
+/**
+ * Free the matching heap store and clear data/context/capacity; a missing
+ * store succeeds.
+ */
 static int mem_release(void *ctx)
 {
 	struct mem_store *s = store_of(ctx);
@@ -188,6 +248,10 @@ static int mem_release(void *ctx)
 	return 0;
 }
 
+/**
+ * Immutable host heap catalog backend table; two stores own growable entry
+ * arrays.
+ */
 const struct kres_cache kres_cache_mem = {
 	mem_load,
 	mem_entry,

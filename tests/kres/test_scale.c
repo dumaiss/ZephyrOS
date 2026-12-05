@@ -22,8 +22,8 @@
 #include "kos/kres.h"
 
 #if defined(KRES_TEST_XMEM)
-#include "kos/kres_konaos.h"
 #include "kos.h"
+#include "kos/kres_konaos.h"
 #define STORE kres_cache_xmem
 #else
 #define STORE kres_cache_mem

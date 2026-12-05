@@ -167,12 +167,66 @@ gfx_batch_queue:
 ; ---------------------------------------------------------------------------
 ; The results.
 ; ---------------------------------------------------------------------------
+; Routine: gfx_ret_zero
+; Purpose:
+;   Return signed DE=0 through the current caller return frame.
+; Entry:
+;   Tail entry with a valid caller return address.
+; Exit:
+;   DE is the named zero/negative result; all other registers and flags
+; retain entry values.
+; Clobbers:
+;   DE. Alternate registers are untouched by this assembly path. IX/IY have
+; no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET consumes the caller return word; no local pushes.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_ret_zero::
 	ld	de,#0
 	ret
+; Routine: gfx_ret_einval
+; Purpose:
+;   Return DE=-KOS_EINVAL through the current caller return frame.
+; Entry:
+;   Tail entry with a valid caller return address.
+; Exit:
+;   DE is the named zero/negative result; all other registers and flags
+; retain entry values.
+; Clobbers:
+;   DE. Alternate registers are untouched by this assembly path. IX/IY have
+; no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET consumes the caller return word; no local pushes.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_ret_einval::
 	ld	de,#0xFFFE		; -KOS_EINVAL
 	ret
+; Routine: gfx_ret_enotsup
+; Purpose:
+;   Return DE=-KOS_ENOTSUP through the current caller return frame.
+; Entry:
+;   Tail entry with a valid caller return address.
+; Exit:
+;   DE is the named zero/negative result; all other registers and flags
+; retain entry values.
+; Clobbers:
+;   DE. Alternate registers are untouched by this assembly path. IX/IY have
+; no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET consumes the caller return word; no local pushes.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_ret_enotsup::
 	ld	de,#0xFFF9		; -KOS_ENOTSUP
 	ret
@@ -182,6 +236,30 @@ gfx_ret_enotsup::
 ; HL and DE are a and b, the stack holds c, d and the colour/op word.
 ; Stores them in gfx_a_x/y/w/h/c/op and pops the stack arguments.
 ; ---------------------------------------------------------------------------
+; Routine: gfx_take_whco
+; Purpose:
+;   Capture HL/DE plus stack width/height/colour-op into shared shape
+; arguments. Temporarily pop helper and caller returns, consume three
+; argument words, then reconstruct both returns. A and IX are untouched
+; locally; caller supplies the exact SDCC stack layout.
+; Entry:
+;   HL/DE are the first two 16-bit arguments; stack holds helper return,
+; caller return, width,height,colour/op.
+; Exit:
+;   Shared gfx_a fields capture all arguments; A/IX/IY and alternate
+; registers are untouched.
+; Clobbers:
+;   BC, DE, HL; flags unchanged. Alternate registers are untouched by this
+; assembly path. IX/IY have no local assignments; any C callee follows its
+; compiler ABI.
+; Stack:
+;   Pop helper/caller returns and three argument words, then push
+; caller/helper returns for normal RET. No stack is selected.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_take_whco::
 	ld	(gfx_a_x),hl
 	ld	(gfx_a_y),de
@@ -202,6 +280,27 @@ gfx_take_whco::
 ; zero width, 2 outside (x >= width, or width > mode width - x).
 ; gfx_check_yh: HL = y, DE = height, the same against the 512-line space.
 ; ---------------------------------------------------------------------------
+; Routine: gfx_check_xw
+; Purpose:
+;   Check HL=x, DE=width against current draw width; return A = 0 valid,1
+; zero span,2 outside. Shares the span-check tail with gfx_check_yh; no
+; state changes.
+; Entry:
+;   HL=start, DE=length; draw width or 512-row bound supplies the limit.
+; Exit:
+;   A=0 valid,1 zero,2 outside; DE is restored on the nonzero common-tail
+; path.
+; Clobbers:
+;   AF, HL. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Nonzero length pushes DE once, shared span tail pops it; zero length
+; returns without a push.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_check_xw::
 	ld	a,d
 	or	e
@@ -211,6 +310,26 @@ gfx_check_xw::
 	ex	de,hl
 	ld	hl,(_gfx_draw_width)
 	jr	gfx_check_span
+; Routine: gfx_check_yh
+; Purpose:
+;   Check HL=y, DE=height against 512 rows; return A = 0 valid,1 zero span,2
+; outside. A pushed DE word is consumed in the common span tail.
+; Entry:
+;   HL=start, DE=length; draw width or 512-row bound supplies the limit.
+; Exit:
+;   A=0 valid,1 zero,2 outside; DE is restored on the nonzero common-tail
+; path.
+; Clobbers:
+;   AF, HL. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Nonzero length pushes DE once, shared span tail pops it; zero length
+; returns without a push.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_check_yh::
 	ld	a,d
 	or	e
@@ -240,6 +359,25 @@ gfx_check_bad:
 ; or a colour above 15 in the 16-colour mode -KOS_EINVAL.  Returns with
 ; carry clear when the call may go on; with carry set DE holds the result.
 ; ---------------------------------------------------------------------------
+; Routine: gfx_shape_op
+; Purpose:
+;   Validate shared colour/op/mode/readiness. Carry clear admits the shape;
+; carry set returns DE=EINVAL/ENOTSUP. It does not validate coordinates.
+; Entry:
+;   gfx_a_op/gfx_a_c and draw readiness/mode describe the requested shape.
+; Exit:
+;   Carry clear admits; carry set has DE=-EINVAL or-ENOTSUP. Other flags are
+; scratch.
+; Clobbers:
+;   AF, DE. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET on the live caller frame; no local pushes.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_shape_op::
 	ld	a,(gfx_a_op)
 	cp	#2
@@ -276,6 +414,24 @@ gfx_shape_enotsup:
 	ret
 
 ; gfx_op_nibble: A = the VDP logical-op nibble of gfx_a_op (IMP 0, EOR 3).
+; Routine: gfx_op_nibble
+; Purpose:
+;   Return A=0 for COPY or 3 for the caller-validated XOR selector in shared
+; arguments.
+; Entry:
+;   gfx_a_op is caller-validated COPY/XOR.
+; Exit:
+;   A=0 COPY,3 XOR; flags reflect local test.
+; Clobbers:
+;   AF. Alternate registers are untouched by this assembly path. IX/IY have
+; no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_op_nibble::
 	ld	a,(gfx_a_op)
 	or	a
@@ -289,6 +445,26 @@ gfx_op_nibble::
 
 ; gfx_wait_ce: wait until S#2.CE clears (status register 2 is selected).
 ; Leaves C = the command port.  Clobbers A.
+; Routine: gfx_wait_ce
+; Purpose:
+;   Poll selected status 2 CE until clear, returning C=command port. AF/C
+; change; no timeout, local DI/EI or software-queue flush.
+; Entry:
+;   Exclusive VDP handle; status register 2 selected and mirrored command
+; port valid.
+; Exit:
+;   C=command port, A has the final status/test result; no timeout.
+; Clobbers:
+;   AF, C. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. IRQ/callback code must not change
+; selector/latches.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_wait_ce::
 	ld	a,(_gfx_v9958_port_cmd)
 	ld	c,a
@@ -310,10 +486,58 @@ gfx_wait_ce_loop:
 ;   EOR: one command, EOR index << 4 (A and the shares untouched).
 ; CLR and CMD are as the caller built them afterwards.  HMMV and the
 ; copies pass unchanged: their callers write whole palette bytes.
+; Routine: gfx_cmd_commit_short
+; Purpose:
+;   Commit the source-free block, translating YAE logical COPY/XOR into
+; share-preserving operations before raw queue/issue. Shared CLR/CMD are
+; restored after translation; failures have no rollback channel.
+; Entry:
+;   gfx_cmd_block R36..R46 contains a validated source-free command.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_cmd_commit_short::
 	ld	a,(_gfx_draw_mode)
 	cp	#GFX_MODE_YAE
 	jr	z,gfx_commit_yae
+; Routine: gfx_commit_short_raw
+; Purpose:
+;   Mark the block as an eleven-byte source-free record, queue it inside a
+; batch or issue it immediately. No validation occurs; caller owns all block
+; fields.
+; Entry:
+;   gfx_cmd_block R36..R46 contains an already encoded command.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_commit_short_raw:
 	ld	a,#4
 	ld	(gfx_cmd_block+15),a
@@ -322,6 +546,30 @@ gfx_commit_short_raw:
 	jp	nz,gfx_cmd_queue
 	ld	hl,#gfx_cmd_block+4
 	jr	gfx_issue_short
+; Routine: gfx_cmd_commit
+; Purpose:
+;   Mark the block as a full record and queue or issue it according to batch
+; depth. Caller provides validated geometry/command; queued fields are
+; copied into owned static storage.
+; Entry:
+;   gfx_cmd_block R32..R46 contains a validated source/destination command.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_cmd_commit::
 	xor	a
 	ld	(gfx_cmd_block+15),a
@@ -332,12 +580,42 @@ gfx_cmd_commit::
 ; gfx_issue_full: HL = a block's R#32 byte; gfx_issue_short: HL = its
 ; R#36 byte.  Wait for the engine, select R#17, stream the bytes; the
 ; last (R#46) starts the command.
+; Routine: gfx_issue_full
+; Purpose:
+;   HL points at 15 command bytes beginning R32. Wait for CE, select R17, DI
+; and stream source registers before the common eleven-byte tail. Final R46
+; starts the command; EI/RET always enables maskable interrupts instead of
+; restoring entry IFF.
+; Entry:
+;   HL=R32 start of 15-byte readable command sequence; ports valid,status 2
+; selected.
+; Exit:
+;   Command fields streamed with R46 last; HL advances, C=indirect port.
+; Clobbers:
+;   AF, BC, HL; DE/IX/IY/alternate registers untouched locally.
+; Stack:
+;   One engine-wait CALL frame, no local SP switch.
+; Interrupts:
+;   DI protects command stream; unconditional EI immediately precedes RET.
+; Entry IFF is not restored. Selection writes before DI also require caller
+; latch exclusion.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Wait before selecting the indirect register sequence.
+; 2. Mask IRQ during the contiguous command-byte stream; entry IFF is not
+; saved.
+; 3. Join the eleven-byte tail, which emits CMD last and unconditionally
+; EI/RET.
 gfx_issue_full:
+	; Phase 1 — Wait before selecting the indirect register sequence.
 	call	gfx_wait_ce
 	ld	a,#GFX_R17_CMD_BASE
 	out	(c),a
 	ld	a,#GFX_R17_SELECT
 	out	(c),a
+	; Phase 2 — Mask IRQ during the contiguous command-byte stream; entry IFF is not saved.
 	ld	a,(_gfx_v9958_port_indirect)
 	ld	c,a
 	di
@@ -345,13 +623,42 @@ gfx_issue_full:
 	outi
 	outi
 	outi
+	; Phase 3 — Join the eleven-byte tail, which emits CMD last and unconditionally EI/RET.
 	jr	gfx_issue_11
+; Routine: gfx_issue_short
+; Purpose:
+;   HL points at 11 command bytes beginning R36. Wait for CE, select R17, DI
+; and stream through R46, then EI/RET. The source span also contains
+; gfx_commit_yae and gfx_cmd_queue branch-entry implementations, each
+; separately annotated below.
+; Entry:
+;   HL=R36 start of 11-byte readable command sequence; ports valid,status 2
+; selected.
+; Exit:
+;   Command fields streamed with R46 last; HL advances, C=indirect port.
+; Clobbers:
+;   AF, BC, HL; DE/IX/IY/alternate registers untouched locally.
+; Stack:
+;   One engine-wait CALL frame, no local SP switch.
+; Interrupts:
+;   DI protects command stream; unconditional EI immediately precedes RET.
+; Entry IFF is not restored. Selection writes before DI also require caller
+; latch exclusion.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Wait before programming R17 to start at R36.
+; 2. Mask IRQ while emitting eleven contiguous fields, CMD last.
+; 3. Enable IRQ before RET; this is not restoration of entry IFF.
 gfx_issue_short:
+	; Phase 1 — Wait before programming R17 to start at R36.
 	call	gfx_wait_ce
 	ld	a,#GFX_R17_CMD_BASE + 4
 	out	(c),a
 	ld	a,#GFX_R17_SELECT
 	out	(c),a
+	; Phase 2 — Mask IRQ while emitting eleven contiguous fields, CMD last.
 	ld	a,(_gfx_v9958_port_indirect)
 	ld	c,a
 	di
@@ -367,9 +674,18 @@ gfx_issue_11:
 	outi
 	outi
 	outi
+	; Phase 3 — Enable IRQ before RET; this is not restoration of entry IFF.
 	ei
 	ret
 
+; Internal branch: gfx_commit_yae (owned by gfx_issue_short span).
+; Entry: validated source-free logical block, palette index in CLR.
+; Algorithm: save original CLR/CMD; COPY commits AND07h then OR(index<<4)|8;
+; XOR commits index bits only. Restore original fields after the commits.
+; Stack: two saved words retained across raw commit calls, balanced at RET.
+; Clobbers: AF/BC/DE/HL through submission; IX/IY/alternate sets untouched
+; by assembly. Submission can DI/EI and does not restore disabled entry IFF.
+; Phase A — Save original colour/command before translating shared block.
 gfx_commit_yae:
 	ld	a,(gfx_cmd_block+GFX_BLK_CMD)
 	cp	#GFX_CMD_HMMV
@@ -394,6 +710,7 @@ gfx_commit_yae:
 	jr	gfx_commit_yae_last
 gfx_commit_yae_eor:
 	xor	a			; EOR the index bits only
+; Phase B — Submit translated last command before restoring original fields.
 gfx_commit_yae_last:
 	pop	bc			; B = the command as built
 	pop	hl
@@ -415,6 +732,14 @@ gfx_commit_yae_last:
 	ld	(gfx_cmd_block+GFX_BLK_CLR),a
 	ret
 
+; Internal branch: gfx_cmd_queue (owned by gfx_issue_short span).
+; Entry: complete validated 16-byte command record in gfx_cmd_block.
+; Algorithm: flush a full queue before selecting its free slot; increment
+; count and copy all 16 bytes, including the full/short starting offset.
+; The source block must stay stable across the full-queue run.
+; Stack: nested batch/issue calls on caller stack; no separate SP region.
+; Clobbers: AF/BC/DE/HL; IRQ may be enabled by a full-queue submission.
+; Phase A — Make capacity available before publishing the additional count.
 gfx_cmd_queue:
 	ld	a,(_gfx_batch_count)
 	cp	#GFX_BATCH_ENTRIES
@@ -431,12 +756,38 @@ gfx_cmd_queue:
 	ld	de,#gfx_batch_queue
 	add	hl,de
 	ex	de,hl
+	; Phase B — Copy the complete command record into the selected queue slot.
 	ld	hl,#gfx_cmd_block
 	ld	bc,#16
 	ldir
 	ret
 
 ; gfx_batch_run: issue every queued block in order, then empty the queue.
+; Routine: gfx_batch_run
+; Purpose:
+;   Issue queued 16-byte records in order, choosing full/short streams from
+; their final offset marker. Preserve loop position across issue clobbers,
+; then clear count; nesting depth remains unchanged.
+; Entry:
+;   gfx_batch_count valid queued records; each 16 th byte names start offset
+; 0/4.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_batch_run:
 	ld	a,(_gfx_batch_count)
 	or	a
@@ -473,6 +824,28 @@ gfx_batch_run_next:
 ; ---------------------------------------------------------------------------
 ; void gfx_begin(void); int gfx_end(void); int gfx_flush(void);
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_begin
+; Purpose:
+;   Increment batch depth for a live drawing owner, saturating at 255.
+; Closed graphics is a no-op; no status is returned.
+; Entry:
+;   No register argument; initialized process-local graphics state required.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_begin::
 	ld	a,(_gfx_draw_open)
 	or	a
@@ -484,6 +857,31 @@ _gfx_begin::
 	ld	(_gfx_batch_depth),a
 	ret
 
+; Routine: _gfx_end
+; Purpose:
+;   Require live owner/nonzero depth, decrement nesting and run queue only
+; at outermost end. DE=0 orEINVAL; calls may enable IRQ through command
+; submission.
+; Entry:
+;   No register argument; initialized process-local graphics state required.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_end::
 	ld	a,(_gfx_draw_open)
 	or	a
@@ -497,6 +895,30 @@ _gfx_end::
 	call	gfx_batch_run
 	jp	gfx_ret_zero
 
+; Routine: _gfx_flush
+; Purpose:
+;   Require live owner, issue all pending records and return DE=0, orEINVAL
+; when closed. Batch depth is retained; polling can block indefinitely.
+; Entry:
+;   No register argument; initialized process-local graphics state required.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_flush::
 	ld	a,(_gfx_draw_open)
 	or	a
@@ -511,6 +933,31 @@ _gfx_flush::
 ;   per-dot logical fill) otherwise.
 ; int gfx_clear(gfx_color_t color);  A = color
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_clear
+; Purpose:
+;   Set shared arguments to page-zero visible 512/256-by 212 COPY fill and
+; enter the rectangle body. A supplies colour; validation and result follow
+; fill_rect.
+; Entry:
+;   A=colour byte; active mode supplies visible geometry.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_clear::
 	ld	(gfx_a_c),a
 	xor	a
@@ -524,8 +971,42 @@ _gfx_clear::
 	ld	(gfx_a_h),hl
 	jr	gfx_fill_rect_body
 
+; Routine: _gfx_fill_rect
+; Purpose:
+;   Capture SDCC arguments and validate readiness, nonzero geometry,
+; colour/op and mode alignment. Choose HMMV for aligned COPY, LMMV
+; otherwise, splitting YAE edges to preserve shared colour bits. DE=0
+; orEINVAL/ENOTSUP; pending batch records retain command order.
+; Entry:
+;   HL=x,DE=y; stack after caller return:width,height,colour byte and op
+; byte.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Capture compiler arguments before validating shared rectangle state.
+; 2. Validate readiness, geometry, mode and operation before any output.
+; 3. Split YAE aligned interior and masked edge groups after plain-mode
+; selection.
 _gfx_fill_rect::
+	; Phase 1 — Capture compiler arguments before validating shared rectangle state.
 	call	gfx_take_whco
+	; Phase 2 — Validate readiness, geometry, mode and operation before any output.
 gfx_fill_rect_body:
 	ld	a,(_gfx_draw_ready)
 	or	a
@@ -612,6 +1093,7 @@ gfx_fill_commit:
 	call	gfx_cmd_commit_short
 	jp	gfx_ret_zero
 
+	; Phase 3 — Split YAE aligned interior and masked edge groups after plain-mode selection.
 ; gfx_fill_yae: the YJK+YAE fill, B = the op.  XOR is one LMMV (the
 ; commit makes it EOR index << 4).  COPY splits at the four-pixel groups:
 ; [a, b) with a = (x + 3) & ~3 and b = (x + w) & ~3 is whole groups, one
@@ -677,6 +1159,29 @@ gfx_fill_yae:
 
 ; gfx_fill_yae_edge: HL = the width, DE = the first dot: one masked LMMV
 ; on the block's DY/NY.
+; Routine: gfx_fill_yae_edge
+; Purpose:
+;   Build a logical fill of HL dots starting at DE using the current DY/NY
+; and shared palette colour, then tail-commit through masked YAE conversion.
+; Entry:
+;   HL=width,DE=first dot; block DY/NY and shared colour ready.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_fill_yae_edge:
 	ld	(gfx_cmd_block+GFX_BLK_NX),hl
 	ld	(gfx_cmd_block+GFX_BLK_DX),de
@@ -688,6 +1193,27 @@ gfx_fill_yae_edge:
 
 ; gfx_fill_block: DX/DY/NX/NY from gfx_a_x/y/w/h, ARG zero (a fill reads
 ; no source: SX/SY are not issued).  Keeps BC.
+; Routine: gfx_fill_block
+; Purpose:
+;   Copy shared rectangle coordinates into DX/DY/NX/NY and clear ARG. BC is
+; unchanged locally; the caller supplies colour and command separately.
+; Entry:
+;   gfx_a_x/y/w/h are validated rectangle fields.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_fill_block:
 	ld	hl,(gfx_a_x)
 	ld	(gfx_cmd_block+GFX_BLK_DX),hl
@@ -708,7 +1234,39 @@ gfx_fill_block:
 ;   overlapping rows (columns) copy from the far edge: DIX (DIY) and both
 ;   rectangles' far edges.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_copy_rect
+; Purpose:
+;   Capture source/destination dimensions, validate complete bounds and
+; byte/group alignment, then choose horizontal/vertical far edges for
+; overlap-safe HMMM and commit. DE=0 orEINVAL; zero size is a no-op after
+; applicable checks.
+; Entry:
+;   HL=src_x,DE=src_y; stack:dst_x,dst_y,width,height.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Capture both rectangles and consume compiler stack arguments.
+; 2. Validate complete source/destination bounds before choosing direction.
+; 3. Store directed horizontal endpoints before resolving vertical overlap.
+; 4. Complete direction/command fields and submit the validated copy.
 _gfx_copy_rect::
+	; Phase 1 — Capture both rectangles and consume compiler stack arguments.
 	ld	(gfx_r_x0),hl		; src_x
 	ld	(gfx_r_y0),de		; src_y
 	pop	bc
@@ -726,6 +1284,7 @@ _gfx_copy_rect::
 	jp	z,gfx_ret_einval
 	ld	hl,(gfx_r_x0)
 	ld	de,(gfx_a_w)
+	; Phase 2 — Validate complete source/destination bounds before choosing direction.
 	call	gfx_check_xw
 	or	a
 	jr	z,gfx_copy_rows
@@ -794,6 +1353,7 @@ gfx_copy_build:
 	add	hl,de
 	ld	(gfx_cmd_block+GFX_BLK_DX),hl
 	jr	gfx_copy_y
+	; Phase 3 — Store directed horizontal endpoints before resolving vertical overlap.
 gfx_copy_x_fwd:
 	ld	hl,(gfx_r_x0)
 	ld	(gfx_cmd_block+GFX_BLK_SX),hl
@@ -817,6 +1377,7 @@ gfx_copy_y:
 	add	hl,de
 	ld	(gfx_cmd_block+GFX_BLK_DY),hl
 	jr	gfx_copy_rest
+	; Phase 4 — Complete direction/command fields and submit the validated copy.
 gfx_copy_y_fwd:
 	ld	hl,(gfx_r_y0)
 	ld	(gfx_cmd_block+GFX_BLK_SY),hl
@@ -837,12 +1398,60 @@ gfx_copy_rest:
 	jp	gfx_ret_zero
 
 ; ---------------------------------------------------------------------------
-; int gfx_line(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1,
+; int gfx_line(uint16_t x 0, uint16_t y 0, uint16_t x 1, uint16_t y 1,
 ;              gfx_color_t color, enum gfx_op op);
-;   One LINE from (x0, y0) to (x1, y1) inclusive.
+;   One LINE from (x 0, y 0) to (x 1, y 1) inclusive.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_line
+; Purpose:
+;   Capture SDCC endpoint/colour/op arguments, then enter gfx_line_body with
+; shared shape state.
+; Entry:
+;   HL=x 0,DE=y 0; stack:x 1,y 1,colour/op.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_line::
-	call	gfx_take_whco		; x0, y0, x1 (w), y1 (h)
+	call	gfx_take_whco		; x 0, y 0, x 1 (w), y 1 (h)
+; Routine: gfx_line_body
+; Purpose:
+;   Validate shared line mode/op and both endpoints before building and
+; committing the LINE command. Carry/DE refusal follows shape checks; valid
+; output returns DE=0.
+; Entry:
+;   gfx_a_x/y/w/h name validated-or-to-be-checked endpoints and colour/op.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_line_body::
 	call	gfx_shape_op
 	ret	c
@@ -873,12 +1482,34 @@ gfx_line_body::
 ; deltas with the longer on the major axis, ARG's MAJ/DIX/DIY from the
 ; delta signs (V9958 Technical Data Book, the LINE command: R#36-39 DX/DY,
 ; R#40-43 Maj/Min, R#44 CLR, R#45 ARG).
+; Routine: gfx_line_block
+; Purpose:
+;   Build LINE major/minor lengths, octant/direction bits and colour/op from
+; validated shared endpoints. This changes command scratch only; caller
+; commits it.
+; Entry:
+;   Shared endpoints/colour/op have passed line-body checks.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_line_block::
 	ld	c,#0			; C = ARG
 	ld	hl,(gfx_a_w)
 	ld	de,(gfx_a_x)
 	or	a
-	sbc	hl,de			; x1 - x0
+	sbc	hl,de			; x 1 - x 0
 	jr	nc,gfx_line_dx
 	ex	de,hl
 	ld	hl,#0
@@ -890,7 +1521,7 @@ gfx_line_dx:
 	ld	hl,(gfx_a_h)
 	ld	de,(gfx_a_y)
 	or	a
-	sbc	hl,de			; y1 - y0
+	sbc	hl,de			; y 1 - y 0
 	jr	nc,gfx_line_dy
 	ex	de,hl
 	ld	hl,#0
@@ -930,6 +1561,31 @@ gfx_line_rest:
 ; int gfx_point(uint16_t x, uint16_t y, gfx_color_t color, enum gfx_op op);
 ;   One PSET.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_point
+; Purpose:
+;   Capture register/stack point arguments into shared shape state before
+; entering gfx_point_body. Consumes compiler stack arguments and retains the
+; caller return.
+; Entry:
+;   HL=x,DE=y; stack:colour/op.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_point::
 	ld	(gfx_a_x),hl
 	ld	(gfx_a_y),de
@@ -937,6 +1593,29 @@ _gfx_point::
 	pop	hl
 	ld	(gfx_a_c),hl
 	push	bc
+; Routine: gfx_point_body
+; Purpose:
+;   Validate mode/op and coordinate bounds, build PSET and commit. YAE
+; translation preserves low shared bits; DE=0 orEINVAL/ENOTSUP.
+; Entry:
+;   gfx_a_x/y/c/op name point and requested logical operation.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_point_body::
 	call	gfx_shape_op
 	ret	c
@@ -972,6 +1651,32 @@ gfx_point_body::
 ;   Four LINE commands: the top and bottom edges, then the right and left
 ;   sides from bottom to top.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_rect
+; Purpose:
+;   Capture rectangle arguments, validate full bounds and choose
+; point/line/edge paths without repeated XOR corners. Shared command state
+; is reused for each edge; DE=0 orEINVAL/ENOTSUP.
+; Entry:
+;   HL=x,DE=y; stack after caller return:width,height,colour byte and op
+; byte.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_rect::
 	call	gfx_take_whco
 	call	gfx_shape_op
@@ -1006,7 +1711,7 @@ gfx_rect_draw:
 	add	hl,de
 	dec	hl
 	ld	(gfx_r_y1),hl
-	; (x0, y0) - (x1, y0)
+	; (x 0, y 0) - (x 1, y 0)
 	ld	hl,(gfx_r_x0)
 	ld	(gfx_a_x),hl
 	ld	hl,(gfx_r_y0)
@@ -1016,7 +1721,7 @@ gfx_rect_draw:
 	ld	hl,(gfx_r_y0)
 	ld	(gfx_a_h),hl
 	call	gfx_rect_edge
-	; (x1, y0) - (x1, y1)
+	; (x 1, y 0) - (x 1, y 1)
 	ld	hl,(gfx_r_x1)
 	ld	(gfx_a_x),hl
 	ld	hl,(gfx_r_y0)
@@ -1026,7 +1731,7 @@ gfx_rect_draw:
 	ld	hl,(gfx_r_y1)
 	ld	(gfx_a_h),hl
 	call	gfx_rect_edge
-	; (x1, y1) - (x0, y1)
+	; (x 1, y 1) - (x 0, y 1)
 	ld	hl,(gfx_r_x1)
 	ld	(gfx_a_x),hl
 	ld	hl,(gfx_r_y1)
@@ -1036,7 +1741,7 @@ gfx_rect_draw:
 	ld	hl,(gfx_r_y1)
 	ld	(gfx_a_h),hl
 	call	gfx_rect_edge
-	; (x0, y1) - (x0, y0)
+	; (x 0, y 1) - (x 0, y 0)
 	ld	hl,(gfx_r_x0)
 	ld	(gfx_a_x),hl
 	ld	hl,(gfx_r_y1)
@@ -1048,6 +1753,29 @@ gfx_rect_draw:
 	call	gfx_rect_edge
 	jp	gfx_ret_zero
 
+; Routine: gfx_rect_edge
+; Purpose:
+;   Build and commit one already validated outline edge; callers arrange
+; nonoverlapping corners and shared line arguments.
+; Entry:
+;   Shared endpoints for one validated, nonoverlapping outline edge.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 gfx_rect_edge:
 	call	gfx_line_block
 	jp	gfx_cmd_commit_short

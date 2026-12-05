@@ -9,16 +9,9 @@
 
 #include <stdint.h>
 
-#include "kos/errno.h"
-
-#define KOS_XMEM_FLAG_NONE 0u
-
-int xalloc(unsigned int size, unsigned int flags);
-int xfree(unsigned int handle);
-int xread(unsigned int handle, unsigned int offset, void *buffer,
-	  unsigned int length);
-int xwrite(unsigned int handle, unsigned int offset, const void *buffer,
-	   unsigned int length);
+/* Use the real native signatures and kview declaration. The host KRES
+ * kos/types.h supplies fixed-width types before the ABI include root. */
+#include "../../../user/sdk/include/kos/xmem.h"
 
 /* The shim's accounting: live objects, live bytes, the peak bytes, and
  * a cap on the total (0: none). */

@@ -3,6 +3,11 @@
 /* Divide in place by `base`, return the remainder (divmod.asm). */
 unsigned int kos_divmod32(unsigned long *value, unsigned int base);
 
+/**
+ *  Format unsigned value using uppercase digits and reverse temporary, then
+ * NUL.
+ * @see user/sdk/include/klibc/fmt.h for caller contract.
+ */
 void ultoa(char *dst, unsigned long value, unsigned char base,
 	       unsigned char width, char pad)
 {

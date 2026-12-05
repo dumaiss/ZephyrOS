@@ -24,11 +24,18 @@ OP_WRITE_RUN_MAX = 16
 
 
 class VgmError(ValueError):
+    """VGM shape/timing/command refusal, a ValueError carrying its own message."""
     pass
 
 
 @dataclass(frozen=True)
 class ParsedVgm:
+    """Frozen parsed VGM timing/PSG model with shallowly mutable events list.
+
+    events owns ordered (44100-Hz sample_time,PSG_byte) pairs. end_sample is final
+    time; loop_sample/loop_event locate parsed loop or both None. sn_clock is masked
+    clock Hz; tick_rate is admitted 1..180 Hz (default source rate 60). Construction
+    retains values/list without validation; consumers borrow them for compilation."""
     events: list[tuple[int, int]]
     end_sample: int
     loop_sample: int | None
@@ -38,23 +45,44 @@ class ParsedVgm:
 
 
 def u16(data: bytes, offset: int) -> int:
+    """Return little-endian u16 from borrowed data at caller-nonnegative offset.
+
+    VgmError rejects offset+2 beyond length; negative offsets use struct semantics."""
     if offset + 2 > len(data):
         raise VgmError("truncated 16-bit VGM field")
     return struct.unpack_from("<H", data, offset)[0]
 
 
 def u32(data: bytes, offset: int) -> int:
+    """Return little-endian u32 from borrowed data at caller-nonnegative offset.
+
+    VgmError rejects offset+4 beyond length; negative offsets use struct semantics."""
     if offset + 4 > len(data):
         raise VgmError("truncated 32-bit VGM field")
     return struct.unpack_from("<I", data, offset)[0]
 
 
 def need(data: bytes, offset: int, count: int, command: int) -> None:
+    """Require count bytes at nonnegative offset in data; return None or VgmError.
+
+    command supplies diagnostic opcode; caller validates sign. No mutation."""
     if offset + count > len(data):
         raise VgmError(f"truncated VGM command {command:02X}h at {offset - 1:08X}h")
 
 
 def parse_vgm(data: bytes) -> ParsedVgm:
+    """Return ParsedVgm with PSG0 writes and sample-clock timing from borrowed bytes.
+
+    VgmError rejects bad header/clock/rate/data offset, unsupported/truncated commands,
+    missing end or loop not encountered at a parsed command boundary. Ignore supported
+    non-SN writes/data blocks; GG stereo byte is skipped. No input mutation/files.
+    Algorithm:
+        Decode version-dependent stream and loop offsets and admitted tick rate.
+        Traverse commands, recording loop state before dispatch, emitting only 50h
+        writes and advancing 44100-Hz sample time for waits/overrides. Skip bounded
+        recognized other-chip/data commands; reject dual-SN. Stop at 66h before
+        validating loop recognition. Header declared total/EOF extent is not enforced."""
+    # Phase 1: Admit header/clock/rate and locate data/loop command offsets.
     if len(data) < 0x40 or data[:4] != b"Vgm ":
         raise VgmError("input is not a VGM file")
 
@@ -83,6 +111,7 @@ def parse_vgm(data: bytes) -> ParsedVgm:
     wait_60 = 735
     wait_50 = 882
 
+    # Phase 2: Record loop boundary, then decode bounded commands in sample time.
     while pos < len(data):
         command_pos = pos
         if loop_offset == command_pos:
@@ -160,6 +189,7 @@ def parse_vgm(data: bytes) -> ParsedVgm:
     else:
         raise VgmError("VGM command stream has no 66h end command")
 
+    # Phase 3: Require loop recognition after reaching a valid end command.
     if loop_offset is not None and loop_sample is None:
         raise VgmError("VGM loop offset is not on a parsed command boundary")
 
@@ -167,6 +197,11 @@ def parse_vgm(data: bytes) -> ParsedVgm:
 
 
 def expand_loops(parsed: ParsedVgm, loops: int) -> tuple[list[tuple[int, int]], int]:
+    """Return fresh repeated event list and final sample time from parsed model.
+
+    loops>=1 or VgmError; one copies directly. Missing loop metadata repeats entire
+    song, otherwise preserve intro and repeat loop tail. Require positive loop duration
+    for repeats. Preserve event order and shift times; parsed.events stays unchanged."""
     if loops < 1:
         raise VgmError("loop count must be at least one")
     if loops == 1:
@@ -192,6 +227,10 @@ def expand_loops(parsed: ParsedVgm, loops: int) -> tuple[list[tuple[int, int]], 
 
 
 def emit_wait(stream: bytearray, ticks: int) -> None:
+    """Append compact waits for nonnegative ticks to mutable stream; return None.
+
+    Use one short opcode for 1..64, otherwise little-endian u16 chunks <=65535.
+    Zero does nothing; negative values are caller-invalid and may fail byte append."""
     while ticks:
         if ticks <= 64:
             stream.append(OP_SHORT_BASE + ticks)
@@ -205,9 +244,22 @@ def emit_wait(stream: bytearray, ticks: int) -> None:
 def compile_stream(
     events: list[tuple[int, int]], end_sample: int, tick_rate: int
 ) -> tuple[bytes, int]:
+    """Return (ZVGC v2 stream bytes,end_tick) from ordered sample-time/PSG events.
+
+    events is borrowed list; end_sample uses 44100-Hz units, tick_rate is caller-
+    validated Hz. Round sample times to nearest tick; refuse backward quantized time
+    with VgmError. Preserve same-tick write order in bursts of at most 16, emit waits,
+    clamp final wait to nonnegative then END. end_tick itself is not clamped. No input
+    mutation/file writes; invalid PSG byte can raise ValueError.
+
+    Algorithm:
+        Quantize/admit each next timestamp before wait emission. Collect stable
+        same-tick writes and partition into runs of at most sixteen. Emit final
+        nonnegative wait and END; return header end_tick independently."""
     stream = bytearray()
     current_tick = 0
     event_index = 0
+    # Phase 1: Quantize next timestamp and admit monotonic tick progression.
     while event_index < len(events):
         sample = events[event_index][0]
         event_tick = (sample * tick_rate + VGM_SAMPLE_RATE // 2) // VGM_SAMPLE_RATE
@@ -219,6 +271,7 @@ def compile_stream(
         # All PSG writes quantized to this tick are one ordered burst.  V2
         # stores up to sixteen values under one 80h-8Fh run opcode instead of
         # repeating the two-byte V1 WRITE opcode for every value.
+        # Phase 2: Collect same-tick writes stably before compact run emission.
         values = bytearray()
         while event_index < len(events):
             next_sample, value = events[event_index]
@@ -229,11 +282,13 @@ def compile_stream(
                 break
             values.append(value)
             event_index += 1
+        # Phase 3: Partition burst into at most sixteen values per opcode.
         for run_start in range(0, len(values), OP_WRITE_RUN_MAX):
             run = values[run_start : run_start + OP_WRITE_RUN_MAX]
             stream.append(OP_WRITE_RUN_BASE + len(run) - 1)
             stream.extend(run)
 
+    # Phase 4: Append nonnegative final wait and explicit END.
     end_tick = (end_sample * tick_rate + VGM_SAMPLE_RATE // 2) // VGM_SAMPLE_RATE
     emit_wait(stream, max(0, end_tick - current_tick))
     stream.append(OP_END)
@@ -241,6 +296,9 @@ def compile_stream(
 
 
 def read_input(path: Path) -> bytes:
+    """Read Path input and return raw VGM bytes or gzip-decompressed VGZ bytes.
+
+    Magic or .vgz suffix selects decompression. I/O/gzip errors propagate; no writes."""
     raw = path.read_bytes()
     if raw[:2] == b"\x1f\x8b" or path.suffix.lower() == ".vgz":
         return gzip.decompress(raw)
@@ -248,6 +306,13 @@ def read_input(path: Path) -> bytes:
 
 
 def main() -> int:
+    """Parse process CLI, compile input/loops and write requested ZVGC output; return 0.
+
+    OSError/EOFError/VgmError during reading/compilation becomes argparse error exit 2.
+    Final header packing is outside the handler and fails before output opening;
+    the later write can truncate or leave a partial destination.
+    Header is 16 bytes, version 2, rate byte and little-endian stream length/ticks.
+    No parent creation/rollback; print summary only after write succeeds."""
     parser = argparse.ArgumentParser(
         description="compile VGM/VGZ SN76489 data for Zephyr-80 VGMPLAY"
     )

@@ -25,7 +25,7 @@ replay `make check` runs, so it checks outcomes only.  It is the longest
 replay in the suite by far: the exerciser and its nested programs run
 for tens of millions of steps.
 
-Skipped when the production image has not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import os
@@ -50,8 +50,8 @@ CMD_FS2_OPEN_RO = 0x35
 CMD_FS2_READ = 0x36
 CMD_FS2_CLOSE = 0x37
 
-IMAGE_SUBDIR = "build"
-IMAGE_NAME = "konaos.bin"
+IMAGE_SUBDIR = "build-mk2"
+IMAGE_NAME = "konaos-mk2.bin"
 
 # The line the owner types at the shell.  The runner's own lines are
 # what reaches the serial lane; the shell's echo stays on the console.
@@ -71,12 +71,12 @@ NOTE_ABSENT = b" (card absent)"
 # The stage programs report their own verdicts through the console the
 # owner watches; the counts are the ones the standalone replays pin (the
 # far program's includes the banked-call checks).
-CONSOLE_EVIDENCE = ("xmem-selftest: 61 checks, 0 failures",
-                    "xmem-far: 37 checks, 0 failures",
+CONSOLE_EVIDENCE = ("xmem-selftest: 56 checks, 0 failures",
+                    "xmem-far: 33 checks, 0 failures",
                     "fs-selftest: 37 checks, 0 failures",
                     "fs-child: PASS")
-CONSOLE_ABSENT_EVIDENCE = ("xmem-selftest: 61 checks, 0 failures",
-                           "xmem-far: 37 checks, 0 failures",
+CONSOLE_ABSENT_EVIDENCE = ("xmem-selftest: 56 checks, 0 failures",
+                           "xmem-far: 33 checks, 0 failures",
                            "fs-selftest: 8 checks, 0 failures",
                            "fs-child: card absent")
 
@@ -159,7 +159,6 @@ class HwtestReplay(ConsoleReplay, unittest.TestCase):
         steps = 0
         while steps < budget:
             for _ in range(CHUNK):
-                self.skip_delay(z)
                 self.feed(z)
                 z.step()
             steps += CHUNK
@@ -246,7 +245,7 @@ class TestExerciserOnTheMeasurementImage(HwtestReplay):
     lane still works with the instrument in it - and no receive overran
     its three-byte FIFO, which is the fault the first board run hit
     (docs/validation/2026-10-16-m13-read-path-measure.md, section 6).
-    Skipped when the measurement image has not been built."""
+    The named native build artifacts are required prerequisites."""
 
     IMAGE_SUBDIR = "build-phase"
 

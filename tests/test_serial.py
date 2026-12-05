@@ -28,6 +28,7 @@ import json
 import os
 import sys
 import unittest
+from tests.required import require
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -35,10 +36,10 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 from maptools import evaluate, parse_c_header  # noqa: E402
 from test_hwtest_sim import HwtestReplay  # noqa: E402
 
-SERIAL_EXE = os.path.join(ROOT, "build", "user", "serial.exe")
+SERIAL_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "serial.exe")
 MANIFEST = os.path.join(ROOT, "drivers", "sio", "sio.json")
 PROTOCOL = os.path.join(ROOT, "abi", "kos", "protocol.h")
-MODULES = os.path.join(ROOT, "build", "modules")
+MODULES = os.path.join(ROOT, "build-mk2", "sys", "modules")
 
 DATA, CTRL = 0x22, 0x23
 ENQ = 0x05
@@ -80,7 +81,7 @@ class TestSerialContract(unittest.TestCase):
         self.assertEqual(value("KSIO_CAP_DIRECT_IO"), 0x01)
 
 
-@unittest.skipUnless(os.path.exists(SERIAL_EXE), "run make")
+@require(os.path.exists(SERIAL_EXE), "run make")
 class TestSerialHoldReplay(HwtestReplay):
     """The production image, the serial line and the card program."""
 
@@ -114,7 +115,7 @@ class TestSerialHoldReplay(HwtestReplay):
         io_in, io_out = z.io_in, z.io_out
 
         def mine(pc):
-            return pc in hot and z.bank_of(pc) == flags["bank"]
+            return pc in hot and self.driver_here(z, pc)
 
         def logged_in(port):
             value = io_in(port)
@@ -132,7 +133,7 @@ class TestSerialHoldReplay(HwtestReplay):
         z.io_in, z.io_out = logged_in, logged_out
 
         def hook(_step):
-            flags["bank"] = z.bank_of(z.pc)
+            flags["bank"] = z.mapper.physical(z.pc)
             frame = z.hl
             op = z.rd(frame)
             arg1 = z.rd16((frame + 4) & 0xFFFF)
@@ -141,9 +142,8 @@ class TestSerialHoldReplay(HwtestReplay):
                 flags["held"] = True
             elif op == RELEASE and arg1 != 0:
                 # The hold's end: what is waiting and what was dropped.
-                memory = z.banks[6]
                 events.append(("release", bytes(z.sio_rx),
-                               memory[state] | (memory[state + 1] << 8),
+                               z.phys[self.driver_physical(z, state)] | (z.phys[self.driver_physical(z, state + 1)] << 8),
                                len(log)))
                 flags["held"] = False
             return None

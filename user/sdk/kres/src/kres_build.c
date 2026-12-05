@@ -15,16 +15,45 @@
 
 #include "kres_internal.h"
 
+/**
+ * Singleton builder backing-file ownership flag; begin publishes after
+ * setup, end/abort clear it.
+ */
 static uint8_t build_open;
+/**
+ * Builder resource-in-progress flag, cleared before finalizing its catalog
+ * metadata.
+ */
 static uint8_t build_active;
+/**
+ * Live sorted builder catalog entry count, limited by 16-bit format and
+ * backend capacity.
+ */
 static uint16_t build_count;
+/**
+ * Current resource index in the builder working catalog.
+ */
 static uint16_t build_index;
+/**
+ * Builder append mark for the next payload or final catalog record.
+ */
 static uint32_t build_next_record;
+/**
+ * First record of the current builder resource; empty resources still
+ * reserve one record.
+ */
 static uint32_t build_start;
+/**
+ * Logical bytes emitted for the current builder resource; a partial final
+ * record forbids a later write.
+ */
 static uint32_t build_used;
 
-/* Close the current resource (build_active != 0): an empty one still
- * owns one zero record, so every entry has a distinct extent. */
+/**
+ * Finish the active resource, reserving a zero record even for an empty
+ * payload, then update its cached entry. active is cleared before I/O;
+ * failure can leave partially finalized build state.
+ */
 static int build_finish_entry(void)
 {
 	uint8_t entry[KRES_ENTRY_SIZE];
@@ -58,10 +87,24 @@ static int build_finish_entry(void)
 	return kres_cache->put(kres_ctx, build_index, entry);
 }
 
+/**
+ * Require adapter/cache/path and no active builder, truncate/create the
+ * output and write an invalid zero header before loading an empty catalog
+ * store. Publish builder state only after setup; failure attempts close but
+ * does not remove the file.
+ *
+ * Implementation walkthrough:
+ * 1. Validate installed tables/path and reject concurrent builder
+ * ownership.
+ * 2. Acquire output, truncate it and write an invalid header record.
+ * 3. Acquire the empty working catalog before publishing build-open state.
+ * 4. Attempt backing close on setup failure; retain partial file.
+ */
 int kres_build_begin(const char *path)
 {
 	int result;
 
+	/* Phase 1 — Validate installed tables/path and reject concurrent builder ownership. */
 	if (kres_io == (const struct kres_io *)0 ||
 	    kres_cache == (const struct kres_cache *)0 ||
 	    path == (const char *)0) {
@@ -70,6 +113,7 @@ int kres_build_begin(const char *path)
 	if (build_open != 0u) {
 		return -KOS_EBUSY;
 	}
+	/* Phase 2 — Acquire output, truncate it and write an invalid header record. */
 	result = kres_io->open(kres_ctx, path,
 			       KRES_OPEN_WRITE | KRES_OPEN_CREATE);
 	if (result < 0) {
@@ -90,6 +134,7 @@ int kres_build_begin(const char *path)
 		result = result < 0 ? result : -KOS_EIO;
 		goto fail;
 	}
+	/* Phase 3 — Acquire the empty working catalog before publishing build-open state. */
 	result = kres_cache->load(kres_ctx, 0u, 0u);
 	if (result < 0) {
 		goto fail;
@@ -99,11 +144,26 @@ int kres_build_begin(const char *path)
 	build_active = 0u;
 	build_next_record = 1u;
 	return 0;
+	/* Phase 4 — Attempt backing close on setup failure; retain partial file. */
 fail:
 	(void)kres_io->close(kres_ctx);
 	return result;
 }
 
+/**
+ * Finish the prior resource before validating the next name, find its
+ * sorted insertion point and insert its provisional entry. Duplicate names
+ * return EEXIST; entry/store failures may follow prior finalization or
+ * catalog shifts.
+ *
+ * Implementation walkthrough:
+ * 1. Require builder ownership and finish the previous active resource
+ * first.
+ * 2. Validate the next name after prior-resource finalization.
+ * 3. Search sorted insertion position, fast-appending already ordered
+ * names.
+ * 4. Insert provisional entry before publishing new active resource state.
+ */
 int kres_build_add(const char *name)
 {
 	uint8_t entry[KRES_ENTRY_SIZE];
@@ -112,6 +172,7 @@ int kres_build_add(const char *name)
 	uint16_t high;
 	int result;
 
+	/* Phase 1 — Require builder ownership and finish the previous active resource first. */
 	if (build_open == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -125,12 +186,14 @@ int kres_build_add(const char *name)
 	if (build_count >= KRES_RESOURCE_MAX) {
 		return -KRES_E_FULL;
 	}
+	/* Phase 2 — Validate the next name after prior-resource finalization. */
 	name_length = kres_name_check(name);
 	if (name_length == 0xFFFFu) {
 		return -KOS_EINVAL;
 	}
 	/* The sorted position, by binary search (names added in order
 	 * land at the end and shift nothing). */
+	/* Phase 3 — Search sorted insertion position, fast-appending already ordered names. */
 	high = build_count;
 	if (high != 0u) {
 		result = kres_cache->entry(kres_ctx, (uint16_t)(high - 1u),
@@ -162,6 +225,7 @@ int kres_build_add(const char *name)
 			low = (uint16_t)(mid + 1u);
 		}
 	}
+	/* Phase 4 — Insert provisional entry before publishing new active resource state. */
 	result = kres_cache->insert(kres_ctx, low, build_count);
 	if (result < 0) {
 		return result;
@@ -180,6 +244,12 @@ int kres_build_add(const char *name)
 	return 0;
 }
 
+/**
+ * Write record-sized chunks from caller storage, padding the final partial
+ * record. A prior partial write forbids another write for that entry.
+ * Completed records advance builder counters; a later error retains that
+ * prefix and physical output.
+ */
 int kres_build_write(const void *src, uint16_t len)
 {
 	uint16_t done = 0u;
@@ -229,12 +299,25 @@ int kres_build_write(const void *src, uint16_t len)
 	return len;
 }
 
+/**
+ * Finish the last resource, store and sync the catalog, then emit/sync the
+ * sealed header last. Successful publication releases store and closes
+ * output; failures call abort with its cleanup status ignored. Durability
+ * depends on adapter sync/storage semantics.
+ *
+ * Implementation walkthrough:
+ * 1. Require builder ownership and finish any active resource.
+ * 2. Append the sorted catalog after payload extents and sync it.
+ * 3. Construct and write the sealed header only after catalog sync.
+ * 4. Release working store and close output, or abort on checked failure.
+ */
 int kres_build_end(void)
 {
 	kres_container state;
 	uint16_t fill;
 	int result;
 
+	/* Phase 1 — Require builder ownership and finish any active resource. */
 	if (build_open == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -246,6 +329,7 @@ int kres_build_end(void)
 	}
 	/* The sorted catalog after the last resource, then the header
 	 * last. */
+	/* Phase 2 — Append the sorted catalog after payload extents and sync it. */
 	fill = kres_catalog_fill(build_count);
 	if (fill > KRES_RECORD_LIMIT - build_next_record) {
 		result = -KRES_E_RECLIM;
@@ -263,6 +347,7 @@ int kres_build_end(void)
 	if (result < 0) {
 		goto fail;
 	}
+	/* Phase 3 — Construct and write the sealed header only after catalog sync. */
 	memset(&state, 0, sizeof(state));
 	state.sealed = 1u;
 	state.resource_count = build_count;
@@ -283,6 +368,7 @@ int kres_build_end(void)
 	if (result < 0) {
 		goto fail;
 	}
+	/* Phase 4 — Release working store and close output, or abort on checked failure. */
 	(void)kres_cache->release(kres_ctx);
 	build_open = 0u;
 	return kres_io->close(kres_ctx);
@@ -291,6 +377,11 @@ fail:
 	return result;
 }
 
+/**
+ * Attempt close/release when a build is open, then clear builder flags and
+ * count. Return close status; release status is ignored and the output file
+ * is retained.
+ */
 int kres_build_abort(void)
 {
 	int result = 0;

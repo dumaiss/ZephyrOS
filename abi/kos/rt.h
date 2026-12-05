@@ -1,30 +1,13 @@
-/* KonaOS native real-time interrupt ABI (public native ABI).
- *
- * Architecture 4.12: one program at a time may own the real-time
- * interrupt - a handler the IO controller's RT clock runs at a fixed rate
- * through the Z80's NMI, so no masked section of the system can hold it
- * back.  The nucleus lends its owner the RT region of common memory,
- * which every mapping shows: the handler and everything it touches live
- * there.
- *
- *   SYS_RT_REGISTER  take the interrupt: the handler's address
- *   SYS_RT_RELEASE   give it back
- *   SYS_RT_INFO      the region and whether the interrupt is held
- *
- * Registering only routes the NMI vector; the rate is the IO controller's
- * (`/dev/rtclock`, KIOC_OP_RT_CLOCK).  The SDK's rt_open does both.  A
- * terminating program's registration is released with its handles, so
- * its clock stops too.
- *
- * The handler contract: entered through the NMI with the interrupted
- * code's registers, stack, mapping and interrupt state; it preserves
- * every register it uses, pushes no more than KOS_RT_STACK_MAX bytes,
- * makes no syscall, changes no mapping and returns with RETN.  It must
- * finish well inside one period.
- *
- * While the interrupt is held the recovery store (`/system`) and
- * SYS_REBOOT answer KOS_EBUSY: both run the ROM mode, in which an NMI
- * cannot be served.
+/**
+ * Native real-time route ABI. One process owns a common-region NMI handler;
+ * registration changes route only, separate exclusive /dev/rtclock IPC
+ * starts/stops controller clock. Handler/code/data stay in common memory,
+ * preserve used registers, push at most KOS_RT_STACK_MAX in addition to CPU
+ * NMI PC, perform no syscall/map change and RETN within period. Register
+ * syscall checks address range, not handler code/timing/stack compliance. RT
+ * ownership blocks /system recovery accesses and reboot. Teardown/SDK close
+ * attempt clock release; ignored provider failures are not acknowledged
+ * hardware-stop proof. Physical timing remains separately validated.
  */
 
 #ifndef KOS_RT_H
@@ -32,8 +15,20 @@
 
 #include "kos/types.h"
 
+/**
+ * RST30 selector for rt register; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_RT_REGISTER 0x10u
+/**
+ * RST30 selector for rt release; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_RT_RELEASE  0x11u
+/**
+ * RST30 selector for rt info; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_RT_INFO     0x12u
 
 /* The RT region: common memory lent to the owner. */
@@ -56,9 +51,14 @@
 #define KOS_IRQ_LAST_SOURCE 0xFE06u
 #define KOS_IRQ_NO_SOURCE   0xFFu
 
-/* SYS_RT_REGISTER 10h {handler:u16} -> 0.  The handler must lie in the RT
- * region (KOS_EINVAL otherwise); KOS_EBUSY while another program holds the
- * interrupt.  Registering again replaces the caller's own handler. */
+/**
+ * Two-byte low-window NMI handler address. Caller owns common-region
+ * position-independent code/data and obeys register/stack/RETN/no-mapping
+ * rules; registration only routes vector, controller clock hold is separate.
+ * Native SDCC layout is packed without inserted field padding; multibyte
+ * fields are little-endian. Size/offset assertions pin the layout where
+ * present. This record owns no allocation.
+ */
 struct kos_rt_register_args {
 	uint16_t handler;
 };
@@ -66,7 +66,11 @@ struct kos_rt_register_args {
 /* SYS_RT_RELEASE 11h {} -> 0.  A caller that does not hold the interrupt
  * changes nothing. */
 
-/* SYS_RT_INFO 12h {buffer:u16} -> 0; the record into `buffer`. */
+/**
+ * Two-byte low-window output pointer to writable eight-byte RT snapshot; no
+ * interrupt ownership is acquired. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_rt_info_args {
 	uint16_t buffer;
 };
@@ -75,6 +79,12 @@ struct kos_rt_info_args {
 #define KOS_RT_MINE   1u   /* the caller holds it        */
 #define KOS_RT_OTHER  2u   /* another program holds it   */
 
+/**
+ * Eight-byte RT snapshot of common region/base, held status relative to caller
+ * and reserved0bytes. Nucleus owns route lifetime, caller owns copied
+ * snapshot; no handler validity/timing proof. Native SDCC layout is packed
+ * without inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_rt_info {
 	uint16_t region_base;
 	uint16_t region_size;

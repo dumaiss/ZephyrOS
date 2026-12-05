@@ -191,20 +191,20 @@ class TestKlibcRoutines(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def words(self, name, count, signed=False):
-        bank = self.probe.ram(name)
+        read = self.probe.machine.rd
         base = self.probe.syms[name]
         out = []
         for i in range(count):
-            value = bank[base + 2 * i] | (bank[base + 2 * i + 1] << 8)
+            value = read(base + 2 * i) | (read(base + 2 * i + 1) << 8)
             if signed and value >= 0x8000:
                 value -= 0x10000
             out.append(value)
         return out
 
     def longs(self, name, count):
-        bank = self.probe.ram(name)
+        read = self.probe.machine.rd
         base = self.probe.syms[name]
-        return [int.from_bytes(bytes(bank[base + 4 * i:base + 4 * i + 4]),
+        return [int.from_bytes(bytes(read(base + 4 * i + j) for j in range(4)),
                                "little") for i in range(count)]
 
     def test_unsigned_16_bit_division(self):
@@ -239,11 +239,11 @@ class TestKlibcRoutines(unittest.TestCase):
             self.assertEqual(p, a * b, (a, b))
 
     def test_digit_formatting(self):
-        bank = self.probe.ram("_fmt_out")
+        read = self.probe.machine.rd
         base = self.probe.syms["_fmt_out"]
         cases = self.fmts + self.sfmts + self.lfmts + self.slfmts
         for index, (value, radix, width, pad) in enumerate(cases):
-            raw = bytes(bank[base + 40 * index:base + 40 * index + 40])
+            raw = bytes(read(base + 40 * index + j) for j in range(40))
             text = raw.split(b"\0")[0].decode("ascii")
             self.assertEqual(text, _fmt(value, radix, width, pad),
                              (value, radix, width, pad))
@@ -261,9 +261,9 @@ class TestKlibcRoutines(unittest.TestCase):
         self.assertEqual(results[13:16], [1, 1, 1])
 
     def test_memory_routines(self):
-        bank = self.probe.ram("_mem_out")
+        read = self.probe.machine.rd
         base = self.probe.syms["_mem_out"]
-        got = list(bank[base:base + 64])
+        got = [read(base + i) for i in range(64)]
         want = list(range(64))
         want[4:12] = list(range(0, 8))         # memmove up over itself
         want[20:28] = list(range(24, 32))      # memmove down over itself

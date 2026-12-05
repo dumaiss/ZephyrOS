@@ -1,15 +1,6 @@
-/* KonaOS libkos: the monotonic clock client over the TIMER driver.
- *
- * The clock is the `/dev/timer` publication (abi/kos/protocol.h, class
- * KOS_CLASS_TIMER).  Both operations are descriptor-less: a reading is
- * four bytes of reply payload, so the request carries no buffer and the
- * syscall gate captures nothing.
- *
- * The count has 25.6 µs resolution and wraps after about 30.5 hours;
- * elapsed times are unsigned differences.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * timer.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -20,6 +11,10 @@
  * clock (see timer_wait_us). */
 #define TIMER_STALL_READS 100000u
 
+/**
+ *  Bind timer publication, require TIMER type, return owned handle or error.
+ * @see user/sdk/include/kos/timer.h for caller contract.
+ */
 int timer_open(void)
 {
 	unsigned char type = 0u;
@@ -35,6 +30,11 @@ int timer_open(void)
 	return handle;
 }
 
+/**
+ *  Reject null now; descriptor-free NOW then copy four little-endian payload
+ * bytes only after nonnegative result.
+ * @see user/sdk/include/kos/timer.h for caller contract.
+ */
 int timer_now(int handle, uint32_t *now)
 {
 	struct kos_ipc_request req;
@@ -68,6 +68,11 @@ int timer_now(int handle, uint32_t *now)
 	return 0;
 }
 
+/**
+ *  Convert counts to microseconds using25*counts+3*counts/5 with target
+ * unsigned32 intermediate wrap and truncation.
+ * @see user/sdk/include/kos/timer.h for caller contract.
+ */
 uint32_t timer_us(uint32_t counts)
 {
 	/* 25.6 µs = 25 + 3/5.  The multiplies are shifts and adds, cheaper
@@ -77,6 +82,19 @@ uint32_t timer_us(uint32_t counts)
 	       (((counts << 1) + counts) / 5u);
 }
 
+/**
+ *  Read initial count then poll until unsigned elapsed reaches
+ * floor(us*5/128).
+ * @see user/sdk/include/kos/timer.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Refuse failed initial snapshot before establishing elapsed origin.
+ * 2. Convert requested microseconds DOWN to counts, avoiding intermediate
+ * multiply overflow.
+ * 3. Poll modular elapsed against target; propagate each read error.
+ * 4. Reset stall only after full250-count progress;100000unsuccessful polls
+ * time out.
+ */
 int timer_wait_us(int handle, uint32_t us)
 {
 	uint32_t start;
@@ -86,14 +104,20 @@ int timer_wait_us(int handle, uint32_t us)
 	uint32_t stalled = 0u;
 	int result = timer_now(handle, &start);
 
+	/* Phase 1 — Refuse failed initial snapshot before establishing
+	 * elapsed origin. */
 	if (result < 0) {
 		return result;
 	}
 	/* Microseconds to counts: us * 5 / 128, split so every partial
 	 * product stays inside 32 bits. */
+	/* Phase 2 — Convert requested microseconds DOWN to counts, avoiding
+	 * intermediate multiply overflow. */
 	counts = ((us >> 7) << 2) + (us >> 7) +
 		 ((((us & 0x7Fu) << 2) + (us & 0x7Fu)) >> 7);
 	last = start;
+	/* Phase 3 — Poll modular elapsed against target; propagate each read
+	 * error. */
 	for (;;) {
 		result = timer_now(handle, &now);
 		if (result < 0) {
@@ -105,6 +129,8 @@ int timer_wait_us(int handle, uint32_t us)
 		/* A clock that stops - a dead driver, a channel whose
 		 * interrupt was lost - must not hang the caller: one tick
 		 * has to arrive within this many readings. */
+		/* Phase 4 — Reset stall only after full250-count
+		 * progress;100000unsuccessful polls time out. */
 		if ((now - last) >= KOS_TIMER_COUNTS_PER_TICK) {
 			last = now;
 			stalled = 0u;

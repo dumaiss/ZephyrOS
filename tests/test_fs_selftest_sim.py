@@ -35,7 +35,7 @@ from z80sim import IocCommandPeer
 
 IMAGE_SUBDIR = "build-fs-selftest"
 IMAGE_NAME = "konaos-fs-selftest.bin"
-PLAN = os.path.join("build-fs-selftest", "modules", "drivers.plan.json")
+PLAN = os.path.join("build-fs-selftest", "sys", "modules", "drivers.plan.json")
 
 PASS = "fs-selftest: PASS\r\n"
 FAIL = "fs-selftest: FAIL"
@@ -133,7 +133,7 @@ class TestFsSelftestWritableCard(FsSelftestSimBase):
     def test_boot_and_outcomes(self):
         z, sio = self.boot()
 
-        for line in ("KonaOS 0.0", "platform: Zephyr-80",
+        for line in ("KonaOS 0.0", "platform: Zephyr-80 Mk2",
                      "kernel entry: OK", "serial: OK",
                      "console: driver OK"):
             self.assertIn(line + "\r\n", sio)
@@ -172,18 +172,18 @@ class TestFsSelftestWritableCard(FsSelftestSimBase):
         # The driver's pools: two file slots and one directory slot, all
         # free once the child's leaked handles are gone.
         base = self.driver_base()
-        bank = z.banks[6]
+        bank = lambda address: z.phys[self.driver_physical(z, address)]
         for slot in range(2):
-            self.assertEqual(bank[base + FILE_SLOT_SIZE * slot], 0,
+            self.assertEqual(bank(base + FILE_SLOT_SIZE * slot), 0,
                              "driver file slot %d is still in use" % slot)
-        self.assertEqual(bank[base + 2 * FILE_SLOT_SIZE], 0,
+        self.assertEqual(bank(base + 2 * FILE_SLOT_SIZE), 0,
                          "the driver's directory slot is still in use")
 
         # The kernel's handle table: only the two standard handles the
         # running parent owns may be live.
         table = self.syms["_vfs_handles"]
         live = [index for index in range(VFS_HANDLE_MAX)
-                if z.bank7[table + VFS_DESC_STRIDE * index] != VFS_DESC_FREE]
+                if self.nucleus_bytes(z, table + VFS_DESC_STRIDE * index, 1)[0] != VFS_DESC_FREE]
         self.assertEqual(len(live), 2,
                          "handle table holds %r live entries" % live)
 

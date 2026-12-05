@@ -1,60 +1,43 @@
-# The ROMFS store format
+# Recovery ROMFS
 
-ROMFS is the read-only recovery store in ROM pages 2-7, served by the
-nucleus as `/system`. It holds the boot manifest, the driver images and the
-recovery programs, and it works with no card and before any driver. It is
-deliberately small: no allocator, no writes, no directories. The rules are
-in `docs/architecture.md` section 4.6.
+## Recovery store
 
-## 1. Physical placement
+ROMFS is the immutable recovery/boot container. [romfs.h](../formats/include/romfs.h) owns its byte layout and nucleus API. It supplies driver images/resources and the `/system` FILE provider; it is separate from the mutable filesystem protocol.
 
-The programmed image is eight 64-KiB ROM pages (512 KiB):
+## Addressing the ROM stream
 
-```text
-page 0    boot page   copied to SRAM bank 0 by the reset copier
-page 1    boot page   copied to SRAM bank 7 by the reset copier
-pages 2-7 recovery    ROMFS logical stream windows
-```
+The ROM image reserves physical pages `08h–2Bh` for a logical stream up to 288 KiB. Offsets are relative to the stream, not CPU logical addresses. Runtime reads map ROM source pages through fixed nucleus copy windows; [memory](memory.md) owns DAT geometry.
 
-ROM is never permanently mapped at run time: runtime modes `10`/`11`
-select no ROM at all, and the only mode that reads ROM is mode `00`, in
-which **every** read (including instruction fetch) comes from the
-selected page while every write targets the selected SRAM bank.  A
-ROM-access transition is therefore a short stackless window entered
-through a trampoline `OUT (00h),A` and left through a second `OUT` inside
-a stub that is byte-identical in common SRAM and in every recovery page
-(`EF00h-EF07h`, 8 bytes, mirrored by `tools/pack_image.py`).  Each
-recovery page provides a **48-KiB logical window**:
+## Building and consuming the store
+
+[System generation](../tools/systemgen.py) emits a store manifest. [ROMFS packing](../tools/romfspack.py) emits deterministic metadata/payloads. [Image packing](../tools/pack_image.py) checks placement/capacity. [The reader](../kernel/romfs/romfs.c) validates the whole directory before publication. [The system provider](../kernel/vfs/system.c) exposes FILE reads and enumeration.
+
+### Why ROMFS is a separate storage layer
+
+The machine needs a way to locate its drivers before the normal filesystem provider can offer files. Depending on that provider to load its own executable would create a bootstrap dependency. ROMFS breaks the dependency by placing the required images and data in a compact, directly addressable region of the ROM itself.
+
+The store has no allocation policy, free-space management or update mechanism. Those responsibilities belong to the host constructing the image or to a mutable filesystem once the system is running. The target needs only to establish that the directory is structurally valid, find a named extent and copy a bounded portion of it.
 
 ```text
-recovery pages    6
-window size       0xC000  (48 KiB)
-capacity          0x48000 (288 KiB)
+ recovery stream offset 0
+ ┌─────────────┬───────────────┬─────────────┬─────────────┐
+ │ KRFS header │ directory     │ payload A   │ payload B   │ ...
+ └─────────────┴───────────────┴─────────────┴─────────────┘
+                                 ▲
+ entry: name, media, offset ─────┘
 ```
 
-Logical byte `L` of the stream lives at offset `L % 0xC000` of page
-`2 + L / 0xC000`.  The `C000h-FFFFh` half of every recovery page, and
-every unused byte of a window, is programmed as `FFh` — except the fixed
-ROM-access stub mirror at `EF00h-EF07h`; no logical mapping can ever
-address that half.  Pages 0/1 are never modified by ROMFS placement
-(`tools/pack_image.py` enforces this; the acceptance tests compare the
-boot pages with and without a recovery stream).
+The directory's offsets describe positions within this stream, not CPU addresses and not necessarily positions within a single physical ROM page. A file may begin partway through one page and continue into several others. The reader resolves the requested portion into physical pages and uses the copy windows to make the bytes accessible. It need not map the whole file into the CPU address space.
 
-The geometry is single-sourced in `platform/zephyr80/private/memory.h` /
-`memory.inc` (`KOS_ROM_*`, `KOS_ROMFS_*`); the host tools and mapcheck
-read those declarations, and `tests/test_romfs.py` pins the values.
+Boot and the native namespace use this same store at different levels. The driver loader works with validated image metadata; an application opening a recovery file under /system sees the normal read-only FILE interface with a per-handle cursor. The latter is an adapter over ROMFS rather than another on-disk directory format.
 
-## 2. Logical layout
+## Header and directory records
 
-The logical stream is little-endian and contains, in order:
+The header is 16 bytes: `KRFS`, version 1, entry size 36, file count, directory size, reserved zero and 32-bit image size. Each 36-byte entry has a 24-byte NUL-terminated/zero-padded name, 32-bit logical payload offset and size, 16-bit media flag and reserved zero. Media flags distinguish MOD, EXE and DATA. Header/entry layout and API declarations are in [romfs.h](../formats/include/romfs.h).
 
-```text
-16-byte header
-file_count x 36-byte entries   (directory)
-payloads                       (manifest order, no alignment gaps)
-```
+Payloads follow the directory in manifest order without alignment gaps. Names are ASCII case-folded for lookup, with duplicate/name/extent checks in admission. ROMFS metadata handles are copied immutable records, not open kernel FILE handles.
 
-### 2.1 Header (16 bytes)
+### Header (16 bytes)
 
 | Offset | Size | Field | Value |
 | ---: | ---: | --- | --- |
@@ -66,7 +49,7 @@ payloads                       (manifest order, no alignment gaps)
 | `0Ah` | 2 | `reserved` | `0` |
 | `0Ch` | 4 | `image_size` | total stream bytes |
 
-### 2.2 Directory entry (36 bytes)
+### Directory entry (36 bytes)
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
@@ -76,208 +59,38 @@ payloads                       (manifest order, no alignment gaps)
 | `20h` | 2 | `flags` |
 | `22h` | 2 | `reserved` (`0`) |
 
-Names are stored exactly as written (native names, not 8.3). A name
-must be 1..23 bytes of printable ASCII (`20h-7Eh`) followed by at least
-one NUL byte; all padding bytes are zero.  Duplicate names are rejected
-by the host tool, and so are two names that differ only in ASCII case:
-the one ROMFS lookup matches case-insensitively, so such a pair would be
-ambiguous.
+Media values are 1 for MOD, 2 for EXE and 3 for DATA. A name uses 1–23 printable ASCII bytes followed by NUL and zero padding. Duplicate names under ASCII case folding would make lookup ambiguous.
 
-Flags/media types: `MOD = 1`, `EXE = 2`, `DATA = 3`.  Any other value is
-rejected by both the tool and the kernel.
+## Offset translation
 
-Payloads are packed in manifest order immediately after the complete
-table, with no gaps or alignment padding.  `logical_offset` must be at
-least `16 + directory_size` (table/payload overlap is rejected) and
-`offset + size` must not exceed `image_size` in 32-bit arithmetic.
+A stream offset resolves to `page = 08h + offset/2000h`, within-page offset `offset & 1FFFh`. There are 36 capacity pages; the actual payload can end earlier. A singleton 128-byte nucleus staging array serves metadata/diagnostics. File reads can copy directly into destination page lists rather than staging the payload.
 
-## 3. Manifest and host tooling
+### Checking an extent by hand
 
-`tools/romfspack.py` builds, validates, and inspects the stream:
+With two entries, the directory is 72 bytes and the first payload can start at stream offset 88. A payload that begins at 1FF0h crosses from physical ROM page 08h to 09h after its first sixteen bytes. Read those sixteen, advance the destination, then resume at offset zero of the next ROM page. Check file-relative offset and remaining length before translating to a page. An extent reaching past the declared image size or starting inside the directory must be refused.
 
-```sh
-python3 tools/romfspack.py pack <manifest.json> <recovery.romfs> [--objdir DIR]
-python3 tools/romfspack.py validate <recovery.romfs>
-python3 tools/romfspack.py dump <recovery.romfs>
-```
+## Validation and reads
 
-The manifest is JSON:
+Initialization validates header, directory geometry, all entries/names and extents, then publishes ready state. Lookup returns copied file metadata. Bounded read refuses requests outside a validated file rather than clamping; zero length at exact end is accepted.
 
-```json
-{
-  "format": "romfs-v1",
-  "files": [
-    {"name": "sio.mod", "type": "MOD", "path": "sio.mod"}
-  ]
-}
-```
+The reader splits at 8 KiB ROM page boundaries. DATA-only driver resource callbacks reject MOD/EXE entries and lengths above their 16-bit limit. `/system` supplies per-handle cursors, EOF clamping and read-only FILE semantics above the lower strict reader.
 
-Input paths resolve against `--objdir` (default: the manifest directory).
-The manifest is generated: `tools/systemgen.py` writes `build/store.json`
-from the image's `systems/<name>.json`, in one canonical order - the
-selected driver images in load order, `drivers.man`, then the store's own
-files. The production store carries the six driver images, `drivers.man`,
-`monitor.exe` and the exerciser's programs; an acceptance image's store
-adds its fixtures. The subsystem store's `crosspage.bin` (byte `i` is
-`(i & 0xFF) ^ ((i >> 8) & 0xFF)`, `0xC040` bytes) spans a 48-KiB window
-boundary on purpose.
+## Staging and window lifetime
 
-`pack` produces deterministic output and prints a human-readable map with
-logical range, physical ROM page/range, type, size, and SHA-256 per file:
+Reader staging and copy windows are serialized nucleus resources. A staging pointer is invalidated by the next access. Caller-owned destination/page lists must survive remaps and have their own validated extents. ROM is read-only and there is no mode-switch shadow-copy trampoline or recovery bank-number convention.
 
-```text
-  sio.mod                MOD       457  00000034h-000001FCh  page 2 0034h-01FCh
-                          sha256 2543e08e...d36dd5
-```
+## Corruption and partial output
 
-`pack`/`validate` reject, deterministically: duplicate, empty, overlong,
-non-printable or unterminated names; names containing `/`; names that
-collide case-insensitively;
-unsupported flags; missing inputs; nonzero reserved fields;
-table/payload overlap and overlapping payloads; 32-bit wrap; truncated
-or padded images; capacity excess; mismatched `directory_size`; and any
-logical mapping into a page's `C000h-FFFFh` half (structurally
-impossible within capacity, re-checked defensively).
+Corrupt metadata keeps ready state clear and prevents normal boot. Lower read errors or a later copy boundary can leave partial output; no buffer rollback is promised. Enumeration can collapse an entry-read refusal to end-of-directory as its source contract states. `/system` writes/truncation return read-only refusal.
 
-`tools/pack_image.py` consumes `build/recovery.romfs` (produced from the
-selected manifest), places it across pages 2-7, fills every unused byte
-with `FFh`, rejects a stream shorter than a header or larger than the
-capacity, and emits per-page hashes plus the ROMFS placement in
-`konaos*.manifest.json`.
+## ROM capacity
 
-## 4. Kernel interface
+Recovery capacity is `36 * 8192 = 294912` bytes. Image size remains 512 KiB. Metadata staging is 128 bytes; the lower stream API has bounded target count/address representation. These limits do not imply every recovery byte is occupied or every API accepts a 288 KiB transfer.
 
-`formats/include/romfs.h` defines the small allocation-free API:
+## Implementation locator
 
-```c
-int romfs_init(void);
-int romfs_lookup_ci(const char *name, romfs_file_t *out);
-int romfs_read(const romfs_file_t *file, uint32_t offset, void *dst,
-               uint16_t length);
-int romfs_entry_at(uint16_t index, romfs_file_t *out, char *name,
-                   uint16_t name_size);
-```
+[Format/API](../formats/include/romfs.h) · [Reader](../kernel/romfs/romfs.c) · [System FILE provider](../kernel/vfs/system.c) · [Module loader](../kernel/driver/driver_loader.c) · [ROMFS packer](../tools/romfspack.py) · [Image packer](../tools/pack_image.py)
 
-* `romfs_init()` reads the header and the complete directory through the
-  ROM-access primitive and validates everything before publishing the
-  filesystem.  A malformed image is rejected as a whole: no lookup or
-  read can ever be driven by unvalidated metadata, and a corrupt image
-  never drives a latch value or an executable address.
-* `romfs_lookup_ci()` is **the** ROMFS lookup: it scans entries in order
-  and compares names with ASCII case folding. There is no case-sensitive
-  variant; the `/system` provider, the loader and the exec path all use
-  it.  It returns `-KOS_ENOENT`
-  for absent names and `-KOS_EINVAL` for an over-long component.
-* `romfs_read()` is strictly bounded: `offset <= size` and
-  `length <= size - offset` are enforced in 32-bit arithmetic before
-  anything is narrowed.  `offset == size` with `length == 0` is a clean
-  EOF read (returns 0); any request that would read past EOF is rejected
-  with `-KOS_EINVAL`.  Reads may cross 48-KiB window boundaries; they are
-  split internally at window edges and at the 128-byte staging size.
-* `romfs_entry_at()` returns the entry at a validated index with its
-  name, so the `/system` provider can enumerate the store without
-  duplicating layout knowledge.
+## Further reading
 
-`kernel/romfs/` is a metadata and byte reader only; the namespace view of
-it is the `/system` provider (`docs/vfs.md`).
-
-`kernel/romfs/romfs.c` avoids 32-bit division (window index by repeated
-subtraction) and 32-bit multiplication (`count x 36` by shifts), so the
-freestanding build needs no runtime library. Its state is fixed-core data;
-none of it is read while ROM is visible.
-
-## 5. ROM-access primitive
-
-`kernel/romfs/rom_access.asm` is the only code that changes the memory
-mapping for ROMFS.  Its fixed transition block is linked in the
-permanent common region (`_COMMON` at `EEFEh-EF07h`), as are its staging
-buffer and saved transition state (`_COMMON_DATA`; sizes are declared in
-`platform/zephyr80/private/memory.h` and `memory.inc` and enforced by `tools/mapcheck.py`).
-There is deliberately no transition stack: the mode-00 window is
-stackless by construction.
-
-Its contract:
-
-```text
-uint8_t rom_access_copy(const struct rom_access_req *req);   /* A = 0/err */
-```
-
-1. read and validate the request: page in `2..7`, length in `1..128`,
-   `offset + length <= 0xC000` with no 16-bit wrap;
-2. refuse reentry (`KOS_EBUSY`) before touching any state;
-3. lock interrupts, capturing the exact IFF2 state (`ld a,i` then `di`);
-4. save the exact caller latch byte;
-5. arm the stub registers: `HL` = window source, `DE` = staging
-   destination, `BC` = length, `A` = mode-00 latch (`page << 5`, bank 0),
-   `A'` = exact caller latch;
-6. jump to the trampoline at `EEFEh`: `OUT (00h),A` selects mode 00, and
-   the next instruction fetch comes from the mirrored stub in the
-   selected ROM page;
-7. the stub (`EF00h`): `LDIR` copies ROM -> SRAM bank 0 staging, then
-   `EX AF,AF'` / `OUT (00h),A` restores the exact caller latch before any
-   stack access could happen;
-8. a common epilogue clears the busy flag, restores the exact IFF state,
-   and returns `0`.
-
-Consequences enforced by tests:
-
-* between the two `OUT`s the CPU executes only the eight mirrored stub
-  bytes, performs no stack access, and reads no SRAM variable (every
-  input travels in registers); the linked-byte simulation pins every
-  mode-00 step to the stub extent and rejects any SP movement;
-* the stub bytes in every recovery page match the linked common copy
-  byte-for-byte (checked by the packer pattern/mirror rules and the
-  artifact tests);
-* the routine is non-reentrant; a busy flag (initialized to 0 by a `.db`,
-  because `.ds` bytes are `FFh` in the ROM image) rejects nested calls;
-* invalid page/offset/length combinations cannot change the mapping,
-  cannot read outside the configured recovery pages, and cannot modify
-  the staging buffer;
-* the exact latch byte (including the SRAM bank field) and the exact IFF
-  state are restored, and the caller stack is untouched.
-
-The staging destination works because the mode-00 latch selects SRAM
-bank 0: mode-00 writes land in bank 0 across the whole 64-KiB space, so
-the common region stays writable while reads come from ROM.  Bank 7 is
-never addressable during the copy, and no byte of `2000h-DFFFh` is
-executed, returned into, or stacked on.
-
-## 6. Reader integration
-
-The reader is **fixed core** and serves two callers, both
-compiled against `formats/include/romfs.h`:
-
-* `kernel/vfs/system.c` - the `/system` provider: `romfs_lookup_ci()`,
-  `romfs_entry_at()` and `romfs_copy_logical()` behind an in-process
-  `FILE` endpoint, so a bound `/system` handle is served without a bank-6
-  driver;
-* `kernel/driver/driver_loader.c` - the resident loader: it reads
-  `drivers.man`, then each container's header, tables and segment images
-  through `romfs_read()`, staging every copy in chunks through the common
-  application-bank copy gate.
-
-The reader's own access primitive is unchanged: every read goes through
-the mode-00 ROM window (`kernel/romfs/rom_access.asm`), which restores the
-exact latch, interrupt state and stack of its caller, so a corrupt
-recovery image fails through the early console before any driver code
-runs:
-
-```text
-vfs_init()                   fail -> romfs_diagnose() +
-                                    panic("romfs: corrupt recovery image")
-driver_load_all("drivers.man")
-                             fail -> "driver loader: <name>: <what>"
-```
-
-## 7. Acceptance evidence map
-
-| Property | Evidence |
-| --- | --- |
-| deterministic packing, map, SHA-256 | `tests/test_romfs.py` (`pack`/`validate`/`dump`, reproducibility, rejections) |
-| placement in pages 2-7, boot pages untouched, capacity/window rules | `tests/test_romfs.py`, `tests/test_pack_image.py`, `tests/test_validation_cli.py` |
-| valid kernel reader, EOF/bound semantics, corrupt-metadata rejection | `tests/test_romfs_sim.py` (mutated header/table replays) |
-| exact latch/IFF restoration, stackless mode-00 window pinned to the mirrored stub, reentry and bounds rejection | `tests/test_romfs_sim.py` (ROM-access primitive replays + `RomWindowWatcher`) |
-| source-backed loading, reject-before-allocate, byte-identity with `sio.mod` | `tests/test_romfs_sim.py`, `tests/test_romfs.py` |
-| ROMFS as the `/system` root (in-process `FILE` endpoint, nucleus): one case-folded lookup, `/` the only directory, read-only semantics, `KOS_ENOTDIR`/`KOS_ENOENT` for deeper paths, `KOS_EROFS` for writes | `tests/test_fs_selftest_sim.py` (`make fs-selftest`: the `/system` stat/open/read/close outcomes) |
-| the single case-folded lookup resolves every spelling | `tests/test_romfs_sim.py` (case variants of `sio.mod`) |
-| corrupt image panics before module execution | `tests/test_romfs_sim.py`, image marker tests |
+[Boot](boot.md) · [Memory](memory.md) · [VFS](vfs.md) · [Files](filesystem.md) · [MOD](module-format.md) · [EXE](exe-format.md)

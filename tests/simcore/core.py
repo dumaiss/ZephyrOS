@@ -1,10 +1,13 @@
-"""The C Z80 core behind the Python `Z80` API (ctypes side).
+"""The simulator's C Z80 core (ctypes side).
 
-`make_core_class(Z80, Ctc)` returns a subclass of the Python `Z80` whose
-registers and counters live in the C `struct core` (z80core.h) and whose
-`step()` runs the C core.  Memory stays the Python bytearrays: the core
-writes through their buffers, so `z.bank0[...]` and `z.rd()` see the same
-bytes.  Ports other than the latch's model call the instance's `io_in` /
+`make_core_class(Machine, Ctc, tables)` returns `z80sim.Z80`: a subclass of
+the board class `z80sim.Machine` whose registers and counters live in the
+C `struct core` (z80core.h) and whose `step()` and `run()` run the C core.  Memory stays the Python bytearrays: the core
+writes through their buffers, so `z.phys[...]` and `z.rd()` see the same
+bytes. The instance keeps its mapper state (16 entries, the
+control bits) in the C struct and the 1 MiB physical array in `z.phys`;
+`z.mapper` is a view that reads and writes that state, and translates
+through the C core.  Ports other than the mapper call the instance's `io_in` /
 `io_out` attributes, so wrappers installed on an instance (the CTC's, a
 test's) keep working.  An attached CTC moves its counting state into C;
 the V9958 frame clock calls back into Python while its period is set.
@@ -18,7 +21,7 @@ import os
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 LIBRARY = os.path.join(ROOT, "build", "sim", "libz80core.so")
 
-CORE_OK, CORE_PYERR, CORE_EXIT, CORE_KEYERR, CORE_INDEXERR = range(5)
+CORE_OK, CORE_PYERR, CORE_EXIT, CORE_INDEXERR = range(4)
 RUN_REASONS = ("limit", "stop", "out", "halt")
 
 IO_IN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
@@ -31,7 +34,7 @@ REGISTERS = ("a", "f", "b", "c", "d", "e", "h", "l",
              "alt_d", "alt_e", "alt_h", "alt_l",
              "pc", "sp", "ix", "iy", "i", "im")
 FLAGS = ("iff1", "iff2", "halted", "int_pending")
-COUNTERS = ("int_vector", "ei_delay", "latch")
+COUNTERS = ("int_vector", "ei_delay")
 
 
 class CtcChannelState(ctypes.Structure):
@@ -58,13 +61,9 @@ class CoreState(ctypes.Structure):
     _fields_ = ([(name, ctypes.c_int32) for name in REGISTERS] +
                 [(name, ctypes.c_int32) for name in
                  ("iff1", "iff2", "halted", "int_pending", "int_vector",
-                  "ei_delay", "latch", "revision")] +
+                  "ei_delay")] +
                 [("cycles", ctypes.c_int64),
                  ("tstates", ctypes.c_int64),
-                 ("bank", ctypes.c_void_p * 8),
-                 ("bank_len", ctypes.c_int64 * 8),
-                 ("rom", ctypes.c_void_p * 8),
-                 ("rom_len", ctypes.c_int64 * 8),
                  ("one_t", ctypes.c_int32 * 256),
                  ("ed_t", ctypes.c_int32 * 256),
                  ("dd_t", ctypes.c_int32 * 256),
@@ -89,7 +88,94 @@ class CoreState(ctypes.Structure):
                  ("rt_hz", ctypes.c_int64),
                  ("rt_acc", ctypes.c_int64),
                  ("rt_ticks", ctypes.c_int64),
-                 ("nmi_count", ctypes.c_int64)])
+                 ("nmi_count", ctypes.c_int64),
+                 ("dat_bank", ctypes.c_int32),
+                 ("map_enable", ctypes.c_int32),
+                 ("dat_strict", ctypes.c_int32),
+                 ("dat", ctypes.c_int32 * 16),
+                 ("phys", ctypes.c_void_p),
+                 ("phys_len", ctypes.c_int64),
+                 ("prof", ctypes.c_void_p)])
+
+
+# The optional profiler (z80core.h, struct core_prof): Mk2 only.
+PROF_PHYS = 1 << 20
+PROF_CTX_MAX = 16
+PROF_CLASSES = 8
+MASK_OWNER_NMI = PROF_PHYS
+
+
+class ProfState(ctypes.Structure):
+    _fields_ = ([(name, ctypes.c_int32) for name in
+                 ("enabled", "ctx", "nctx", "nmi_ctx", "irq_ctx",
+                  "nmi_depth", "irq_depth", "masked")] +
+                [("mask_start", ctypes.c_int64),
+                 ("mask_owner", ctypes.c_int32),
+                 ("mask_worst_owner", ctypes.c_int32)] +
+                [(name, ctypes.c_int64) for name in
+                 ("mask_worst", "mask_worst_start", "mask_total",
+                  "mask_sections", "nmi_takes", "irq_takes")] +
+                [("accept_t", ctypes.c_int64 * 2),
+                 ("idle_t", ctypes.c_int64 * PROF_CTX_MAX),
+                 ("cls_t", (ctypes.c_int64 * PROF_CLASSES) * PROF_CTX_MAX),
+                 ("t", ctypes.c_void_p),
+                 ("n", ctypes.c_void_p),
+                 ("cls", ctypes.c_void_p),
+                 ("mask_t", ctypes.c_void_p),
+                 ("mask_n", ctypes.c_void_p),
+                 ("mask_max", ctypes.c_void_p),
+                 ("merged_ticks", ctypes.c_int64),
+                 ("merged_pa", ctypes.c_int32),
+                 ("pad", ctypes.c_int32)])
+
+
+class Profile:
+    """A profiler attached to a Mk2 `Z80` (`z.profile = Profile(z, n)`
+    or `Profile(z, n).attach()`): `nctx` host contexts plus the two the
+    core selects itself, `nmi_ctx` and `irq_ctx` (the last two).  The
+    arrays are the C core's own memory; `enabled` starts it, `ctx`
+    selects the host context, `cls` (a bytearray view) classes physical
+    addresses.  Detached it costs the core one test a step."""
+
+    def __init__(self, z, nctx):
+        total = nctx + 2
+        if total > PROF_CTX_MAX:
+            raise ValueError("at most %d host contexts" % (PROF_CTX_MAX - 2))
+        self.z = z
+        self.state = ProfState()
+        self.state.nctx = total
+        self.state.nmi_ctx = nctx
+        self.state.irq_ctx = nctx + 1
+        self._t = (ctypes.c_uint64 * (total * PROF_PHYS))()
+        self._n = (ctypes.c_uint32 * PROF_PHYS)()
+        self._cls = (ctypes.c_uint8 * PROF_PHYS)()
+        self._mask_t = (ctypes.c_uint64 * (PROF_PHYS + 1))()
+        self._mask_n = (ctypes.c_uint32 * (PROF_PHYS + 1))()
+        self._mask_max = (ctypes.c_uint32 * (PROF_PHYS + 1))()
+        for name in ("t", "n", "cls", "mask_t", "mask_n", "mask_max"):
+            setattr(self.state, name,
+                    ctypes.addressof(getattr(self, "_" + name)))
+        self.cls = memoryview(self._cls).cast("B")
+
+    def attach(self):
+        self.z._c.prof = ctypes.addressof(self.state)
+        object.__setattr__(self.z, "_profile", self)
+        return self
+
+    def detach(self):
+        self.z._c.prof = None
+        object.__setattr__(self.z, "_profile", None)
+
+    def arrays(self):
+        """(t, n, mask_t, mask_n, mask_max) as numpy arrays over the
+        core's memory: t is [contexts][PROF_PHYS]."""
+        import numpy
+        total = self.state.nctx
+        return (numpy.ctypeslib.as_array(self._t).reshape(total, PROF_PHYS),
+                numpy.ctypeslib.as_array(self._n),
+                numpy.ctypeslib.as_array(self._mask_t),
+                numpy.ctypeslib.as_array(self._mask_n),
+                numpy.ctypeslib.as_array(self._mask_max))
 
 
 _lib = None
@@ -97,12 +183,12 @@ _lib = None
 
 def library():
     """The loaded core library; a missing build is an error naming its
-    target, never a silent fallback to the Python core."""
+    target."""
     global _lib
     if _lib is None:
         if not os.path.isfile(LIBRARY):
             raise RuntimeError(
-                "KOS_SIM_CORE=c: %s is missing; run `make sim-core`"
+                "the simulator core %s is missing; run `make sim-core`"
                 % LIBRARY)
         lib = ctypes.CDLL(LIBRARY)
         lib.core_step.argtypes = [ctypes.POINTER(CoreState)]
@@ -113,9 +199,16 @@ def library():
         lib.core_accept.restype = ctypes.c_int
         lib.core_run.argtypes = [ctypes.POINTER(CoreState), ctypes.c_int64,
                                  ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
-                                 ctypes.c_int, ctypes.c_int,
                                  ctypes.POINTER(ctypes.c_int64)]
         lib.core_run.restype = ctypes.c_int
+        lib.core_rd.argtypes = [ctypes.POINTER(CoreState), ctypes.c_int]
+        lib.core_rd.restype = ctypes.c_int
+        lib.core_wr.argtypes = [ctypes.POINTER(CoreState), ctypes.c_int,
+                                ctypes.c_int]
+        lib.core_wr.restype = None
+        lib.core_translate.argtypes = [ctypes.POINTER(CoreState),
+                                       ctypes.c_int]
+        lib.core_translate.restype = ctypes.c_int
         _lib = lib
     return _lib
 
@@ -194,8 +287,36 @@ class _CounterView:
         return repr(list(self._a))
 
 
-def make_core_class(Z80, Ctc, tables):
-    """The C-core subclass of the Python `Z80`.  `tables` is
+class _EntryView:
+    """`Mk2Mapper.entries`: a list-like view of the C int32[16]."""
+
+    def __init__(self, array):
+        self._a = array
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return list(self._a)[index]
+        return self._a[index]
+
+    def __setitem__(self, index, value):
+        self._a[index] = value
+
+    def __len__(self):
+        return len(self._a)
+
+    def __iter__(self):
+        return iter(list(self._a))
+
+    def __eq__(self, other):
+        return list(self._a) == list(other)
+
+    def __repr__(self):
+        return repr(list(self._a))
+
+
+def make_core_class(Machine, Ctc, tables):
+    """The simulator's `Z80`: the board class `Machine` (z80sim.py) with
+    the C core's registers, stepping, interrupts and clock.  `tables` is
     (ONE_BYTE_T, ED_T, DD_T, ED_BLOCK, INTERRUPT_TSTATES)."""
     one_t, ed_t, dd_t, ed_block, interrupt_tstates = tables
     lib = library()
@@ -214,13 +335,53 @@ def make_core_class(Z80, Ctc, tables):
         def advance(self, tstates):
             raise AssertionError("a C-bound CTC is advanced by the core")
 
-    class CZ80(Z80):
-        """The Python Z80 API over the C core."""
+    class MapperView(Machine.Mapper):
+        """A Mk2Mapper whose state lives in the C core and whose
+        translation runs there; reset, I/O decode and the entry pattern
+        are Mk2Mapper's (z80sim.py)."""
+
+        def __init__(self, cpu, seed, strict):
+            object.__setattr__(self, "_cpu", cpu)
+            object.__setattr__(self, "_s", cpu._c)
+            super().__init__(seed, strict)
+
+        def _make_entries(self):
+            return _EntryView(self._s.dat)
+
+        @property
+        def dat_bank(self):
+            return self._s.dat_bank
+
+        @dat_bank.setter
+        def dat_bank(self, value):
+            self._s.dat_bank = int(value)
+
+        @property
+        def map_enable(self):
+            return self._s.map_enable
+
+        @map_enable.setter
+        def map_enable(self, value):
+            self._s.map_enable = int(value)
+
+        @property
+        def strict(self):
+            return bool(self._s.dat_strict)
+
+        @strict.setter
+        def strict(self, value):
+            self._s.dat_strict = 1 if value else 0
+
+        def physical(self, la):
+            return lib.core_translate(ctypes.byref(self._s), int(la))
+
+    class CZ80(Machine):
+        """The board with the C core as its CPU."""
 
         CORE = "c"
 
-        def __init__(self, page0, page1, rom_pages=None,
-                     decoder_revision=13):
+        def __init__(self, page0, page1, board="mk2", mapper_seed=1,
+                     mapper_strict=True):
             c = CoreState()
             object.__setattr__(self, "_c", c)
             object.__setattr__(self, "_ctc", None)
@@ -232,7 +393,6 @@ def make_core_class(Z80, Ctc, tables):
                 c.dd_t[n] = dd_t.get(n, 4)
                 c.ed_block[n] = 1 if n in ed_block else 0
             c.interrupt_tstates = interrupt_tstates
-            c.revision = decoder_revision
             c.stop_out_port = -1
 
             def io_in(port):
@@ -270,29 +430,30 @@ def make_core_class(Z80, Ctc, tables):
                          ACCEPT(accept))
             object.__setattr__(self, "_callbacks", callbacks)
             c.io_in, c.io_out, c.clock, c.accept = callbacks
-            super().__init__(page0, page1, rom_pages, decoder_revision)
+            super().__init__(page0, page1, board, mapper_seed, mapper_strict)
             self._bind_memory()
+
+        def _make_mapper(self, seed, strict):
+            return MapperView(self, seed, strict)
+
+        def rd(self, addr):
+            value = lib.core_rd(ctypes.byref(self._c), int(addr) & 0xFFFF)
+            if self._c.err:
+                self._raise(self._c.err)
+            return value
+
+        def wr(self, addr, v):
+            lib.core_wr(ctypes.byref(self._c), int(addr) & 0xFFFF,
+                        int(v) & 0xFF)
+            if self._c.err:
+                self._raise(self._c.err)
 
         def _bind_memory(self):
             c = self._c
-            views = []
-            for bank in range(8):
-                data = self._sram(bank)
-                view = (ctypes.c_char * len(data)).from_buffer(data)
-                views.append(view)
-                c.bank[bank] = ctypes.addressof(view)
-                c.bank_len[bank] = len(data)
-            for page in range(8):
-                data = self.rom.get(page)
-                if data is None:
-                    c.rom[page] = None
-                    c.rom_len[page] = 0
-                    continue
-                view = (ctypes.c_char * len(data)).from_buffer(data)
-                views.append(view)
-                c.rom[page] = ctypes.addressof(view)
-                c.rom_len[page] = len(data)
-            object.__setattr__(self, "_views", views)
+            view = (ctypes.c_char * len(self.phys)).from_buffer(self.phys)
+            c.phys = ctypes.addressof(view)
+            c.phys_len = len(self.phys)
+            object.__setattr__(self, "_views", [view])
 
         # -- attached models ------------------------------------------
         @property
@@ -343,8 +504,6 @@ def make_core_class(Z80, Ctc, tables):
                 raise exc
             if err == CORE_EXIT:
                 raise SystemExit(c.msg.decode("ascii"))
-            if err == CORE_KEYERR:
-                raise KeyError(c.err_arg)
             raise IndexError("bytearray index out of range")
 
         def step(self):
@@ -360,18 +519,21 @@ def make_core_class(Z80, Ctc, tables):
             if self._c.err:
                 self._raise(self._c.err)
 
-        def run(self, limit, stops=None, delay=None, check_first=True,
+        def run(self, limit, stops=None, check_first=True,
                 out_port=None, halt=False):
-            """See the Python Z80.run.  Returns (reason, iterations)."""
+            """Up to `limit` iterations of: a stop check (PC in the
+            StopSet `stops`; not on the first iteration unless
+            `check_first`), then one step.  After the step the run also
+            ends when it wrote `out_port`, or when `halt` is set and the CPU
+            is halted.  Returns (reason, iterations done): "limit", "stop"
+            (before that iteration), "out" or "halt" (after it)."""
             self._sync()
             c = self._c
             done = ctypes.c_int64(0)
-            delay_addr, delay_latch = delay if delay else (-1, 0)
             c.stop_out_port = -1 if out_port is None else out_port
             reason = lib.core_run(ctypes.byref(c), limit,
                                   stops.bits if stops is not None else None,
-                                  1 if check_first else 0, delay_addr,
-                                  delay_latch, 1 if halt else 0,
+                                  1 if check_first else 0, 1 if halt else 0,
                                   ctypes.byref(done))
             c.stop_out_port = -1
             if reason < 0:

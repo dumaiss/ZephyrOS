@@ -1,21 +1,31 @@
-/* KonaOS klibc: the stream positioning group.
- *
- * `fseek` flushes pending writes (so the SDK handle's position is the
- * logical one), discards the read buffer, calls the SDK `seek` and
- * clears EOF; `ftell` is the logical position the stream keeps, so it
- * accounts for the bytes buffered but not yet consumed or written.
- * `fflush(NULL)` flushes every open stream and the console.
+/**
+ * fseek.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
 #include "stdio_internal.h"
 
+/**
+ *  Require live stream and SET/CUR/END, else EINVAL.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Validate pointer/origin before touching buffer or provider.
+ * 2. Flush pending output first; refusal stops before discarding input.
+ * 3. Discard input and clear EOF before seek; no rollback on later refusal.
+ * 4. Use logical absolute target for SET/CUR, provider END for file length.
+ * 5. On failure preserve old logical pos and mark ERR; on success publish
+ * returned position.
+ */
 int fseek(FILE *stream, long offset, int whence)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
 	long result;
 
+	/* Phase 1 — Validate pointer/origin before touching buffer or
+	 * provider. */
 	if (s == (struct kos_stream *)0) {
 		return -KOS_EINVAL;
 	}
@@ -23,17 +33,23 @@ int fseek(FILE *stream, long offset, int whence)
 	    whence != SEEK_END) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2 — Flush pending output first; refusal stops before
+	 * discarding input. */
 	result = kos_stream_push(s);
+	/* Phase 5 — On failure preserve old logical pos and mark ERR; on
+	 * success publish returned position. */
 	if (result < 0) {
 		return (int)result;
 	}
+	/* Phase 3 — Discard input and clear EOF before seek; no rollback on
+	 * later refusal. */
 	s->count = 0u;
 	s->next = 0u;
 	s->state &= (unsigned char)~KOS_STREAM_EOF;
+	/* Phase 4 — Use logical absolute target for SET/CUR, provider END for
+	 * file length. */
 	if (whence != SEEK_END) {
-		/* The buffer is gone and the pending writes are out, so
-		 * the logical position and the handle's agree: one
-		 * absolute seek reaches any origin. */
+
 		long target = whence == SEEK_CUR ? s->pos + offset :
 						      offset;
 
@@ -50,6 +66,11 @@ int fseek(FILE *stream, long offset, int whence)
 	return 0;
 }
 
+/**
+ *  Return the live stream logical byte position, accounting for unread or
+ * pending bytes, or-1 for NULL/handle0.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ */
 long ftell(FILE *stream)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
@@ -57,6 +78,11 @@ long ftell(FILE *stream)
 	return s == (struct kos_stream *)0 ? -1L : s->pos;
 }
 
+/**
+ *  For a live stream, ignore fseek(0,SET) result then clear ERR even on
+ * failure.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ */
 void rewind(FILE *stream)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
@@ -68,10 +94,20 @@ void rewind(FILE *stream)
 	s->state &= (unsigned char)~KOS_STREAM_ERR;
 }
 
+/**
+ *  For nonnull live stream push pending writes, else EINVAL.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Handle one explicit stream through live-pointer macro, rejecting invalid input.
+ * 2. For NULL traverse every live stream and retain first negative push, continuing after failures.
+ * 3. Always try console after streams; retain first negative result without claiming durable output.
+ */
 int fflush(FILE *stream)
 {
 	int result = 0;
 
+	/* Phase 1 — Handle one explicit stream through live-pointer macro, rejecting invalid input. */
 	if (stream != (FILE *)0) {
 		struct kos_stream *s = KOS_STREAM_SLOT(stream);
 
@@ -79,6 +115,7 @@ int fflush(FILE *stream)
 						     kos_stream_push(s);
 	}
 	{
+		/* Phase 2 — For NULL traverse every live stream and retain first negative push, continuing after failures. */
 		unsigned int i;
 
 		for (i = 0u; i < KOS_STREAM_MAX; ++i) {
@@ -92,6 +129,7 @@ int fflush(FILE *stream)
 		}
 	}
 	{
+		/* Phase 3 — Always try console after streams; retain first negative result without claiming durable output. */
 		int flushed = console_flush();
 
 		if (flushed < 0 && result == 0) {

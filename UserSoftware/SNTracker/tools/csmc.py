@@ -30,6 +30,11 @@ class CsmCompileError(ValueError):
 
 @dataclass
 class CompiledInstrument:
+    """Mutable layer-facing compiled instrument metadata, without playback ownership.
+
+    number is ZTR instrument index; release_ticks/active_release describe gate tail;
+    level_ceiling is SN loudness 0..15. Values retained without validation; Compiler
+    owns rows and shares them among event helpers for compilation lifetime."""
     number: int
     release_ticks: int
     active_release: bool
@@ -38,6 +43,12 @@ class CompiledInstrument:
 
 @dataclass
 class AllocationUnit:
+    """Mutable logical layer/route voice demand used by allocator.
+
+    key/layer/route identify demand, candidates is ordered channel tuple, required
+    selects mandatory admission, activity is immutable active-row set. hard_channel
+    optionally pins voice; tone3_noise reserves same-chip tone2 resource while active.
+    Construction retains values without checks; no physical device/voice is acquired."""
     key: str
     layer: str
     route: str
@@ -49,7 +60,10 @@ class AllocationUnit:
 
 
 def value(node: Any) -> Any:
-    """Unwrap a language-model expression node into plain Python values."""
+    """Return plain values recursively unwrapped from borrowed semantic expression dict.
+
+    Non-dict/unknown kind passes through; arrays/calls get new containers, scalars/
+    references return stored fields. Missing expected keys raise KeyError; no mutation."""
     if not isinstance(node, dict):
         return node
     kind = node.get("kind")
@@ -65,11 +79,16 @@ def value(node: Any) -> Any:
 
 
 def properties(node: dict[str, Any]) -> dict[str, Any]:
+    """Return new name->unwrapped value map from borrowed node.properties(default empty)."""
     return {name: value(item) for name, item in node.get("properties", {}).items()}
 
 
 def require_integer(props: dict[str, Any], name: str, context: str, minimum: int | None = None,
                     maximum: int | None = None, default: int | None = None) -> int:
+    """Return props[name] or default after optional inclusive min/max checks.
+
+    context labels CsmCompileError on non-int/range refusal. bool passes int test.
+    minimum/maximum/default None mean unbounded/missing; inputs remain unchanged."""
     item = props.get(name, default)
     if not isinstance(item, int):
         raise CsmCompileError(f"{context}: {name} must be an integer")
@@ -81,6 +100,11 @@ def require_integer(props: dict[str, Any], name: str, context: str, minimum: int
 
 
 def expand_expression(expression: dict[str, Any], patterns: dict[str, Any]) -> list[list[list[dict[str, Any]]]]:
+    """Return expanded bars/slots/event dicts from expression and patterns mapping.
+
+    Copy literal event dicts shallowly; repeats reuse bar/list references. Recursively
+    expand named terms; validated acyclic model is caller precondition. Unknown kind
+    raises CsmCompileError; missing names/recursion errors propagate. No files/mutation."""
     bars: list[list[list[dict[str, Any]]]] = []
     for term in expression["terms"]:
         repeat = term.get("repeat", 1)
@@ -98,6 +122,10 @@ def expand_expression(expression: dict[str, Any], patterns: dict[str, Any]) -> l
 
 
 def note_number(token: str, transpose: int, playback_transpose: int) -> int:
+    """Return ZTR note index for lowercase pitch token plus two transpose conventions.
+
+    transpose adds semitones to MIDI; playback_transpose is subtracted with base 12.
+    CsmCompileError rejects spelling or result outside 0..95. No state mutation."""
     match = re.fullmatch(r"([a-g])(b|#)?([0-9]+)", token)
     if not match:
         raise CsmCompileError(f"invalid note {token!r}")
@@ -110,6 +138,9 @@ def note_number(token: str, transpose: int, playback_transpose: int) -> int:
 
 
 def sn_loudness(amplitude: int) -> int:
+    """Return SN loudness 0..15 for integer amplitude using fixed attenuator thresholds.
+
+    Nonpositive maps 0, positive minimum 1; no upper input validation or mutation."""
     if amplitude <= 0:
         return 0
     result = 1
@@ -121,12 +152,26 @@ def sn_loudness(amplitude: int) -> int:
 
 
 def ramp(start: int, end: int, ticks: int) -> list[int]:
+    """Return ticks interpolated integer values excluding start and including end.
+
+    Nonpositive ticks yields empty list; rounding uses integer floor formula."""
     if ticks <= 0:
         return []
     return [start + ((end - start) * step + ticks // 2) // ticks for step in range(1, ticks + 1)]
 
 
 def compile_volume_macro(name: str, props: dict[str, Any]) -> tuple[fur2ztr.Macro, int, bool]:
+    """Return (volume Macro,release_ticks,active_release) for instrument name/props.
+
+    props supplies level 0..255 and adsr/one_shot/table envelope. CsmCompileError
+    rejects shape/ranges; table inputs are borrowed, generated MacroValues are new.
+    Algorithm:
+        Validate envelope and level, derive linear attack/decay/sustain/release values
+        or explicit table/step/index metadata. Set sustain loop/release boundary before
+        appending release tail, then scale by level and quantize SN loudness. Table
+        path returns supplied step and derives tail ticks. No file/device effects;
+        no general macro-length cap is enforced until ZTR encoding."""
+    # Phase 1: Admit level/envelope before deriving linear amplitude values.
     level = require_integer(props, "level", f"instrument {name}", 0, 255)
     envelope = props.get("envelope")
     if not isinstance(envelope, dict) or "call" not in envelope:
@@ -140,6 +185,7 @@ def compile_volume_macro(name: str, props: dict[str, Any]) -> tuple[fur2ztr.Macr
     release_ticks = 0
     active_release = False
 
+    # Phase 2: Build envelope-specific sustain/release/table timing metadata.
     if call == "adsr":
         if len(args) != 4 or any(not isinstance(item, int) for item in args):
             raise CsmCompileError(f"instrument {name}: adsr requires four integer arguments")
@@ -183,12 +229,18 @@ def compile_volume_macro(name: str, props: dict[str, Any]) -> tuple[fur2ztr.Macr
     else:
         raise CsmCompileError(f"instrument {name}: unsupported envelope {call}()")
 
+    # Phase 3: Scale/quantize completed linear envelope into SN loudness values.
     values = [fur2ztr.MacroValue(sn_loudness((level * item + 127) // 255)) for item in amplitudes]
     return fur2ztr.Macro("vol", step=1, loop=loop, release=release_index,
                          active_release=active_release, values=values), release_ticks, active_release
 
 
 def compile_pitch_macro(name: str, props: dict[str, Any], detune: int) -> fur2ztr.Macro | None:
+    """Return pitch Macro for detune/vibrato, or None when both absent/zero.
+
+    Borrow name/props; detune is caller-validated 1/128-semitone offset. Permit at most
+    one vibrato(period 4..255 ticks,depth 0..32767); build looping triangular samples.
+    CsmCompileError rejects effects/shape/ranges. No files/input mutation."""
     effects = props.get("effects", [])
     vibrato: dict[str, Any] | None = None
     if not isinstance(effects, list):
@@ -219,6 +271,7 @@ def compile_pitch_macro(name: str, props: dict[str, Any], detune: int) -> fur2zt
 
 
 def endpoint_channel(endpoint: str) -> int:
+    """Return 0..15 channel for psg0..3.tone0..2/noise; else CsmCompileError."""
     match = re.fullmatch(r"psg([0-3])\.(tone([0-2])|noise)", endpoint)
     if not match:
         raise CsmCompileError(f"unsupported Afternoon Blend endpoint {endpoint!r}")
@@ -229,9 +282,20 @@ def compile_event_modifiers(
     event: dict[str, Any],
     level_ceiling: int,
 ) -> tuple[int | None, int | None, int | None]:
+    """Return (arpeggio,hairpin,hairpin_ceiling) for borrowed event modifiers.
+
+    level_ceiling supplies nonzero hairpin cap. Bare arpeggio clears as -1, two
+    0..15 offsets pack high/low nibble; hairpin is -15..15. Later duplicate kinds
+    overwrite here (frontend diagnoses them). CsmCompileError refuses other shapes.
+    Algorithm:
+        Walk modifiers in order, translate notation controls to compact backend
+        values, attach ceiling only for nonzero hairpin, then return optional fields.
+        No event mutation/publication and no runtime instrument changes."""
+    # Phase 1: Preserve absent controls as None, distinct from explicit clears.
     arpeggio = None
     hairpin = None
     hairpin_ceiling = None
+    # Phase 2: Validate and translate notation controls in source order.
     for modifier in event.get("modifiers", []):
         kind = modifier.get("kind")
         modifier_value = modifier.get("value")
@@ -254,11 +318,31 @@ def compile_event_modifiers(
                 hairpin_ceiling = level_ceiling
         else:
             raise CsmCompileError(f"unsupported event modifier {kind!r}")
+    # Phase 3: Return backend state fields without changing source event.
     return arpeggio, hairpin, hairpin_ceiling
 
 
 class Compiler:
+    """Mutable one-shot semantic-model-to-ZTR backend owning allocation/events.
+
+    ir/song_ir/target_ir borrow model containers. Scalar timing/tuning/transpose and
+    max_ztr_bytes define host admission. Patterns/routes/scenes/instrument maps derive
+    plain values; plan is per-bar section/scene order. events/event_owners own channel
+    row maps; layer_instruments/ztr_instruments and allocation state accumulate during
+    build_song. Methods may leave partial state on error; no reset/reentrant use or
+    physical voices/files owned. Host tick-rate admission differs from player checks."""
     def __init__(self, ir: dict[str, Any]):
+        """Admit one target/model geometry and initialize compiler state; return None.
+
+        ir is borrowed validated semantic model; malformed fields may raise KeyError/
+        TypeError. CsmCompileError rejects backend/clock, rate 1..65535, grid/tuning,
+        transpose/extensions, looped form or absent selected form.
+        Algorithm:
+            Derive timing/grid and target identity before resolving maps/extensions.
+            Select play-once form/orchestra, expand its section bars into plan, then
+            initialize sixteen event maps and empty instrument/allocation collections.
+            No output files or physical hardware operation; partial construction discarded."""
+        # Phase 1: Admit target identity and representable song/grid geometry.
         self.ir = ir
         self.song_ir = ir["song"]
         if len(ir.get("targets", [])) != 1:
@@ -289,6 +373,7 @@ class Compiler:
         if self.target_props.get("backend") != "sn76489x4":
             raise CsmCompileError("target: only backend sn76489x4 is implemented")
 
+        # Phase 2: Derive backend maps and validate extension-specific limits.
         self.patterns = self.song_ir["patterns"]
         self.scenes = {name: properties(item) for name, item in self.song_ir["scenes"].items()}
         self.instruments = {name: properties(item) for name, item in self.song_ir["instruments"].items()}
@@ -299,6 +384,7 @@ class Compiler:
         self.max_ztr_bytes = ZEPHYR_PLAYER_LIMIT
         self.validate_extensions()
 
+        # Phase 3: Select play-once form/orchestra and expand bar plan before event state.
         play_name = self.song_props["play"]
         form = self.song_ir["forms"].get(play_name)
         if form is None:
@@ -330,6 +416,10 @@ class Compiler:
         context: str,
         allowed: set[str],
     ) -> dict[str, Any]:
+        """Return unwrapped sn76489 extension properties from borrowed node.
+
+        context labels CsmCompileError; allowed is borrowed key set. Reject unknown
+        backend/property, absent extension gives {}. No node mutation."""
         extensions = node.get("extensions", {})
         unknown_backends = sorted(set(extensions) - {"sn76489"})
         if unknown_backends:
@@ -345,6 +435,10 @@ class Compiler:
         return result
 
     def validate_extensions(self) -> None:
+        """Set max_ztr_bytes from target and validate realization phase_reset options.
+
+        Limits are 1..65535 bytes/0..1 respectively. CsmCompileError can follow changed
+        max limit; no rollback or file effects."""
         target_extension = self.extension_properties(
             self.target_ir,
             "target",
@@ -360,6 +454,9 @@ class Compiler:
                 require_integer(extension, "phase_reset", f"realize {name} extension sn76489", 0, 1)
 
     def expand_group(self, name: str, stack: tuple[str, ...] = ()) -> set[str]:
+        """Return enabled layer set for name, raising CsmCompileError on current-path cycle.
+
+        stack defaults empty tuple; missing/unknown members ignored. No mutation/files."""
         if name in stack:
             raise CsmCompileError(f"cyclic group {' -> '.join(stack + (name,))}")
         result: set[str] = set()
@@ -371,6 +468,7 @@ class Compiler:
         return result
 
     def enabled_layers(self, scene: str) -> set[str]:
+        """Return scene's direct/expanded group layer names; unknown scene raises KeyError."""
         result: set[str] = set()
         for item in self.scenes[scene].get("enables", []):
             if item in self.layers:
@@ -380,6 +478,7 @@ class Compiler:
         return result
 
     def scene_transpose(self, scene: str, role: str, layer: str) -> int:
+        """Return sum of scene transpose amounts targeting role or layer; no mutation."""
         result = 0
         for transform in self.scenes[scene].get("transforms", []):
             if isinstance(transform, dict) and transform.get("call") == "transpose":
@@ -389,6 +488,10 @@ class Compiler:
         return result
 
     def role_bars(self, role: str) -> list[list[list[dict[str, Any]]] | None]:
+        """Return form-order expanded role bars, with None for absent section stream.
+
+        Raise CsmCompileError if expanded count differs from semantic section count.
+        Lists may share expanded bar references; no model mutation/files."""
         output: list[list[list[dict[str, Any]]] | None] = []
         for section, _scene in self.sequence:
             section_ir = self.song_ir["sections"][section]
@@ -404,6 +507,16 @@ class Compiler:
         return output
 
     def compile_instruments(self) -> None:
+        """Populate compiled variants and layer metadata from selected orchestra.
+
+        CsmCompileError rejects >16 instrument/detune variants, envelope/effects/noise/
+        phase-reset constraints. Partial appended instruments/layer entries remain.
+        Algorithm:
+            Number unique (instrument,detune) variants in layer order. Build volume/pitch
+            and optional noise/phase-reset macros, then append one instrument per number.
+            Store each layer's release duration/loudness ceiling after successful build.
+            No files/playback; repeated calls retain prior collections."""
+        # Phase 1: Number instrument/detune variants in stable layer order.
         variants: OrderedDict[tuple[str, int], int] = OrderedDict()
         for layer_name, layer in self.layers.items():
             instrument_name = layer["instrument"]
@@ -417,6 +530,7 @@ class Compiler:
             if layer_name in self.layer_instruments:
                 continue
             inst_props = self.instruments[instrument_name]
+            # Phase 2: Build volume/pitch/noise/phase controls before publishing variant.
             volume, release_ticks, active_release = compile_volume_macro(instrument_name, inst_props)
             macros = {"vol": volume}
             pitch = compile_pitch_macro(instrument_name, inst_props, detune)
@@ -455,11 +569,16 @@ class Compiler:
             if not any(item.number == number for item in self.ztr_instruments):
                 self.ztr_instruments.append(fur2ztr.Instrument(number, instrument_name + suffix, macros=macros))
             level_ceiling = sn_loudness(require_integer(inst_props, "level", f"instrument {instrument_name}", 0, 255))
+            # Phase 3: Retain release/gain facts for this layer's event compilation.
             self.layer_instruments[layer_name] = CompiledInstrument(
                 number, release_ticks, active_release, level_ceiling
             )
 
     def layer_units(self, layer_name: str, layer: dict[str, Any]) -> list[tuple[str, str]]:
+        """Return ordered (allocation_key,route) list for borrowed layer.
+
+        layer_name labels keys/errors. roundrobin requires nonempty route array;
+        otherwise route text is required. CsmCompileError rejects unsupported form."""
         distribute = layer.get("distribute")
         if distribute is not None:
             if not isinstance(distribute, dict) or distribute.get("call") != "roundrobin":
@@ -474,6 +593,10 @@ class Compiler:
         return [(layer_name, route)]
 
     def route_candidates(self, route: str, noise: bool) -> tuple[int, ...]:
+        """Return deduplicated ordered channel tuple for route and noise bool.
+
+        Route values are psg0..3 or array; tone gives three voices/chip, noise fourth.
+        CsmCompileError rejects values; empty array returns empty candidates. No mutation."""
         route_value = self.routes.get(route)
         psgs = route_value if isinstance(route_value, list) else [route_value]
         chips: list[int] = []
@@ -495,6 +618,11 @@ class Compiler:
         channels: list[int | None],
         validate_physical: bool,
     ) -> list[dict[int, fur2ztr.Event]]:
+        """Return local channel events while restoring outer self.events in finally.
+
+        layer_name/layer/channels/validate_physical follow compile_layer. Normalize local
+        OFF/release events; errors restore saved events, though other helper state is not
+        generally rolled back. No file/device effects."""
         saved_events = self.events
         self.events = [dict() for _ in range(fur2ztr.CHANNEL_COUNT)]
         try:
@@ -505,6 +633,10 @@ class Compiler:
             self.events = saved_events
 
     def activity_for_events(self, events: dict[int, fur2ztr.Event]) -> frozenset[int]:
+        """Return frozenset of active half-open row spans from borrowed events.
+
+        Sort rows; note starts inactive span and note_off closes it, release does not.
+        Raise CsmCompileError for unterminated note. No event mutation."""
         active_start: int | None = None
         activity: set[int] = set()
         for row, event in sorted(events.items()):
@@ -524,6 +656,10 @@ class Compiler:
         other: AllocationUnit,
         other_channel: int,
     ) -> bool:
+        """Return whether unit/channel and other/other_channel contend physically.
+
+        Same channel always conflicts; tone3-noise also conflicts with same-chip tone2.
+        No activity overlap check here and no hardware acquisition."""
         if channel == other_channel:
             return True
         same_chip = channel // 4 == other_channel // 4
@@ -542,6 +678,10 @@ class Compiler:
         assigned: dict[str, int],
         units: dict[str, AllocationUnit],
     ) -> list[AllocationUnit]:
+        """Return assigned units sharing active rows and physical resource with unit/channel.
+
+        Borrow assigned key->channel and units key->row map; retain assigned iteration
+        order. No state mutation."""
         conflicts = []
         for key, other_channel in assigned.items():
             other = units[key]
@@ -552,6 +692,18 @@ class Compiler:
         return conflicts
 
     def allocate_channels(self) -> None:
+        """Populate allocations/units/messages using full-song activity and route constraints.
+
+        CsmCompileError refuses invalid priority/binding, hard conflict or impossible
+        required unit. No physical voices acquired; earlier compiler instrument/event
+        state is retained on failure.
+        Algorithm:
+            Compile pseudo-channel timelines per layer, derive activity/candidates and
+            hard binding constraints. Admit hard units in key order, then backtrack required
+            units sorted by candidate count/activity/key. Greedily place optional units by
+            descending activity/key, dropping unfittable ones. Publish allocations after
+            search, then append messages; repeat calls can accumulate messages."""
+        # Phase 1: Derive full-song pseudo timelines and route/hard-binding demands.
         units: list[AllocationUnit] = []
         valid_binding_keys: set[str] = set()
         for layer_name, layer in self.layers.items():
@@ -592,6 +744,7 @@ class Compiler:
         if unused_bindings:
             raise CsmCompileError(f"binding {unused_bindings[0]} does not name an allocation unit")
 
+        # Phase 2: Admit hard bindings, then search required-unit assignments.
         by_key = {unit.key: unit for unit in units}
         assigned: dict[str, int] = {}
         for unit in sorted((item for item in units if item.hard_channel is not None), key=lambda item: item.key):
@@ -610,6 +763,10 @@ class Compiler:
         )
 
         def assign_required(index: int) -> bool:
+            """Backtrack required[index:] into captured assigned map; return success bool.
+
+            Try candidate channels in route order; insert before recursion and delete on failed
+            branch. Successful branch retains assignments; no file/physical allocation."""
             if index == len(required):
                 return True
             unit = required[index]
@@ -631,6 +788,7 @@ class Compiler:
             detail = f" at row {min(conflict_rows)}" if conflict_rows else ""
             raise CsmCompileError(f"cannot allocate required layer unit {unit.key}{detail}")
 
+        # Phase 3: Greedily place optional demand without displacing required units.
         optional = sorted(
             (item for item in units if not item.required and item.key not in assigned),
             key=lambda item: (-len(item.activity), item.key),
@@ -647,6 +805,7 @@ class Compiler:
             if channel is not None:
                 assigned[unit.key] = channel
 
+        # Phase 4: Publish selected/dropped assignments and append report messages.
         self.allocation_units = units
         self.allocations = {unit.key: assigned.get(unit.key) for unit in units}
         for unit in units:
@@ -662,6 +821,7 @@ class Compiler:
                 )
 
     def allocated_layer_channels(self, layer_name: str, layer: dict[str, Any]) -> list[int | None]:
+        """Return assigned channel/None list in layer-unit order; missing key raises KeyError."""
         return [self.allocations[key] for key, _route in self.layer_units(layer_name, layer)]
 
     def put_note(
@@ -673,6 +833,11 @@ class Compiler:
         legato: bool,
         source_event: dict[str, Any],
     ) -> None:
+        """Replace channel/global-row event with note/instrument/modifiers; return None.
+
+        instrument supplies number/ceiling, legato bool and source_event notation fields.
+        Cancel future OFF/releases first; row stored modulo rows_per_bar while map key is
+        global row. Modifier failure can follow cancellation. No file/hardware effects."""
         self.cancel_future_terminations(channel, row)
         arpeggio, hairpin, ceiling = compile_event_modifiers(source_event, instrument.level_ceiling)
         self.events[channel][row] = fur2ztr.Event(
@@ -693,6 +858,10 @@ class Compiler:
         source_event: dict[str, Any],
         level_ceiling: int,
     ) -> None:
+        """Merge notation controls at channel/global row, creating state-only event if absent.
+
+        source_event is borrowed, level_ceiling sets active hairpin cap. Return None;
+        existing Event fields mutate. Conversion refusal precedes event insertion."""
         arpeggio, hairpin, ceiling = compile_event_modifiers(source_event, level_ceiling)
         current = self.events[channel].get(row)
         if current is None:
@@ -705,17 +874,20 @@ class Compiler:
             current.hairpin_ceiling = ceiling
 
     def put_release(self, channel: int, row: int) -> None:
+        """Insert release event only if channel/global row has none; return None."""
         current = self.events[channel].get(row)
         if current is None:
             self.events[channel][row] = fur2ztr.Event(row % self.rows_per_bar, release=True)
 
     def put_off(self, channel: int, row: int) -> None:
+        """Cancel future terminations then insert OFF unless row already has note; return None."""
         self.cancel_future_terminations(channel, row)
         current = self.events[channel].get(row)
         if current is None or current.note is None:
             self.events[channel][row] = fur2ztr.Event(row % self.rows_per_bar, note_off=True)
 
     def cancel_future_terminations(self, channel: int, row: int) -> None:
+        """Delete channel OFF/release events at or after global row; return None."""
         for future_row, event in list(self.events[channel].items()):
             if future_row >= row and (event.note_off or event.release):
                 del self.events[channel][future_row]
@@ -727,6 +899,21 @@ class Compiler:
         channels: list[int | None],
         validate_physical: bool = True,
     ) -> None:
+        """Compile one layer into current self.events; return None, retaining partial events on error.
+
+        layer_name/layer identify borrowed source/route/instrument properties; channels
+        is ordered roundrobin physical/pseudo channels with None for dropped units.
+        validate_physical defaults true and enforces tone/noise compatibility.
+        CsmCompileError rejects timing/grid/continuation/legato/rest/duration conflicts;
+        trusted model/key/index failures may propagate.
+        Algorithm:
+            Validate voices, transpose/delay/gate row alignment and select role/rhythm bars.
+            Track roundrobin and sustained/audible/protected intervals across bars. Expand
+            enabled scene slots/subdivisions to global rows, dispatch continuation/modifier/
+            rest before note/hit/legato. Compute pitch/duration and update chain ownership
+            even for dropped channel. Emit note then release/OFF tail; later notes cancel
+            scheduled future terminations. No runtime playback/files or rollback."""
+        # Phase 1: Validate voice compatibility and row-aligned delay/gate timing.
         role = layer["source"]
         instrument_name = layer["instrument"]
         instrument = self.layer_instruments[layer_name]
@@ -761,6 +948,7 @@ class Compiler:
             bars = self.role_bars(role)
             event_note = -1
 
+        # Phase 2: Track sustained/audible/protected ownership across enabled bars.
         rr_index = 0
         chain_slot: int | None = None
         chain_until = -1
@@ -788,6 +976,7 @@ class Compiler:
                     row = bar_index * self.rows_per_bar + slot_index * rows_per_slot + sub_index * rows_per_event
                     row += delay_rows
                     kind = event["kind"]
+                    # Phase 3: Resolve state-only/rest controls before new pitched triggers.
                     if kind == "continuation":
                         if chain_slot is None or row >= chain_until:
                             raise CsmCompileError(f"{section}.{role}: continuation has no sustained note")
@@ -827,6 +1016,7 @@ class Compiler:
                     note = event_note if kind == "hit" else note_number(
                         event["value"], transpose + scene_transpose, self.playback_transpose
                     )
+                    # Phase 4: Admit duration and update chain state even for dropped voice.
                     duration = event.get("duration_ticks", gate_ticks)
                     if not isinstance(duration, int) or duration <= 0:
                         raise CsmCompileError(f"{section}.{role}: note duration must be a positive integer")
@@ -841,6 +1031,7 @@ class Compiler:
                     protected_until = end_row if is_legato or event.get("duration_ticks") is not None else row
                     if channel is None:
                         continue
+                    # Phase 5: Emit trigger followed by scheduled release/OFF tail.
                     self.put_note(channel, row, note, instrument, is_legato, event)
                     if instrument.active_release:
                         self.put_release(channel, end_row)
@@ -849,7 +1040,10 @@ class Compiler:
                         self.put_off(channel, end_row)
 
     def remove_redundant_state_events(self) -> None:
-        """Keep OFF/release only when it changes the channel's note state."""
+        """Replace each channel map with sorted semantically effective OFF/release events.
+
+        Notes reset released state; first OFF when active and first release when active
+        survive. Other state events remain. Return None; Event objects are retained."""
         for channel in range(fur2ztr.CHANNEL_COUNT):
             active = False
             released = False
@@ -873,6 +1067,15 @@ class Compiler:
             self.events[channel] = normalized
 
     def merge_layer_events(self, layer_name: str, layer_events: list[dict[int, fur2ztr.Event]]) -> None:
+        """Merge borrowed layer_events into owned channel maps and note-owner metadata.
+
+        layer_name labels owner/conflict. CsmCompileError rejects simultaneous notes;
+        notes beat terminations, OFF beats release and otherwise retain existing state.
+        Algorithm:
+            Walk channels/rows in supplied order, retain absent event by reference, then
+            resolve collisions by note/OFF/release precedence. Record owner for notes only.
+            Failure can follow partial merge; no deep copy, file effects or rollback."""
+        # Phase 1: Merge absent rows by reference and record note ownership.
         for channel, events in enumerate(layer_events):
             for row, event in events.items():
                 current = self.events[channel].get(row)
@@ -881,6 +1084,7 @@ class Compiler:
                     if event.note is not None:
                         self.event_owners[channel][row] = layer_name
                     continue
+                # Phase 2: Refuse note collision before applying termination precedence.
                 if current.note is not None and event.note is not None:
                     raise CsmCompileError(
                         f"allocator overlap at row {row}, channel {channel:02X}, layer {layer_name}"
@@ -896,7 +1100,13 @@ class Compiler:
                     self.events[channel][row] = event
 
     def mark_voice_handovers(self) -> None:
-        """Reset only notation state that could leak to a new layer owner."""
+        """Set mode_reset when new note owner inherits active arpeggio/hairpin state.
+
+        Algorithm:
+            Traverse sorted events per channel, track owner and notation flags, reset only
+            on owner change with active mode, then apply explicit mode/control updates.
+            OFF clears owner/flags. Mutate Event.mode_reset only; no files/playback."""
+        # Phase 1: Track owner and active notation modes per sorted channel timeline.
         for channel, events in enumerate(self.events):
             active_owner: str | None = None
             arpeggio_active = False
@@ -915,6 +1125,7 @@ class Compiler:
                         hairpin_active = False
                     active_owner = owner
 
+                # Phase 2: Apply reset/control changes after deciding owner handover.
                 if event.mode_reset:
                     arpeggio_active = False
                     hairpin_active = False
@@ -923,12 +1134,24 @@ class Compiler:
                 if event.hairpin is not None and event.hairpin != 0:
                     hairpin_active = True
 
+                # Phase 3: OFF ends owner and both notation-mode lifetimes.
                 if event.note_off:
                     active_owner = None
                     arpeggio_active = False
                     hairpin_active = False
 
     def build_song(self) -> fur2ztr.Song:
+        """Return fur2ztr.Song after instrument/event allocation and pattern deduplication.
+
+        Mutate compiler collections; CsmCompileError rejects allocation/timeline or >255
+        patterns per channel. Not a reusable reset operation; no files/device effects.
+        Algorithm:
+            Compile instruments and allocate complete activity before merging physical
+            layer timelines. Normalize state/mark handovers, extend beyond form for tails
+            and insert final stop when needed. Partition global rows into bars and dedupe
+            each channel's full event-field tuples in first-seen order. Transpose orders
+            into per-bar channel rows and return Song with sorted instruments."""
+        # Phase 1: Compile variants and allocate complete activity before physical merge.
         self.compile_instruments()
         self.allocate_channels()
         for layer_name, layer in self.layers.items():
@@ -938,6 +1161,7 @@ class Compiler:
         self.remove_redundant_state_events()
         self.mark_voice_handovers()
 
+        # Phase 2: Retain delayed/release tails and insert a stop beyond form if needed.
         form_rows = self.form_bars * self.rows_per_bar
         last_event_row = max((max(events, default=-1) for events in self.events), default=-1)
         if last_event_row >= form_rows:
@@ -950,6 +1174,7 @@ class Compiler:
         total_rows = max(form_rows, final_row)
         total_bars = (total_rows + self.rows_per_bar - 1) // self.rows_per_bar
 
+        # Phase 3: Deduplicate complete per-bar event tuples independently per channel.
         orders_by_channel: list[list[int]] = []
         patterns: dict[tuple[int, int], list[fur2ztr.Event]] = {}
         for channel in range(fur2ztr.CHANNEL_COUNT):
@@ -990,6 +1215,7 @@ class Compiler:
         orders = [[orders_by_channel[channel][bar] for channel in range(fur2ztr.CHANNEL_COUNT)]
                   for bar in range(total_bars)]
 
+        # Phase 4: Return ordered Song model; encode/publication remains caller-owned.
         return fur2ztr.Song(
             name=self.song_ir.get("name", "Untitled"),
             system="sn76489x4",
@@ -1007,12 +1233,24 @@ class Compiler:
 
 
 def compile_path(source: Path) -> tuple[fur2ztr.Song, bytes]:
+    """Read/validate source Path, compile and return (Song,ZTR bytes) without writing output.
+
+    Print frontend diagnostics. Raise CsmCompileError for errors/size limit; encode/
+    decode and validate_round_trip can raise ConversionError. Unexpected keys/types
+    propagate. Host round-trip validity is not target rate/playback acceptance.
+
+    Algorithm:
+        Compile frontend/report diagnostics, reject semantic errors, build Song,
+        encode under size limit and independently decode/compare before returning.
+        No output file opens in this helper."""
+    # Phase 1: Admit frontend model and diagnostics before backend construction.
     ir, diagnostics = language.compile_source(source)
     language.print_diagnostics(source, diagnostics)
     if diagnostics.error_count:
         raise CsmCompileError(f"CSM validation failed with {diagnostics.error_count} error(s)")
     compiler = Compiler(ir)
     song = compiler.build_song()
+    # Phase 2: Encode under target size limit, then decode/compare before return.
     data = fur2ztr.encode_ztr(song)
     if len(data) > compiler.max_ztr_bytes:
         raise CsmCompileError(
@@ -1024,6 +1262,18 @@ def compile_path(source: Path) -> tuple[fur2ztr.Song, bytes]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Compile argv(None uses process arguments) to ZTR and return 0/1.
+
+    Argparse exits 2. Catch compile/conversion/I/O/KeyError with stderr and return 1.
+    Validate/encode/size/round-trip before output opening, preserving older output on
+    those failures; write itself truncates and can leave partial file. Summary/dump
+    can fail after publication. Optional allocation report prints owned messages;
+    no parent creation/atomic replacement or hardware playback.
+
+    Algorithm:
+        Parse destination, collect frontend diagnostics and build allocated Song.
+        Encode/size-check/round-trip before writing output. Publish bytes first,
+        then summaries/allocation report/optional dump; later failure leaves output."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="CSM source file")
     parser.add_argument("output", nargs="?", type=Path, help="ZTR output (default: SOURCE.ztr)")
@@ -1034,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
         help="show logical layer-unit to physical voice assignments",
     )
     args = parser.parse_args(argv)
+    # Phase 1: Select output path; compile/admit frontend and allocated backend model.
     output = args.output or args.source.with_suffix(".ztr")
     try:
         ir, diagnostics = language.compile_source(args.source)
@@ -1048,6 +1299,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"ZTR output is {len(data)} bytes; target limit is {compiler.max_ztr_bytes}"
             )
         fur2ztr.validate_round_trip(song, fur2ztr.decode_ztr(data).song)
+        # Phase 2: Publish only after size/round-trip checks, then emit optional reports.
         output.write_bytes(data)
         fur2ztr.print_summary(song, len(data))
         dropped = [item for item in compiler.allocation_messages if item.startswith("dropped")]

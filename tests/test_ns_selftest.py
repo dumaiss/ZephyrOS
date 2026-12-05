@@ -41,8 +41,7 @@ MAKEFILE = os.path.join(ROOT, "Makefile")
 OBJECT_ABI = os.path.join(ROOT, "abi", "kos", "object.h")
 DRIVER_HEADER = os.path.join(ROOT, "formats", "include", "mod.h")
 PACKER = os.path.join(ROOT, "tools", "modpack.py")
-RESIDENCY = os.path.join(ROOT, "config", "residency.json")
-LINKER = os.path.join(ROOT, "linker", "zephyr80.lk")
+RESIDENCY = os.path.join(ROOT, "config", "residency-mk2.json")
 SDK_HEADER = os.path.join(ROOT, "user", "sdk", "include", "kos", "ipc.h")
 SDK_SOURCE = os.path.join(ROOT, "user", "sdk", "src", "ipc.c")
 SDK_GATE = os.path.join(ROOT, "user", "sdk", "src", "nsgate.asm")
@@ -63,8 +62,8 @@ DRIVER_MANIFESTS = {
 NSDEV = os.path.join(ROOT, "tests", "target", "ns", "nsdev.c")
 
 IMAGE_SUBDIR = os.path.join(ROOT, "build-ns-selftest")
-PROD_SUBDIR = os.path.join(ROOT, "build")
-MODULE_DIR = os.path.join(IMAGE_SUBDIR, "modules")
+PROD_SUBDIR = os.path.join(ROOT, "build-mk2")
+MODULE_DIR = os.path.join(IMAGE_SUBDIR, "sys", "modules")
 
 # The syscall numbers and the protocol types abi/kos/object.h pins.
 SYSCALLS = {"KOS_SYSCALL_BIND": "0x06u", "KOS_SYSCALL_CALL": "0x07u",
@@ -115,32 +114,22 @@ def symbols(map_path):
 class TestNsBuildWiring(unittest.TestCase):
     def test_makefile_has_the_acceptance_image(self):
         text = read(MAKEFILE)
-        for token in ("SYSTEM=ns",
-                      "SYSTEM_SUFFIX.ns := -ns-selftest",
-                      "test_ns_selftest*.py"):
-            self.assertIn(token, text, token)
-        self.assertIn("ns-selftest:", text)
-        self.assertIn("build-ns-selftest/konaos-ns-selftest.bin", text)
+        self.assertIn('ACCEPTANCE_IMAGE,ns,build-ns-selftest,ns,,-ns-selftest', text)
+        self.assertIn('ns-selftest: ns-image', text)
+        self.assertIn('tests.test_ns_selftest_sim', text)
 
     def test_makefile_selects_the_image_configuration(self):
         text = read(MAKEFILE)
-        # The image's drivers, boot program and flags are the
-        # system file's, and the Makefile carries the one row that wires
-        # this image.
-        self.assertIn("SYSTEM_COLD_EXTRA.ns := vfs_router,vfs_system,"
-                      "object,vfs_file", text)
-        self.assertIn("SYSTEM=ns", text)
-        for token in ("$(BUILD)/vfs_router.rel $(BUILD)/vfs_dev.rel",
-                      "$(BUILD)/vfs_fs.rel $(BUILD)/vfs_system.rel",
-                      "$(BUILD)/object.rel"):
-            self.assertIn(token, text, token)
+        for token in ('vfs_router:kernel/vfs/router.c', 'vfs_dev:kernel/vfs/dev.c',
+                      'vfs_fs:kernel/vfs/fs.c', 'vfs_system:kernel/vfs/system.c',
+                      'object:kernel/syscall/object.c'):
+            self.assertIn(token, text)
         system = json.loads(read(SYSTEM_JSON))
-        self.assertEqual(system["drivers"],
-                         ["sio", "console-serial", "tests/ns/manifests/nsdev"])
-        self.assertEqual(system["boot"], "/system/ns.exe")
-        self.assertIn("-Itests/target/include", system["cflags"])
+        self.assertEqual(system['drivers'], ['sio', 'console-serial', 'tests/ns/manifests/nsdev'])
+        self.assertEqual(system['boot'], '/system/ns.exe')
+        self.assertIn('-Itests/target/include', system['cflags'])
         # The image links the namespace objects cold, in the placement
-        # production will use (config/residency.json tier `cold`).
+        # production will use (config/residency-mk2.json cold set0).
 
     def test_client_programs_exist_and_are_wired(self):
         for path in (CLIENT, CHILD, NSDEV, SYSTEM_JSON):
@@ -244,7 +233,7 @@ class TestNsContainers(unittest.TestCase):
         for name in DRIVER_ORDER:
             path = os.path.join(MODULE_DIR, "%s.mod" % name)
             if not os.path.exists(path):
-                self.skipTest("build-ns-selftest missing; run make "
+                self.fail("build-ns-selftest missing; run make "
                               "ns-selftest")
             with open(path, "rb") as handle:
                 raw = handle.read()
@@ -275,9 +264,9 @@ class TestNsContainers(unittest.TestCase):
     def test_boot_manifest_matches_the_containers(self):
         """`drivers.man` is the loader's own boot manifest: one 24-byte
         record per image, in load order."""
-        path = os.path.join(IMAGE_SUBDIR, "recovery.romfs")
+        path = os.path.join(IMAGE_SUBDIR, "sys", "recovery.romfs")
         if not os.path.exists(path):
-            self.skipTest("build-ns-selftest missing; run make ns-selftest")
+            self.fail("build-ns-selftest missing; run make ns-selftest")
         with open(path, "rb") as handle:
             _header, entries = romfspack.parse_image(handle.read())
         names = [entry["name"] for entry in entries]
@@ -293,26 +282,23 @@ class TestNsContainers(unittest.TestCase):
 
 class TestNsResidency(unittest.TestCase):
     def test_the_three_objects_are_cold_production_code(self):
-        # The family is production cold code, so residency.json classifies
-        # it and nothing is test-linked.
-        tiers, cold_half, test_link = mapcheck.load_residency(RESIDENCY)
-        for name in ("vfs_router", "vfs_dev", "vfs_fs", "vfs_system",
-                     "object"):
-            self.assertEqual(tiers[name], "cold", name)
-            self.assertIn(name, cold_half)
-        self.assertEqual(sorted(test_link), [])
+        residency = mapcheck.load_mk2_residency(RESIDENCY)
+        for name in ('vfs_router', 'vfs_dev', 'vfs_fs', 'vfs_system', 'object'):
+            self.assertIn(name, residency.sets[0])
+            self.assertNotIn(name, residency.fixed)
 
     def test_production_linker_script_lists_the_namespace(self):
-        text = read(LINKER)
-        for name in ("vfs_router.rel", "vfs_dev.rel", "vfs_fs.rel",
-                     "vfs_system.rel", "object.rel", "vfs_path.rel",
-                     "vfs_handles.rel", "vfs_workspace.rel"):
-            self.assertIn(name, text, name)
+        text = read(MAKEFILE)
+        for name in ('vfs_router:kernel/vfs/router.c', 'vfs_dev:kernel/vfs/dev.c',
+                     'vfs_fs:kernel/vfs/fs.c', 'vfs_system:kernel/vfs/system.c',
+                     'object:kernel/syscall/object.c', 'vfs_path:kernel/vfs/path.c',
+                     'vfs_handles:kernel/vfs/handles.c', 'vfs_workspace:kernel/vfs/workspace.c'):
+            self.assertIn(name, text)
 
     def test_production_image_carries_no_namespace_symbol(self):
-        map_path = os.path.join(PROD_SUBDIR, "konaos.map")
+        map_path = os.path.join(PROD_SUBDIR, "konaos-mk2.map")
         if not os.path.exists(map_path):
-            self.skipTest("build/konaos.map missing; run make all")
+            self.fail("build-mk2/konaos-mk2.map missing; run make all")
         found = symbols(map_path)
         # The namespace family is linked in the cold half.
         for name in ("_vfs_ns_bind", "_vfs_ns_file_bind",
@@ -362,13 +348,21 @@ class TestExecStagesItsPathInFixedCore(unittest.TestCase):
                              read(os.path.join(ROOT, rel)), rel)
 
     def test_mapcheck_rejects_the_workspace_in_the_cold_half(self):
-        # The cheap guard requirement 3 asks for: the block is a named
-        # symbol in the window check, so a link into 6000h-DFFFh fails
-        # the build instead of a bind at run time.
-        source = read(os.path.join(ROOT, "tools", "mapcheck.py"))
-        table = source[source.index("REV13_FIXED_SYMBOLS = ("):]
-        table = table[:table.index("\n)")]
-        self.assertIn('"_vfs_workspace"', table)
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        text = read(os.path.join(PROD_SUBDIR, 'konaos-mk2.map'))
+        text, count = re.subn(r'^\s*[0-9A-Fa-f]{8}\s+_vfs_workspace\s+.*$',
+                             '     00006000  _vfs_workspace workspace', text, flags=re.M)
+        self.assertEqual(count, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.map'
+            path.write_text(text)
+            result = subprocess.run([sys.executable, os.path.join(ROOT, 'tools/mapcheck.py'),
+                'mk2', str(path), RESIDENCY, os.path.join(ROOT, 'platform/zephyr80mk2/private/memory.inc'),
+                '--objdir', PROD_SUBDIR], text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('_vfs_workspace must lie in the fixed region', result.stderr)
 
 
 class TestNsClient(unittest.TestCase):
@@ -440,7 +434,7 @@ class TestNsImageLayout(unittest.TestCase):
     def setUp(self):
         self.map_path = os.path.join(IMAGE_SUBDIR, "konaos.map")
         if not os.path.exists(self.map_path):
-            self.skipTest("build-ns-selftest missing; run make ns-selftest")
+            self.fail("build-ns-selftest missing; run make ns-selftest")
         self.syms = symbols(self.map_path)
 
     def test_namespace_objects_link_cold(self):

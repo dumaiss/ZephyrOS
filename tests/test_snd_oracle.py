@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.required import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -54,7 +55,7 @@ GOLDEN_FIXTURES = {
 ZTR_SONGS = ("night-market.ztr", "RunawayCircuit.ztr")
 ZVG_SONGS = ("run-shortwaits.zvg", "wait16.zvg")
 
-SNPROBE = os.path.join(ROOT, "build", "user", "sndprobe.exe")
+SNPROBE = os.path.join(ROOT, "build-mk2", "sys", "user", "sndprobe.exe")
 
 
 def build_tools():
@@ -130,16 +131,17 @@ class TestFixtures(unittest.TestCase):
                     _short, _short_end, events, end = \
                         gen.good_song_events()
                 gen.compile_zvg(gen.build_vgm(events, end), output)
-                with open(os.path.join(FIXTURES, name), "rb") as handle:
-                    self.assertEqual(handle.read(),
-                                     open(output, "rb").read(),
+                with open(os.path.join(FIXTURES, name), "rb") as handle, \
+                        open(output, "rb") as generated:
+                    self.assertEqual(handle.read(), generated.read(),
                                      "%s is not what the generator builds"
                                      % name)
             output = os.path.join(scratch, "wraps.zvg")
             events, end = gen.wrap_song_events()
             gen.compile_zvg(gen.build_vgm(events, end), output)
-            with open(os.path.join(FIXTURES, "wraps.zvg"), "rb") as handle:
-                self.assertEqual(handle.read(), open(output, "rb").read(),
+            with open(os.path.join(FIXTURES, "wraps.zvg"), "rb") as handle, \
+                    open(output, "rb") as generated:
+                self.assertEqual(handle.read(), generated.read(),
                                  "wraps.zvg is not what the generator "
                                  "builds")
 
@@ -193,7 +195,7 @@ class TestOracleTools(unittest.TestCase):
                                 "%s was accepted by the oracle" % name)
 
 
-@unittest.skipUnless(os.path.exists(SNPROBE), "run make")
+@require(os.path.exists(SNPROBE), "run make")
 class TestHarnessSelfTest(SndReplay):
     """The harness replays sndprobe and decodes its ticks exactly."""
 

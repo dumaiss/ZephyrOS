@@ -1,11 +1,20 @@
-/* kos_reader_from_memory - the memory adapter (libkos, own member).
- *
- * Borrows a caller-owned byte array: every read is a bounds check and
- * a memcpy, no buffering, no allocation. */
+/**
+ * reader.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
+ */
 
 #include "kos.h"
 #include "kos/reader.h"
 
+/**
+ * Require borrowed source record and nonnull data even for empty source/EOF,
+ * else EINVAL. Return0 at offset>=size; clamp requested to remaining bytes and
+ * memcpy into caller destination. Caller supplies valid writable extent and
+ * source data addressable by target pointer arithmetic; no
+ * allocation/ownership transfer.
+  * Requested positive return must fit signed int (<=32767); larger copied
+ * lengths can return a negative bit pattern, not a genuine adapter errno.
+ */
 static int memory_read_at(void *context, uint32_t offset, void *dst,
 			  uint16_t requested)
 {
@@ -24,6 +33,11 @@ static int memory_read_at(void *context, uint32_t offset, void *dst,
 	return (int)requested;
 }
 
+/**
+ *  Require nonnull out/source and data unless size0; on success borrow BOTH
+ * record and bytes, install callback and captured size, return0.
+ * @see user/sdk/include/kos/reader.h for caller contract.
+ */
 int kos_reader_from_memory(kos_reader_t *out, kos_memory_source_t *source)
 {
 	if (out == (kos_reader_t *)0 || source == (kos_memory_source_t *)0 ||

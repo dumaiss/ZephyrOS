@@ -6,8 +6,8 @@
  * entries); chunk 0 starts at 2 KiB (32 entries) and doubles in place
  * up to 16 KiB, so a small catalog costs a small object.  A store
  * holds up to 16 chunks (4,096 entries, 256 KiB of XMEM); beyond that,
- * or when XMEM is exhausted, a growth answers -KOS_ENOSPC and the
- * catalog is unchanged.  Two stores (a compaction's target and the
+ * or when XMEM is exhausted, growth answers -KOS_ENOSPC. Existing
+ * catalog bytes survive, but earlier successful capacity growth remains.  Two stores (a compaction's target and the
  * sealed builder, or two writable containers) keyed by ctx.
  *
  * The 512-byte shared buffer stages every move, so this member needs
@@ -28,6 +28,11 @@
 #define XS_CHUNK_BYTES   16384u
 #define XS_FIRST_BYTES   2048u
 
+/**
+ * Private XMEM chunk-owner row. chunks bounds valid handle entries,
+ * first_bytes describes chunk 0 capacity; release discards metadata even
+ * after ignored xfree refusal.
+ */
 struct xstore {
 	void *ctx;
 	uint8_t open;
@@ -36,8 +41,16 @@ struct xstore {
 	int handle[XS_CHUNKS];
 };
 
+/**
+ * Two process-local XMEM catalog stores owning chunk handles until release;
+ * failed frees are ignored.
+ */
 static struct xstore xstores[XS_STORES];
 
+/**
+ * Find an open XMEM catalog store by stable context identity, or NULL.
+ * Store tables are shared process state, not reentrant allocation arenas.
+ */
 static struct xstore *xs_of(void *ctx)
 {
 	uint8_t i;
@@ -50,17 +63,33 @@ static struct xstore *xs_of(void *ctx)
 	return (struct xstore *)0;
 }
 
+/**
+ * Walk owned chunk handles backwards, attempt xfree, then clear store
+ * identity. Free errors are ignored; metadata is discarded even if an
+ * object remains allocated.
+ *
+ * Implementation walkthrough:
+ * 1. Walk owned handles backwards, reducing the live chunk count before
+ * each release.
+ * 2. Withdraw context ownership even when an ignored free failed.
+ */
 static void xs_free(struct xstore *s)
 {
+	/* Phase 1 — Walk owned handles backwards, reducing the live chunk count before each release. */
 	while (s->chunks != 0u) {
 		--s->chunks;
 		(void)xfree((unsigned int)s->handle[s->chunks]);
 	}
+	/* Phase 2 — Withdraw context ownership even when an ignored free failed. */
 	s->open = 0u;
 	s->ctx = (void *)0;
 }
 
-/* The entries the store holds now. */
+/**
+ * Return entry capacity from the small first chunk or complete 256-entry
+ * chunks. The caller supplies an initialized store; this does not report
+ * the number of live entries.
+ */
 static uint16_t xs_capacity(const struct xstore *s)
 {
 	if (s->chunks <= 1u) {
@@ -69,12 +98,23 @@ static uint16_t xs_capacity(const struct xstore *s)
 	return (uint16_t)((uint16_t)s->chunks << 8);
 }
 
-/* Room for `entries` (up to 65,536, whole records). */
+/**
+ * Grow the first chunk by allocating/copying before replacing its handle,
+ * then append complete chunks. Preserve existing entry bytes on a growth
+ * refusal, but earlier successful growth remains. Allocation failures
+ * become ENOSPC, copy failures EIO; object-free failures are ignored.
+ *
+ * Implementation walkthrough:
+ * 1. Grow the small first object by allocating a replacement.
+ * 2. Copy existing records before attempting release of the old object.
+ * 3. Append complete chunks; earlier growth remains on later refusal.
+ */
 static int xs_reserve(struct xstore *s, uint32_t entries)
 {
 	int handle;
 
 	/* Chunk 0 doubles in place while the catalog fits it. */
+	/* Phase 1 — Grow the small first object by allocating a replacement. */
 	while (s->chunks == 1u && s->first_bytes < XS_CHUNK_BYTES &&
 	       (uint32_t)(s->first_bytes >> 6) < entries) {
 		uint16_t bytes = (uint16_t)(s->first_bytes << 1);
@@ -84,6 +124,7 @@ static int xs_reserve(struct xstore *s, uint32_t entries)
 		if (handle < 0) {
 			return -KOS_ENOSPC;
 		}
+	/* Phase 2 — Copy existing records before attempting release of the old object. */
 		for (at = 0u; at < s->first_bytes; at += KRES_RECORD_SIZE) {
 			if (xread((unsigned int)s->handle[0], at, kres_shared,
 				  KRES_RECORD_SIZE) !=
@@ -100,6 +141,7 @@ static int xs_reserve(struct xstore *s, uint32_t entries)
 		s->first_bytes = bytes;
 	}
 	/* Further chunks are whole. */
+	/* Phase 3 — Append complete chunks; earlier growth remains on later refusal. */
 	while (s->chunks != 0u && (uint32_t)xs_capacity(s) < entries &&
 	       s->first_bytes == XS_CHUNK_BYTES) {
 		if (s->chunks == XS_CHUNKS) {
@@ -115,8 +157,11 @@ static int xs_reserve(struct xstore *s, uint32_t entries)
 	return (uint32_t)xs_capacity(s) >= entries ? 0 : -KOS_ENOSPC;
 }
 
-/* Move `count` entries from entry `index` between the store and
- * `buffer`, split at chunk boundaries. */
+/**
+ * Transfer complete 64-byte entries in runs split at XMEM chunk boundaries.
+ * Caller validates store capacity, index/count and buffer extent; nonexact
+ * counts become EIO and prior runs remain changed.
+ */
 static int xs_move(struct xstore *s, uint16_t index, uint8_t *buffer,
 		   uint16_t count, uint8_t writing)
 {
@@ -147,6 +192,18 @@ static int xs_move(struct xstore *s, uint16_t index, uint8_t *buffer,
 	return 0;
 }
 
+/**
+ * Replace an existing context store, allocate its first object, reserve
+ * catalog capacity and copy file records into XMEM. Failure attempts to
+ * free the resulting store; ignored frees cannot certify resource
+ * reclamation.
+ *
+ * Implementation walkthrough:
+ * 1. Release any prior store before finding a reusable table slot.
+ * 2. Acquire first object and publish store ownership for cleanup.
+ * 3. Reserve capacity and copy catalog records through shared staging.
+ * 4. Attempt owned-object cleanup on a failed load.
+ */
 static int xmem_load(void *ctx, uint16_t start, uint16_t count)
 {
 	struct xstore *s = xs_of(ctx);
@@ -154,6 +211,7 @@ static int xmem_load(void *ctx, uint16_t start, uint16_t count)
 	uint16_t record;
 	int result;
 
+	/* Phase 1 — Release any prior store before finding a reusable table slot. */
 	if (s != (struct xstore *)0) {
 		xs_free(s);
 	}
@@ -166,6 +224,7 @@ static int xmem_load(void *ctx, uint16_t start, uint16_t count)
 	if (s == (struct xstore *)0 || s->open != 0u) {
 		return -KOS_EBUSY;
 	}
+	/* Phase 2 — Acquire first object and publish store ownership for cleanup. */
 	result = xalloc(XS_FIRST_BYTES, KOS_XMEM_FLAG_NONE);
 	if (result < 0) {
 		return -KOS_ENOSPC;
@@ -175,6 +234,7 @@ static int xmem_load(void *ctx, uint16_t start, uint16_t count)
 	s->first_bytes = XS_FIRST_BYTES;
 	s->ctx = ctx;
 	s->open = 1u;
+	/* Phase 3 — Reserve capacity and copy catalog records through shared staging. */
 	result = xs_reserve(s, (uint32_t)fill * KRES_ENTRIES_PER_RECORD);
 	for (record = 0u; result == 0 && record < fill; ++record) {
 		result = kres_io->seek(ctx, kres_record_offset(
@@ -190,12 +250,18 @@ static int xmem_load(void *ctx, uint16_t start, uint16_t count)
 					 KRES_ENTRIES_PER_RECORD, 1u);
 		}
 	}
+	/* Phase 4 — Attempt owned-object cleanup on a failed load. */
 	if (result < 0) {
 		xs_free(s); /* the error path after the allocation frees it */
 	}
 	return result;
 }
 
+/**
+ * Require a live context store and an index below capacity, then move one
+ * complete entry. Bounds refusal is EIO; the caller provides 64
+ * readable/writable bytes in the requested direction.
+ */
 static int xmem_entry(void *ctx, uint16_t index, uint8_t *out)
 {
 	struct xstore *s = xs_of(ctx);
@@ -206,6 +272,11 @@ static int xmem_entry(void *ctx, uint16_t index, uint8_t *out)
 	return xs_move(s, index, out, 1u, 0u);
 }
 
+/**
+ * Require a live context store and an index below capacity, then move one
+ * complete entry. Bounds refusal is EIO; the caller provides 64
+ * readable/writable bytes in the requested direction.
+ */
 static int xmem_put(void *ctx, uint16_t index, const uint8_t *entry)
 {
 	struct xstore *s = xs_of(ctx);
@@ -216,21 +287,32 @@ static int xmem_put(void *ctx, uint16_t index, const uint8_t *entry)
 	return xs_move(s, index, (uint8_t *)entry, 1u, 1u);
 }
 
-/* Shift entries [index, count) up by one, top first, eight at a
- * time through the shared buffer. */
+/**
+ * Reserve one additional entry, then shift the tail upwards from its high
+ * end through the shared record buffer. Failure can retain growth and an
+ * already shifted suffix; there is no rollback of completed moves.
+ *
+ * Implementation walkthrough:
+ * 1. Validate index and store before growing capacity.
+ * 2. Reserve the extra slot before moving live entries.
+ * 3. Shift high runs first so overlapping source entries survive.
+ */
 static int xmem_insert(void *ctx, uint16_t index, uint16_t count)
 {
 	struct xstore *s = xs_of(ctx);
 	uint16_t high = count;
 	int result;
 
+	/* Phase 1 — Validate index and store before growing capacity. */
 	if (s == (struct xstore *)0 || index > count) {
 		return -KOS_EIO;
 	}
+	/* Phase 2 — Reserve the extra slot before moving live entries. */
 	result = xs_reserve(s, (uint32_t)count + 1u);
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 3 — Shift high runs first so overlapping source entries survive. */
 	while (high > index) {
 		uint16_t n = (uint16_t)(high - index);
 		uint16_t low;
@@ -252,7 +334,11 @@ static int xmem_insert(void *ctx, uint16_t index, uint16_t count)
 	return 0;
 }
 
-/* Shift entries (index, count) down by one, bottom first. */
+/**
+ * Shift the suffix downwards in bounded runs, preserving source bytes by
+ * reading before each overlapping write. Caller supplies live count within
+ * capacity; a later I/O failure leaves completed shifts in place.
+ */
 static int xmem_remove(void *ctx, uint16_t index, uint16_t count)
 {
 	struct xstore *s = xs_of(ctx);
@@ -281,6 +367,11 @@ static int xmem_remove(void *ctx, uint16_t index, uint16_t count)
 	return 0;
 }
 
+/**
+ * Write catalog entries as whole records, zero-padding the final record.
+ * Each move/seek/write may fail after earlier output; success does not
+ * imply a sync, which belongs to commit ordering.
+ */
 static int xmem_store(void *ctx, uint16_t start, uint16_t count)
 {
 	struct xstore *s = xs_of(ctx);
@@ -319,6 +410,10 @@ static int xmem_store(void *ctx, uint16_t start, uint16_t count)
 	return 0;
 }
 
+/**
+ * Find and release the context store if present. Returns zero even when
+ * xs_free ignores a failed object release.
+ */
 static int xmem_release(void *ctx)
 {
 	struct xstore *s = xs_of(ctx);
@@ -329,6 +424,10 @@ static int xmem_release(void *ctx)
 	return 0;
 }
 
+/**
+ * Immutable XMEM catalog backend table for two stores of at most 16
+ * chunks/4096 entries each. Release ignores xfree errors.
+ */
 const struct kres_cache kres_cache_xmem = {
 	xmem_load,
 	xmem_entry,

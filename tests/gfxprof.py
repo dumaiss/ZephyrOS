@@ -35,14 +35,14 @@ sys.path.insert(0, HERE)
 import test_gfx as T  # noqa: E402
 from z80sim import read_symbols  # noqa: E402
 
-MAPFILE = os.path.join(ROOT, "build", "user", "gfxtest", "gfxtest.map")
-APP_LSTS = (glob.glob(os.path.join(ROOT, "build", "user", "gfxtest",
+MAPFILE = os.path.join(ROOT, "build-mk2", "sys", "user", "gfxtest", "gfxtest.map")
+APP_LSTS = (glob.glob(os.path.join(ROOT, "build-mk2", "sys", "user", "gfxtest",
                                    "*.lst")) +
-            glob.glob(os.path.join(ROOT, "build", "user", "sdk", "gfx",
+            glob.glob(os.path.join(ROOT, "build-mk2", "sys", "user", "sdk", "gfx",
                                    "*.lst")) +
-            glob.glob(os.path.join(ROOT, "build", "user", "sdk", "gfx",
+            glob.glob(os.path.join(ROOT, "build-mk2", "sys", "user", "sdk", "gfx",
                                    "backends", "v9958", "*.lst")))
-OS_MAP = os.path.join(ROOT, "build", "konaos.map")
+OS_MAP = os.path.join(ROOT, "build-mk2", "konaos-mk2.map")
 
 FIGURES = ["glyph", "fill", "line", "filled", "outline", "polyline",
            "row-new", "row-cached", "stripe", "page-switch", "vblank",
@@ -104,25 +104,25 @@ def main():
     z.hid.hid_queue.extend(b"xxx")  # the mode's held keys
     p.run_recording(z, ops, lambda z: T.OPS_ACQUIRE in ops)
     peer = z.vdp
-    app_bank = z.bank_of(0x0100)
+    app_bank = z.mapper.entries[8]
 
     def markers():
         return [now for value, reg, now in peer.reg_writes
                 if reg == 16 and value == 15]
 
-    def bank_of(pc):
-        if z.latch & 0x18 not in (0x10, 0x18):
-            return z.latch & 0x07
-        return z.bank_of(pc)
+    def in_app():
+        return (z.mapper.map_enable and z.mapper.dat_bank == 1 and
+                z.mapper.entries[8] == app_bank and z.pc < 0xE000)
 
-    def name(pc):
-        if bank_of(pc) == app_bank:
+    def name(pc, physical, app):
+        if app:
             if pc >= 0x0100:
                 i = bisect.bisect_right(app_a, pc) - 1
                 return "app:" + (app_n[i] if i >= 0 else "?")
             return "app:page0"
-        i = bisect.bisect_right(os_a, pc) - 1
-        return "os%d:%s" % (bank_of(pc), os_n[i] if i >= 0 else "?")
+        linked = pc + 0x10000 if physical >> 13 in (0x45, 0x46) else pc
+        i = bisect.bisect_right(os_a, linked) - 1
+        return "system%02X:%s" % (physical >> 13, os_n[i] if i >= 0 else "?")
 
     # The frame clock and the duration model come on after the 12th
     # marker (the start of the polyline), as in the timing test.
@@ -132,8 +132,8 @@ def main():
     steps = 0
     for _step in range(T.EXEC_BUDGET * 2):
         pc = z.pc
+        physical, app = z.mapper.physical(pc), in_app()
         before = z.tstates
-        p.skip_delay(z)
         p.feed(z)
         # GfxReplay.step times every interrupt service; the steps inside
         # one (or that take or leave it) are not the figure's code.
@@ -163,9 +163,9 @@ def main():
                 start, end = marks[-1], T.EXEC_BUDGET << 30
             if (0 <= figure < len(figures) and start <= before < end and
                     not serviced):
-                hist[figure][name(pc)] += z.tstates - before
-                if pc in entries and bank_of(pc) == app_bank:
-                    calls[figure][name(pc)] += 1
+                hist[figure][name(pc, physical, app)] += z.tstates - before
+                if pc in entries and app:
+                    calls[figure][name(pc, physical, app)] += 1
         if "gfxtest: %s" % mode in "".join(z.glyphs[since:]):
             break
     else:

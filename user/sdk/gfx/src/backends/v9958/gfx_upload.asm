@@ -8,7 +8,8 @@
 ;
 ; gfx_upload_begin names a rectangle; gfx_upload_write streams payload
 ; bytes through the data port with the position kept across calls, and
-; gfx_upload_end closes the transfer.  The stream follows the mode's
+; gfx_upload_end closes the transfer (gfx_upload_lz.asm streams a
+; decoded LZ block the same way).  The stream follows the mode's
 ; packing, so the transfer takes exactly bytes(width, height); a chunk
 ; that would run past the end is refused whole.  One VRAM address is set
 ; per row (one for the whole transfer when the rectangle spans the full
@@ -73,7 +74,40 @@ up_done:
 	.area _CODE
 
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_upload_begin
+; Purpose:
+;   Capture rectangle arguments, validate ready/nonactive/bounds/alignment,
+; flush and wait, then publish active state and packed row geometry.
+; Remaining byte product wraps 16 bits; caller restricts actual total. DE=0
+; orEINVAL; flush status is ignored.
+; Entry:
+;   HL=x,DE=y; stack:width,height.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Capture compiler arguments and reject unavailable/nested uploads.
+; 2. Flush submitted queue and wait before publishing upload ownership.
+; 3. Convert pixel geometry into byte rows/full-width addressing.
+; 4. Publish the modulo 16-bit remaining count; caller proves
+; representability.
 _gfx_upload_begin::
+	; Phase 1 — Capture compiler arguments and reject unavailable/nested uploads.
 	ld	(up_x),hl
 	ld	(up_y),de
 	pop	bc
@@ -119,6 +153,7 @@ up_groups:
 	ld	a,c
 	and	#3
 	jp	nz,gfx_ret_einval
+	; Phase 2 — Flush submitted queue and wait before publishing upload ownership.
 up_start:
 	call	_gfx_flush
 	call	gfx_wait_ce
@@ -141,6 +176,7 @@ up_start:
 	jr	nz,up_geometry
 	ld	a,#1
 	ld	(up_full),a
+	; Phase 3 — Convert pixel geometry into byte rows/full-width addressing.
 up_geometry:
 	ld	hl,(up_y)
 	ld	(up_line),hl
@@ -173,12 +209,32 @@ up_mul_shift:
 	add	hl,hl
 	ex	de,hl
 	jr	up_mul
+	; Phase 4 — Publish the modulo 16-bit remaining count; caller proves representability.
 up_mul_done:
 	ld	(up_remaining),hl
 	jp	gfx_ret_zero
 
 ; up_address: the VRAM address of the current row's start, after the
 ; command engine.
+; Routine: up_address
+; Purpose:
+;   Wait for CE then program the current upload row start using
+; up_line/up_col. The stream owns that VRAM address until row/full transfer
+; advancement.
+; Entry:
+;   up_line/up_col name current row start; mirrored VDP ports valid.
+; Exit:
+;   R14 and CPU VRAM address programmed, C=command port.
+; Clobbers:
+;   AF, C, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Engine-wait CALL on the live stack; no SP switch.
+; Interrupts:
+;   IFF unchanged through wait helper; caller owns the upload address.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 up_address:
 	call	gfx_wait_ce		; C = the command port
 	ld	hl,(up_line)
@@ -202,7 +258,39 @@ up_r14:
 	ret
 
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_upload_write
+; Purpose:
+;   HL=source,DE=length. Reject absent state/NULL nonempty/oversized chunk
+; before pixel output, then stream full-width bytes or bounded row chunks
+; and advance counters. DE returns bytes (signed 16 representation); valid
+; input/mapping is caller-owned.
+; Entry:
+;   HL=source pointer,DE=byte length.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Capture readable source and reject unavailable/oversized chunks before
+; pixels.
+; 2. Stream a full-width run with one persistent VRAM address.
+; 3. For a partial rectangle, readdress each row and bound chunks by row
+; remainder.
+; 4. Return accumulated bytes after committed row/counter updates.
 _gfx_upload_write::
+	; Phase 1 — Capture readable source and reject unavailable/oversized chunks before pixels.
 	ld	(up_src),hl
 	ld	(up_len),de
 	ld	a,(_gfx_upload_active)
@@ -231,6 +319,7 @@ up_write_some:
 	call	up_address
 	ld	a,#1
 	ld	(up_addressed),a
+	; Phase 2 — Stream a full-width run with one persistent VRAM address.
 up_write_full:
 	ld	hl,(up_src)
 	ld	de,(up_len)
@@ -242,6 +331,7 @@ up_write_full:
 	ld	(up_remaining),hl
 	ld	de,(up_len)
 	ret
+	; Phase 3 — For a partial rectangle, readdress each row and bound chunks by row remainder.
 up_write_rows:
 	ld	hl,(up_len)
 	ld	a,h
@@ -298,11 +388,35 @@ up_chunk_len:
 	inc	hl
 	ld	(up_line),hl
 	jr	up_write_rows
+	; Phase 4 — Return accumulated bytes after committed row/counter updates.
 up_write_end:
 	ld	de,(up_done)
 	ret
 
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_upload_end
+; Purpose:
+;   Clear upload_active before checking remaining bytes, returning DE=0 when
+; exact orEINVAL when incomplete/absent. Previously emitted pixels persist
+; on cancellation.
+; Entry:
+;   No register argument; initialized process-local graphics state required.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_upload_end::
 	ld	a,(_gfx_upload_active)
 	or	a

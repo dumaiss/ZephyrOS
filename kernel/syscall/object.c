@@ -1,9 +1,10 @@
-/* KonaOS native object and namespace syscall bodies.
+/*
+ * KonaOS native object and namespace syscall bodies.
  *
  * The cold half of the object lifecycle (architecture 4.9, 4.10 and
  * 6.2): SYS_BIND, SYS_CALL, SYS_UNBIND, SYS_NS_ENUM, SYS_CHDIR and
  * SYS_GETCWD.  Each body validates its complete argument block, copies the
- * caller path into the shared bank-7 VFS workspace path view, normalizes it
+ * caller path into the shared VFS workspace path view, normalizes it
  * against the caller's CWD and hands the canonical absolute path to the VFS
  * root router (kernel/vfs/router.c).  The namespace enumeration writes
  * entries
@@ -34,37 +35,55 @@
 #include "diag.h"
 #include "object.h"
 
+/**
+ * Convert caller-supplied negative native status to its positive low-byte
+ * KOS_E* representation using unsigned subtraction. Not a container-error
+ * classifier.
+ */
 static uint8_t object_errno_of(int result)
 {
 	/* -KOS_E* -> KOS_E* without an SDCC NEG. */
 	return (uint8_t)(uint16_t)(0u - (uint16_t)result);
 }
 
+/**
+ * Publish a negative native VFS/provider result as carried KOS_E* through
+ * object_errno_of; caller ensures result is negative.
+ */
 static void object_fail(int result)
 {
 	kos_syscall_error(object_errno_of(result));
 }
 
-/* Copy one caller-window path into `out` (NUL-terminated, at most 127
- * bytes) with the shared validation rules: a length of 0, an over-long
- * path, a window violation or an embedded NUL is KOS_EINVAL.  A path is
- * caller data - a string literal, a stack buffer or a computed name - so
- * it lives in the user buffer window `0100h-DFFFh`, not in the 1 KiB
- * argument-block window the block itself must fit, and it is read
- * through the checked bank-copy gate like any other caller buffer: only
- * the gate maps the calling bank at an arbitrary address in that window.
- * SYS_EXEC uses the same rule, so its path is validated exactly like
- * `bind`'s. */
+/**
+ * Copy 1..127 non-NUL bytes from validated caller buffer to out, append NUL.
+ * out must hold length+1 stable system bytes and survive bank-copy
+ * operations. Return zero, -KOS_EINVAL for length/range/embedded NUL or
+ * -KOS_EFAULT if copy helper reports failure; partial output may remain on
+ * refusal. Shared staging forbids reentry.
+ *
+ * Implementation walkthrough:
+ * 1. Validate nonempty length and caller range before staging any path bytes.
+ * 2. Copy bounded chunks, rejecting embedded NUL; refusal may leave partial
+ * output.
+ * 3. Terminate output only after every requested byte passes validation.
+ */
 int kos_object_copy_path(uint16_t addr, uint16_t length, char *out)
 {
 	uint16_t done = 0u;
 
+	/* Phase 1: Validate nonempty length and caller range before staging any path
+	 * bytes.
+	 */
 	if (length == 0 || length >= KOS_PATH_MAX) {
 		return -KOS_EINVAL;
 	}
 	if (!kos_syscall_buffer_ok(addr, length)) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2: Copy bounded chunks, rejecting embedded NUL; refusal may leave partial
+	 * output.
+	 */
 	while (done < length) {
 		uint16_t chunk = (uint16_t)(length - done);
 		uint16_t i;
@@ -86,14 +105,17 @@ int kos_object_copy_path(uint16_t addr, uint16_t length, char *out)
 		}
 		done = (uint16_t)(done + chunk);
 	}
+	/* Phase 3: Terminate output only after every requested byte passes validation. */
 	out[length] = '\0';
 	return 0;
 }
 
-/* Copy the caller path and normalize it against the caller's CWD into the
- * workspace's normalized slot.  The namespace family shares this gate:
- * `bind` and `exec` both hand their provider a canonical absolute path.
- * Returns 0 or -KOS_EINVAL. */
+/**
+ * With VFS path workspace already held, copy caller path to VFS_WS_IN_A then
+ * normalize against current pid CWD into VFS_WS_NORM_A. Return
+ * copy/normalizer status unchanged; output is borrowed workspace storage
+ * valid only within its held lifetime. No handle allocation.
+ */
 int object_normalize_path(uint16_t addr, uint16_t length)
 {
 	int result;
@@ -107,6 +129,12 @@ int object_normalize_path(uint16_t addr, uint16_t length)
 				     KOS_PATH_MAX);
 }
 
+/**
+ * Validate block, hold path workspace through normalize and VFS bind, then
+ * release it on either outcome. Publish native error or owned handle; only
+ * success writes returned type/reserved fields. VFS controls provider
+ * binding/rollback.
+ */
 static void object_bind(uint16_t block)
 {
 	struct kos_bind_args *args = (struct kos_bind_args *)block;
@@ -133,6 +161,11 @@ static void object_bind(uint16_t block)
 	kos_syscall_success((uint16_t)result);
 }
 
+/**
+ * Validate block and ask VFS to release current pid handle, publishing native
+ * error or zero. Provider close status/handle lifetime follow VFS; no caller
+ * buffer copy or local allocation.
+ */
 static void object_unbind(uint16_t block)
 {
 	struct kos_unbind_args *args = (struct kos_unbind_args *)block;
@@ -150,6 +183,13 @@ static void object_unbind(uint16_t block)
 	kos_syscall_success(0);
 }
 
+/**
+ * Validate block/output capacity, normalize path under workspace, release
+ * path view, then enumerate through provider with caller page-zero identity
+ * and actual caller mapping. Publish cookie/count only on success; native
+ * errors pass through. Output can be partially provider-written before
+ * failure; normalized workspace storage is serialized nucleus state.
+ */
 static void object_ns_enum(uint16_t block)
 {
 	struct kos_ns_enum_args *args = (struct kos_ns_enum_args *)block;
@@ -183,12 +223,19 @@ static void object_ns_enum(uint16_t block)
 	kos_syscall_success(count);
 }
 
+/**
+ * Validate block/frame length/reserved and current pid handle. Route FS
+ * endpoint directly to in-process filesystem bridge; other endpoints use
+ * object IPC. Both returned integers are cast to the success result,
+ * including negative transport values; only local validation uses carried
+ * EINVAL. The normal IPC path also stores status in the IPC argument block,
+ * separate from its frame buffer; early FS refusals need not write it. No local error
+ * reinterpretation or handle transfer.
+ */
 static void object_call(uint16_t block)
 {
 	struct kos_ipc_call_args *args = (struct kos_ipc_call_args *)block;
-	uint8_t endpoint = 0u;
-	uint8_t object = 0u;
-	int result;
+	const struct vfs_handle_entry *entry;
 
 	if (!kos_syscall_block_ok(block, sizeof(*args)) ||
 	    args->frame_length == 0u ||
@@ -197,25 +244,30 @@ static void object_call(uint16_t block)
 		kos_syscall_error(KOS_EINVAL);
 		return;
 	}
-	result = vfs_ns_resolve(process_current_pid(), args->handle,
-				&endpoint, &object);
-	if (result < 0) {
-		object_fail(result);
+	/*
+	 * The caller's bound handle: its entry names the endpoint and the
+	 * provider object (vfs_ns_resolve's lookup, read in place).
+	 */
+	entry = vfs_handle_find(process_current_pid(), args->handle);
+	if (entry == (const struct vfs_handle_entry *)0) {
+		kos_syscall_error(KOS_EINVAL);
 		return;
 	}
-	if (endpoint == VFS_NS_FS_ENDPOINT) {
+	if (entry->endpoint == VFS_NS_FS_ENDPOINT) {
 		kos_syscall_success((uint16_t)vfs_ns_fs_call(
-			args->handle, object, args));
+			args->handle, entry->object, args));
 		return;
 	}
-	kos_syscall_success(
-		(uint16_t)ipc_syscall_call_object(args, endpoint, object));
+	kos_syscall_success((uint16_t)ipc_syscall_call_object(
+		args, entry->endpoint, entry->object));
 }
 
-/* SYS_CHDIR: normalize against the caller's CWD, ask the owning provider
- * whether the path is a traversable location, and only then store the
- * canonical global path (architecture 4.10: chdir does not bind a
- * directory object). */
+/**
+ * Hold path workspace through normalize, provider directory check and CWD
+ * store. Store only if provider confirms traversal; false directory result
+ * becomes ENOTDIR. Release workspace before publishing native result. No
+ * directory handle is retained.
+ */
 static void object_chdir(uint16_t block)
 {
 	struct kos_chdir_args *args = (struct kos_chdir_args *)block;
@@ -245,8 +297,12 @@ static void object_chdir(uint16_t block)
 	kos_syscall_success(0);
 }
 
-/* SYS_GETCWD: the canonical CWD into the caller's buffer, through the
- * checked bank-write gate.  Returns the length excluding the NUL. */
+/**
+ * Validate output window/capacity including NUL, then copy borrowed current
+ * CWD in staging-sized chunks. Return length excluding NUL, EINVAL or EFAULT
+ * if helper reports failure. Partial caller output remains on late failure;
+ * CWD/staging are serialized and no handle is bound.
+ */
 static void object_getcwd(uint16_t block)
 {
 	struct kos_getcwd_args *args = (struct kos_getcwd_args *)block;
@@ -288,9 +344,31 @@ static void object_getcwd(uint16_t block)
 	kos_syscall_success(length);
 }
 
+/**
+ * Route six object/namespace numbers to one validating body with unchanged
+ * raw block address. Unknown number publishes ENOSYS. The body owns argument
+ * checks and cleanup; dispatcher itself acquires no resource or mapping.
+ *
+ * Implementation walkthrough:
+ * 1. Select exactly one object/namespace body; no workspace or handle is acquired
+ * by
+ * routing.
+ * 2. Forward raw block unchanged; each body validates and owns its
+ * provider/workspace
+ * lifetime.
+ * 3. Publish ENOSYS for numbers outside the assigned family, preserving ordinary
+ * gate
+ * return.
+ */
 void kos_object_dispatch(uint8_t number, uint16_t block)
 {
+	/* Phase 1: Select exactly one object/namespace body; no workspace or handle is
+	 * acquired by routing.
+	 */
 	switch (number) {
+	/* Phase 2: Forward raw block unchanged; each body validates and owns its
+	 * provider/workspace lifetime.
+	 */
 	case KOS_SYSCALL_BIND:
 		object_bind(block);
 		return;
@@ -309,6 +387,9 @@ void kos_object_dispatch(uint8_t number, uint16_t block)
 	case KOS_SYSCALL_GETCWD:
 		object_getcwd(block);
 		return;
+	/* Phase 3: Publish ENOSYS for numbers outside the assigned family, preserving
+	 * ordinary gate return.
+	 */
 	default:
 		kos_syscall_error(KOS_ENOSYS);
 		return;

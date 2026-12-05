@@ -53,9 +53,10 @@ static const uint8_t v9958_common_regs[][2] = {
 #define V9958_COMMON_REG_COUNT \
 	(sizeof(v9958_common_regs) / sizeof(v9958_common_regs[0]))
 
-/* Load the ports the record reported into the assembly layer's bytes:
- * the backend and the drawing assembly reach the command, indirect,
- * data and palette ports through them (gfx_open loads them). */
+/**
+ * Mirror the borrowed direct-info record into the assembly port bytes. The
+ * exclusive VIDEO handle must remain live while those bytes are used.
+ */
 void v9958_load_ports(const struct kvideo_direct_info *info)
 {
 	gfx_v9958_port_cmd = info->command_port;
@@ -64,6 +65,18 @@ void v9958_load_ports(const struct kvideo_direct_info *info)
 	gfx_v9958_port_palette = info->palette_port;
 }
 
+/**
+ * Wait for the engine, stop its command, and program the complete mode
+ * baseline with display off. R25 is written after the baseline; pointer
+ * installation state is invalidated. The caller validates mode and
+ * capabilities.
+ *
+ * Implementation walkthrough:
+ * 1. Derive R0/R25 encoding for the validated mode.
+ * 2. Wait and stop the engine before programming the baseline.
+ * 3. Write WAIT/YJK/YAE enable last, then invalidate pointer installation
+ * state.
+ */
 void v9958_set_mode(struct gfx_state *state, enum gfx_mode mode)
 {
 	uint8_t r0 = (mode == GFX_MODE_512x212_16) ?
@@ -71,11 +84,13 @@ void v9958_set_mode(struct gfx_state *state, enum gfx_mode mode)
 	uint8_t r25 = GFX_V9958_R25_WAIT_ON;
 	uint8_t i;
 
+	/* Phase 1 — Derive R0/R25 encoding for the validated mode. */
 	if (mode == GFX_MODE_256x212_YJK) {
 		r25 |= GFX_V9958_R25_YJK;
 	} else if (mode == GFX_MODE_256x212_YJK_YAE) {
 		r25 |= GFX_V9958_R25_YJK | GFX_V9958_R25_YAE;
 	}
+	/* Phase 2 — Wait and stop the engine before programming the baseline. */
 	v9958_load_ports(&state->info);
 	/* A previous holder may have left a command running: the mode set
 	 * waits for it (the register writes must not race the engine). */
@@ -88,6 +103,7 @@ void v9958_set_mode(struct gfx_state *state, enum gfx_mode mode)
 		gfx_v9958_io_reg(v9958_common_regs[i][0],
 				 v9958_common_regs[i][1]);
 	}
+	/* Phase 3 — Write WAIT/YJK/YAE enable last, then invalidate pointer installation state. */
 	gfx_v9958_io_reg(r25, GFX_V9958_REG_R25);
 	/* The registers above turned the pointer off (sprites off, SI
 	 * clear, the sprite bases zero): the band is the program's again
@@ -96,7 +112,10 @@ void v9958_set_mode(struct gfx_state *state, enum gfx_mode mode)
 	gfx_pointer_flags = 0u;
 }
 
-/* R#1 keeps SI while the pointer is shown. */
+/**
+ * Update the R1 display bit while retaining the pointer SI bit; the caller
+ * supplies a validated open context and boolean enabled value.
+ */
 void v9958_display_enable(struct gfx_state *state, uint8_t enabled)
 {
 	v9958_load_ports(&state->info);
@@ -106,25 +125,31 @@ void v9958_display_enable(struct gfx_state *state, uint8_t enabled)
 	gfx_v9958_io_reg(gfx_v9958_r1, GFX_V9958_REG_R1);
 }
 
-/* Wait for the command engine: gfx_wait, and the CPU VRAM paths that
- * must never race a running command. */
+/**
+ * Reload the context port bytes and poll command completion without a
+ * timeout. This does not execute queued software drawing records.
+ */
 void v9958_wait_command(struct gfx_state *state)
 {
 	v9958_load_ports(&state->info);
 	gfx_v9958_io_wait_command();
 }
 
-/* Wait for the start of the next vertical retrace (gfx_wait_vblank). */
+/**
+ * Reload the context ports and wait for VR low then high, including when
+ * entry occurs during retrace. No timeout is implemented.
+ */
 void v9958_wait_vblank(struct gfx_state *state)
 {
 	v9958_load_ports(&state->info);
 	gfx_v9958_io_wait_vblank();
 }
 
-/* Switch the displayed page at the next vertical blank: wait for the
- * engine (a running command may touch either page), then for the
- * retrace, then write R#2's page bit (A16 of the pattern name table)
- * with every other bit kept at the mode's value. */
+/**
+ * Wait for the command engine and then the next retrace before writing the
+ * validated page bit. The caller flushes queued records before this backend
+ * call.
+ */
 void v9958_show_page(struct gfx_state *state, uint8_t page)
 {
 	v9958_load_ports(&state->info);
@@ -136,10 +161,11 @@ void v9958_show_page(struct gfx_state *state, uint8_t page)
 			 GFX_V9958_REG_R2);
 }
 
-/* The palette, in the 16-colour and YJK+YAE modes (gfx_palette.c refuses the
- * others): for each entry the V9958 representation is (R3 << 4) | B3
- * then G3, the entry selected through R#16 and the palette pointer
- * auto-advancing after every pair. */
+/**
+ * Wait for the engine and write count RGB entries after discarding each
+ * channel's low five bits. The caller validates first/count and supplies
+ * count readable entries.
+ */
 void v9958_set_palette(struct gfx_state *state, uint8_t first,
 		       uint8_t count, const struct gfx_rgb *colors)
 {

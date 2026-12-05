@@ -20,14 +20,27 @@
 #include "kres_internal.h"
 #include "kona_internal.h"
 
+/**
+ * Private context-to-SDK-handle ownership row. open marks a live slot;
+ * close clears it even on error, so state does not certify provider
+ * reclamation.
+ */
 struct kona_slot {
 	void *ctx;
 	int handle;      /* the SDK file handle, >= 1 */
 	uint8_t open;    /* 1: this slot holds a live file */
 };
 
+/**
+ * Two process-local adapter handle slots keyed by stable context pointers;
+ * close clears even on provider failure.
+ */
 static struct kona_slot kona_slots[2];
 
+/**
+ * Find the live adapter slot keyed by context identity, returning -1 on a
+ * miss. Context objects must remain at stable addresses until close.
+ */
 static int kona_slot_of(void *ctx)
 {
 	unsigned int i;
@@ -40,6 +53,10 @@ static int kona_slot_of(void *ctx)
 	return -1;
 }
 
+/**
+ * Resolve the SDK handle for an open adapter context, or EIO when no slot
+ * owns that identity. The handle is borrowed, not duplicated.
+ */
 int kres_kona_handle(void *ctx)
 {
 	int slot = kona_slot_of(ctx);
@@ -47,13 +64,19 @@ int kres_kona_handle(void *ctx)
 	return slot < 0 ? -KOS_EIO : kona_slots[slot].handle;
 }
 
-/* The 8.3 spelling of a compaction swap name: the core appends one
- * suffix character ('~' or '#') to the container's path, which an 8.3
- * filesystem cannot hold; the suffix moves before the extension, the
- * stem truncates to 7 and the extension to 3.  The card's driver
- * rejects '~' (the FatFs character set), so the temporary '~' spells
- * with '$' instead; '#' passes through.  A name whose basename does
- * not end in a suffix passes through unchanged. */
+/**
+ * Copy an ordinary path, or map an appended ~/# swap suffix into an 8.3
+ * basename (temporary ~ becomes $). Caller supplies a terminated path and
+ * sufficient nonoverlapping output space; no capacity argument bounds the
+ * copy.
+ */
+/**
+ * Short-extension limitation: the extension-copy length includes the appended
+ * suffix when fewer than three extension bytes precede it. For example,
+ * a.x~ maps to a$.x~ and a.xy~ maps to a$.xy~; a.xyz~ maps to a$.xyz.
+ * Truncated stems/extensions may collide. This helper bounds neither output
+ * capacity nor path length; callers supply valid buffers and paths.
+ */
 void kres_kona_map_swap_name(char *out, const char *path)
 {
 	uint16_t length = 0u;
@@ -120,6 +143,12 @@ void kres_kona_map_swap_name(char *out, const char *path)
 	}
 }
 
+/**
+ * Open the mapped SDK path, then associate its handle with an existing/free
+ * context slot. Slot exhaustion attempts close and reports EBUSY;
+ * replacement attempts close of the previous handle. Those close failures
+ * are ignored.
+ */
 int kres_kona_open(void *ctx, const char *path, unsigned int flags)
 {
 	char mapped[KOS_PATH_MAX];
@@ -161,6 +190,11 @@ int kres_kona_open(void *ctx, const char *path, unsigned int flags)
 	return 0;
 }
 
+/**
+ * Attempt close of the matching handle and clear its slot even on failure.
+ * An absent context succeeds; clearing means failed close cannot be retried
+ * through this slot.
+ */
 int kres_kona_close(void *ctx)
 {
 	int slot = kona_slot_of(ctx);
@@ -178,6 +212,10 @@ int kres_kona_close(void *ctx)
 	}
 }
 
+/**
+ * Seek the borrowed handle to END and return that position through nonnull
+ * out. This changes shared file position; negative seek results propagate.
+ */
 int kres_kona_size(void *ctx, uint32_t *out)
 {
 	int handle = kres_kona_handle(ctx);
@@ -194,6 +232,11 @@ int kres_kona_size(void *ctx, uint32_t *out)
 	return 0;
 }
 
+/**
+ * Read at most one 4096-byte IPC descriptor and return its byte count or
+ * error. Larger requests deliberately return a short count for the core's
+ * continuation loop.
+ */
 int kres_kona_read(void *ctx, void *dst, unsigned int size)
 {
 	int handle = kres_kona_handle(ctx);
@@ -201,9 +244,17 @@ int kres_kona_read(void *ctx, void *dst, unsigned int size)
 	if (handle < 0) {
 		return handle;
 	}
+	if (size > KOS_IPC_DESC_MAX) {
+		size = KOS_IPC_DESC_MAX;
+	}
 	return read((unsigned int)handle, dst, size);
 }
 
+/**
+ * Seek the borrowed handle to the requested absolute offset and reduce
+ * nonnegative positions to success. Native signed-long offset
+ * representability is a caller obligation.
+ */
 int kres_kona_seek(void *ctx, uint32_t offset)
 {
 	int handle = kres_kona_handle(ctx);
@@ -219,6 +270,10 @@ int kres_kona_seek(void *ctx, uint32_t offset)
 	return 0;
 }
 
+/**
+ * Forward sync through the context's borrowed handle; missing context
+ * returns EIO.
+ */
 int kres_kona_sync(void *ctx)
 {
 	int handle = kres_kona_handle(ctx);
@@ -232,6 +287,10 @@ int kres_kona_sync(void *ctx)
 /* The read-only install table: the mutation-side slots are NULL, so
  * this member does not reference the write/truncate/rename/unlink
  * calls at all. */
+/**
+ * Immutable borrowed read adapter table. Mutation callbacks are NULL;
+ * table/slot state is process-local.
+ */
 const struct kres_io kres_io_konaos_read = {
 	kres_kona_open,
 	kres_kona_close,

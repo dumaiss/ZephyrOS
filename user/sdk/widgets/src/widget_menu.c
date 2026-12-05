@@ -6,6 +6,16 @@
 
 #include "widget_internal.h"
 
+/**
+ * @brief Validate borrowed labels, repeatedly draw/flush and process arrows, shortcuts,
+ * ENTER/ESC or mouse. Return selected id or NONE for cancellation/admission/output failure.
+ * Mouse label boundaries use eight-bit arithmetic; caller bounds total menu geometry. No
+ * background/cursor restoration occurs.
+ * Implementation walkthrough:
+ * 1. Validate all borrowed labels before interaction.
+ * 2. Render/flush current id before blocking key/mouse read.
+ * 3. Resolve cancellation, selection and wrapped navigation/shortcuts.
+ */
 tui_id_t tui_menu_run(const struct tui_menu_item *items, uint8_t count)
 {
 	uint8_t selected = 0u;
@@ -13,6 +23,7 @@ tui_id_t tui_menu_run(const struct tui_menu_item *items, uint8_t count)
 	uint8_t i;
 	tui_key_t key;
 
+	/* Phase 1: Validate all borrowed labels before interaction. */
 	if (items == (const struct tui_menu_item *)0 || count == 0u) {
 		return TUI_ID_NONE;
 	}
@@ -22,6 +33,7 @@ tui_id_t tui_menu_run(const struct tui_menu_item *items, uint8_t count)
 		}
 	}
 	id = items[0].id;
+	/* Phase 2: Render/flush current id before blocking key/mouse read. */
 	for (;;) {
 		if (tui_menubar(items, count, &id) < 0 ||
 		    tui_flush() < 0) {
@@ -60,6 +72,7 @@ tui_id_t tui_menu_run(const struct tui_menu_item *items, uint8_t count)
 				continue;
 			}
 		}
+	/* Phase 3: Resolve cancellation, selection and wrapped navigation/shortcuts. */
 		if (key == TUI_KEY_ESC) {
 			return TUI_ID_NONE;
 		}

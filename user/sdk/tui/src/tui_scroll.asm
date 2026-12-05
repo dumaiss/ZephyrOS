@@ -53,8 +53,32 @@ tui_scroll_attr:
 
 	.area _CODE
 
+; Routine: _tui_scroll_rows
+; Purpose: Validate screen-absolute top/height/direction, flush, submit exact ten-byte SCROLL,
+; then shift clean chars/attrs and blank exposed row. Entry: A=top,L=height, stack direction
+; byte. Exit: DE0 or EINVAL/ENOTSUP/EIO/provider error; callee removes one argument byte;
+; AF/BC/HL modified, IX/IY untouched by local body. Model moves only after exact acknowledgment;
+; flush/physical partial effects survive refusal. Byte top+height overflow is not checked,
+; caller bounds widened sum.
+; Entry: A=top,L=height, stack direction byte.
+; Exit: DE0 or EINVAL/ENOTSUP/EIO/provider error; callee removes one argument byte; AF/BC/HL
+; modified, IX/IY untouched by local body.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; temporary geometry words are balanced; every exit removes one
+; stacked direction byte before jumping to return address.
+; Mapping: No DAT writes; process model arrays and code stay mapped; console calls use SDK
+; crossing contract.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Capture arguments and validate absolute region with caller-bounded endpoint sum.
+; 2. Flush pending cells before requesting semantic scroll; refusal preserves logical region.
+; 3. Only exact request success permits clean character/attribute model shift.
+; 4. Blank exposed row with current attribute without scheduling dirty cells.
+; 5. Consume stacked direction byte on every exit; prior physical effects are retained.
 _tui_scroll_rows::
 	; Save the register arguments and fetch the one-byte stack argument.
+; Phase 1: Capture arguments and validate absolute region with caller-bounded endpoint sum.
 	ld	(tui_scroll_stream+6),a
 	ld	a,l
 	ld	(tui_scroll_stream+7),a
@@ -87,6 +111,7 @@ _tui_scroll_rows::
 	cp	#2
 	jp	nc,tui_scroll_einval
 
+; Phase 2: Flush pending cells before requesting semantic scroll; refusal preserves logical region.
 	call	_tui_flush
 	bit	7,d
 	jp	nz,tui_scroll_return
@@ -125,6 +150,7 @@ _tui_scroll_rows::
 	; The hardware transaction has already made the pixels visible, so
 	; the clean model moves without scheduling any dirty cell.  Compute
 	; the region geometry once: stride, top x stride and the block size.
+; Phase 3: Only exact request success permits clean character/attribute model shift.
 	ld	a,(_tui_state+TUI_STRIDE)
 	ld	e,a
 	ld	d,#0
@@ -240,6 +266,7 @@ tui_scroll_attrs_down:
 	ex	de,hl			; DE = destination end, HL = source end
 	lddr
 
+; Phase 4: Blank exposed row with current attribute without scheduling dirty cells.
 tui_scroll_attrs_done:
 	; Blank the exposed row: spaces in the current attribute across the
 	; screen width.  The row is top + height - 1 for up, top for down.
@@ -324,6 +351,7 @@ tui_scroll_enotsup:
 	jr	tui_scroll_return
 tui_scroll_eio:
 	ld	de,#0xfff6
+; Phase 5: Consume stacked direction byte on every exit; prior physical effects are retained.
 tui_scroll_return:
 	; sdcccall(1) callee-cleans the one stacked byte argument.
 	pop	hl

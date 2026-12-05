@@ -1,15 +1,6 @@
-/* KonaOS SDK: the mouse (the MOUSE protocol of the HID driver) and the
- * pointer the video driver draws over the text console.
- *
- * `/dev/input/mouse` forwards the IOC controller's mouse: each read
- * returns the motion, wheel and presses since the previous read, and the
- * controller clears them, so every read is consumed.  `mouse_read` is
- * the raw report; `mouse_track` turns the deltas into a position clamped
- * to the caller's area.  A console program tracks over the 510 x 208
- * pixel text area (the cell is x / 6, y / 8) and moves the pointer there.
- *
- * Return convention: a non-negative result, or the negated native error
- * code.
+/**
+ * mouse.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_MOUSE_H
@@ -28,9 +19,14 @@
 #define MOUSE_RIGHT   0x02u
 #define MOUSE_MIDDLE  0x04u
 
-/* One read: the controller's report as the driver forwards it.  dx, dy
- * and wheel are the motion since the previous read (+dy is down), and
- * `pressed` the buttons that went down since then. */
+/**
+ * Nine-byte packed controller report:flags/buttons/pressed then
+ * signed16dx/dy/wheel. Reading consumes controller deltas/edges; caller owns
+ * reply copy, high-level tracker is separate state. Native SDCC layout is
+ * packed without inserted field padding; multibyte fields are little-endian.
+ * Size/offset assertions pin the layout where present. This record owns no
+ * allocation.
+ */
 struct mouse_report {
 	uint8_t flags;
 	uint8_t buttons;
@@ -40,9 +36,12 @@ struct mouse_report {
 	int16_t wheel;
 };
 
-/* A tracked pointer: the position inside width x height, the wheel's
- * running total, the buttons held, the presses since the caller last
- * cleared `pressed`, and `present` (1 while a mouse decodes). */
+/**
+ * Caller-owned mutable mouse tracker borrowing a live handle. x/y remain in
+ * positive width/height bounds after valid init/track, pressed accumulates
+ * until caller clears, wheel signed total can overflow. Record/handle outlive
+ * tracking; no close is performed by helpers.
+ */
 struct mouse {
 	int handle;
 	int x;
@@ -55,25 +54,36 @@ struct mouse {
 	uint8_t present;
 };
 
-/* Bind `/dev/input/mouse` and return the handle, or the negated error
- * (-KOS_ENOENT when the build publishes no mouse, -KOS_EINVAL when the
- * name is not a MOUSE object). */
+/**
+ * Bind /dev/input/mouse, validate MOUSE type and return owned
+ * handle. Wrong type attempts unbind ignoring result and returns EINVAL;
+ * caller releases live handle. No tracker allocation or direct hardware
+ * ownership.
+ */
 int mouse_open(void);
 
-/* One report into `*r`: 0, or a negative error.  A controller without a
- * mouse, a down link and the driver's backoff after a failed exchange
- * read as an all-zero report. */
+/**
+ * Require nonnull writable nine-byte report; issue descriptor-free MOUSE READ
+ * and copy payload only on nonnegative result. Return0 or negative error;
+ * controller motion/edges are consumed by reading. Zero report can represent
+ * absent/unavailable/backoff state, not proof of successful hardware exchange.
+ */
 int mouse_read(int handle, struct mouse_report *r);
 
-/* Start tracking on `handle` inside width x height (both at least 1):
- * the position at the centre, everything else clear. */
+/**
+ * Require nonnull mutable tracker and width/height>=1. Store borrowed
+ * handle/dimensions, center coordinates, clear wheel/buttons/pressed/present.
+ * Does not validate/bind/close handle; caller keeps it alive and clears
+ * accumulated pressed when consumed.
+ */
 void mouse_init(struct mouse *m, int handle, int width, int height);
 
-/* One read: adds the deltas to the position and clamps x to
- * 0..width-1 and y to 0..height-1, adds the wheel to `wheel`, ORs the
- * presses into `pressed` (the caller clears it), and sets `buttons` and
- * `present`.  Returns 1 when any of them changed, 0 when none did, or a
- * negative error. */
+/**
+ * Require valid initialized mutable tracker and live borrowed handle. Read
+ * report; on error leave tracker unchanged. Clamp motion, accumulate wheel and
+ * pressed, replace buttons/presence and return1 if changed else0. Signed wheel
+ * total can overflow; caller bounds accumulation, state is not reentrant.
+ */
 int mouse_track(struct mouse *m);
 
 /* The pointer: an arrow sprite over the text console (KVIDEO_OP_POINTER),
@@ -85,15 +95,26 @@ int mouse_track(struct mouse *m);
 #define POINTER_WIDTH  510
 #define POINTER_HEIGHT 208
 
-/* Bind `/dev/video` (an ordinary, shared bind) and return the handle, or
- * the negated error (-KOS_EINVAL when the name is not a VIDEO object). */
+/**
+ * Bind /dev/video, validate VIDEO type and return owned
+ * handle. Wrong type attempts unbind ignoring result and returns EINVAL;
+ * caller releases live handle. No tracker allocation or direct hardware
+ * ownership.
+ */
 int pointer_open(void);
 
-/* Show the pointer at (x, y), x 0..509 and y 0..207: 0, -KOS_EINVAL out
- * of range, -KOS_EBUSY while a program holds the video exclusively. */
+/**
+ * Require x in0..509,y in0..207 and a live VIDEO handle. Negative x/y returns
+ * EINVAL locally; nonnegative y narrows to uint8 before provider validation,
+ * so values>=256 can wrap into an accepted coordinate. Return provider status
+ * (including EBUSY during exclusive hold). Caller hides pointer before exit.
+ */
 int pointer_move(int video, int x, int y);
 
-/* Hide the pointer: 0, or -KOS_EBUSY while the video is held. */
+/**
+ * Send x=FFFFh sentinel to VIDEO POINTER; return provider result, EBUSY while
+ * exclusive hold prevents update. Does not close handle.
+ */
 int pointer_hide(int video);
 
 #endif /* KOS_SDK_MOUSE_H */

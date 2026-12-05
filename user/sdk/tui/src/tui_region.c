@@ -8,6 +8,10 @@
 
 #include "tui_internal.h"
 
+/**
+ * @brief Return two bytes per clipped cell by summing row widths. Caller supplies bounded
+ * clipped rectangle; no buffer access occurs.
+ */
 static uint16_t tui_region_bytes(const struct tui_rect *rect)
 {
 	uint16_t cells = 0u;
@@ -19,6 +23,10 @@ static uint16_t tui_region_bytes(const struct tui_rect *rect)
 	return (uint16_t)(cells << 1);
 }
 
+/**
+ * @brief Return bytes for current-window-clipped rect, or zero for uninitialized/null/empty.
+ * Saved bytes contain no rectangle metadata; caller retains matching geometry for restore.
+ */
 uint16_t tui_saved_size(const struct tui_rect *rect)
 {
 	struct tui_rect clipped;
@@ -30,6 +38,11 @@ uint16_t tui_saved_size(const struct tui_rect *rect)
 	return tui_region_bytes(&clipped);
 }
 
+/**
+ * @brief Copy clipped logical cells/resolved attributes row-major into caller buffer. EINVAL
+ * rejects uninitialized/null/insufficient capacity before cell copies. No console read,
+ * allocation or flush occurs; buffer must not alias model storage.
+ */
 int tui_save(const struct tui_rect *rect, struct tui_cell *buffer,
 	     uint16_t buffer_size)
 {
@@ -63,6 +76,11 @@ int tui_save(const struct tui_rect *rect, struct tui_cell *buffer,
 	return 0;
 }
 
+/**
+ * @brief Apply caller cell records row-major to the clipped current window, scheduling changed
+ * cells. EINVAL rejects uninitialized/null/insufficient capacity before changes. Caller
+ * preserves original geometry/content and nonaliasing storage; no console flush occurs.
+ */
 int tui_restore(const struct tui_rect *rect,
 		const struct tui_cell *buffer, uint16_t buffer_size)
 {

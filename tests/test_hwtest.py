@@ -31,9 +31,9 @@ MONITOR_HDR = os.path.join(ROOT, "user", "monitor", "monitor.h")
 MAKEFILE = os.path.join(ROOT, "Makefile")
 SYSTEM = os.path.join(ROOT, "systems", "production.json")
 SMOKE = os.path.join(ROOT, "tools", "serial_smoke.py")
-MEMORY_INC = os.path.join(ROOT, "platform", "zephyr80", "private",
+MEMORY_INC = os.path.join(ROOT, "platform", "zephyr80mk2", "private",
                           "memory.inc")
-STORE = os.path.join(ROOT, "build", "recovery.romfs")
+STORE = os.path.join(ROOT, "build-mk2", "sys", "recovery.romfs")
 
 # The store's program set: the launcher plus the exerciser and the images
 # its stages run (the xmem family, the far program, the filesystem family
@@ -303,7 +303,7 @@ class TestProductionStore(unittest.TestCase):
 
     def test_the_store_fits_its_capacity(self):
         if not os.path.exists(STORE):
-            raise unittest.SkipTest("%s missing; build the image first"
+            raise AssertionError("%s missing; build the image first"
                                     % STORE)
         capacity = mapcheck.parse_memory_inc(MEMORY_INC)["KOS_ROMFS_CAPACITY"]
         self.assertEqual(capacity, STORE_CAPACITY)

@@ -1,26 +1,6 @@
-/* KonaOS SDK: the KIMG v1 simple image format (docs/gfx-sdk.md
- * section 16).
- *
- * A host-prepared image: a 16-byte header, then `palette_count` RGB
- * triples, then the pixel payload in the mode's packing.  All
- * multibyte fields are little-endian.  The host converter is
- * tools/kimg.py; the target decodes nothing.
- *
- *   offset size field
- *   00     4   magic = "KIMG"
- *   04     1   version = 1
- *   05     1   mode (the enum gfx_mode value)
- *   06     1   flags = 0
- *   07     1   palette_count (RGB triples before the payload)
- *   08     2   width
- *   0A     2   height
- *   0C     4   payload_size
- *
- * Payload packings: the 16-colour mode two 4-bit pixels per byte, the
- * 256-colour mode one pixel per byte, the YJK mode one host-encoded
- * YJK byte per pixel, the YJK+YAE mode one byte per pixel (a YJK pixel
- * with A, bit 3, clear, or a palette pixel with it set).  The 16-colour
- * and YJK+YAE modes may carry up to 16 palette entries.
+/**
+ * kimg.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_KIMG_H
@@ -37,6 +17,13 @@
 #define KIMG_FLAGS      0u
 #define KIMG_HEADER_SIZE 16u
 
+/**
+ * Sixteen-byte KIMGv1 on-disk header:magic,version,mode,flags0,palette
+ * count,width/height,payload size. Host file owns immutable LE metadata
+ * followed by RGB triples and packed pixels; target consumer validates before
+ * drawing, no decoded buffer ownership. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kimg_header {
 	uint8_t magic[4];        /* "KIMG"                   */
 	uint8_t version;         /* KIMG_VERSION             */

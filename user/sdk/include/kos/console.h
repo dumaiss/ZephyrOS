@@ -1,15 +1,6 @@
-/* KonaOS SDK: console entry points as console-driver clients.
- *
- * The line helpers (getchar/console_readline/...) are the reusable console
- * front end of the monitor and any line-oriented program, and they sit
- * on the four driver operations below.  The console is the resident
- * console driver (the ABI's kos/protocol.h, class KOS_CLASS_CONSOLE),
- * reached through the standard handles; there are no console syscalls.
- * A process without standard handles (a build with no console driver)
- * sees -KOS_EINVAL.
- *
- * Return convention: a non-negative result, or the negated native error
- * code.
+/**
+ * console.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_CONSOLE_H
@@ -23,53 +14,95 @@
 /* Line-editor capacity: at most KOS_LINE_MAX characters plus a NUL. */
 #define KOS_LINE_MAX 80
 
-/* Terminate the process with `status`; does not return. */
+/**
+ * Attempt buffered console/stream flushes, ignoring errors, then terminate
+ * with status low16bits. Does not return under accepted kernel contract;
+ * cleanup/flush effects are attempts. Shared low-data staging and permanent
+ * exit code required.
+ */
 void exit(int status);
 
-/* Console I/O through the console driver.  console_write()/console_read()
- * transfer up to `len` bytes (one descriptor-bearing call) and return the
- * count.  console_read() is a non-blocking drain: it returns 0 when no
- * byte is pending; console_poll() returns 0/1.  putchar() writes one byte
- * and returns that byte.  Errors are negative.
- *
- * Output is buffered: putchar, console_puts and printf collect into the
- * program's output buffer and it is written out when it fills, at a
- * '\n', before a console read, before `run` and at exit.  console_flush
- * writes whatever is still buffered and returns 0 or the flush's
- * negative error; the bytes it sent are gone either way.  console_write
- * of more than the free space flushes first and then writes its bytes
- * directly.  A program that faults loses the bytes it has not
- * flushed. */
+/**
+ * Return0 for length0 before pointer validation; NULL with nonzero length is
+ * EINVAL. Above available buffer space, flush then return direct WRITE result.
+ * Otherwise append every byte and retain the first flush error while
+ * continuing. Accepted buffered bytes are not a durability guarantee; shared
+ * output state requires serialized use.
+ */
 int console_write(const char *buf, unsigned int len);
+/**
+ * Return0 for length0; reject NULL nonempty buffer with EINVAL. Ignore
+ * pre-read flush errors, then issue nonblocking READ through stdin into
+ * caller-owned writable bytes. Return count or negative call result; no input
+ * allocation or ownership transfer.
+ */
 int console_read(char *buf, unsigned int len);
+/**
+ * Ignore pending-output flush errors and issue descriptor-free POLL through
+ * stdin; return provider readiness or negative call result. Does not consume
+ * input, but may consume buffered output.
+ */
 int console_poll(void);
+/**
+ * Append the low byte to shared console output and ignore any flush error;
+ * return that byte as0..255. An explicit later flush cannot recover an already
+ * discarded failed batch.
+ */
 int putchar(int ch);
+/**
+ * Clear console_len BEFORE sending buffered bytes, so failures and short
+ * writes discard that batch. Return first negative send result or0;
+ * nonnegative short counts are treated as success. Serialized per-program
+ * buffer ownership is required.
+ */
 int console_flush(void);
 
-/* Submit one versioned kos/console_render.h stream as a single console
- * transaction.  Pending buffered text is flushed first. */
+/**
+ * Require nonnull stream and header-size..4096 length, else EINVAL. Flush
+ * pending text and stop on its error before a single IN RENDER transaction.
+ * Return provider status; caller retains immutable stream bytes until reply.
+ * Backend may return ENOTSUP.
+ */
 int console_render(const void *stream, unsigned int length);
 
-/* The console's text grid and capabilities (KCONSOLE_OP_INFO,
- * kos/protocol.h): returns 0 and fills `out`, or a negative error. */
+/**
+ * Require nonnull writable out; send INFO through stdout and copy its payload
+ * only after nonnegative result. Return0 or negative call/local EINVAL; buffer
+ * and shared IPC blocks must remain available for the synchronous call.
+ */
 int console_info(struct kconsole_info *out);
 
-/* Fill `record` with the six-byte v1 information record; returns 6 or a
- * negative error. */
+/**
+ * Require writable nonnull native six-byte record (SDK performs direct copy).
+ * Marshal GETINFO through shared scratch, copy after success and return6 or
+ * negative syscall error. bank field is process page-zero identity, not
+ * physical-bank ownership.
+ */
 int getinfo(struct kos_info_record *record);
 
-/* Write a NUL-terminated string.  Returns the transferred count or a
- * negative error (the terminator is not sent). */
+/**
+ * Require readable NUL-terminated text; scan its length before console_write,
+ * omitting the terminator. Return0 for empty text or console_write result; no
+ * NULL validation before scanning.
+ */
 int console_puts(const char *text);
 
-/* Read one console byte, blocking (polling the non-blocking read) until
- * one arrives: 0-255, or a negative error if the console itself fails. */
+/**
+ * Attempt console_flush and ignore its error, then retry single-byte
+ * console_read on0 or -KOS_EAGAIN with idle_input pacing. Return unsigned
+ * byte0..255 on one-byte success and reset fast pacing; return other negative
+ * input errors. No lossless-controller or successful-prompt guarantee.
+ */
 int getchar(void);
 
-/* Read one edited line into `buffer` (capacity bytes, including the NUL).
- * Handles BS/DEL editing and CR/LF termination (with CRLF suppression),
- * rings the bell instead of overflowing, and always NUL-terminates.
- * Returns the line length or a negative console error. */
+/**
+ * Require writable nonnull buffer of capacity bytes; capacity0 returns
+ * -KOS_EINVAL. Edit BS/DEL, ignore other controls, ring and continue when
+ * full. On CR/LF success append NUL, attempt CRLF echo and return length;
+ * echo/flush errors are ignored. Negative input returns immediately and
+ * partial buffer may lack NUL. Static CR suppression spans calls, so line
+ * editing is nonreentrant.
+ */
 int console_readline(char *buffer, unsigned int capacity);
 
 #endif /* KOS_SDK_CONSOLE_H */

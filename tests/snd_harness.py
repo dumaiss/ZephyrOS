@@ -141,8 +141,8 @@ class SndReplay(HwtestReplay):
     """The production image with the Afternoon Blend card, shared by the
     sound series' replays."""
 
-    IMAGE_SUBDIR = "build"
-    IMAGE_NAME = "konaos.bin"
+    IMAGE_SUBDIR = "build-mk2"
+    IMAGE_NAME = "konaos-mk2.bin"
 
     def load_program(self, exe):
         with open(exe, "rb") as handle:
@@ -174,11 +174,9 @@ class SndReplay(HwtestReplay):
 
         Returns (intervals, marks): for each marker pair, the program
         T-state total and the marker T-states.  A step belongs to the
-        program when its PC is in the program's code window
-        (0100h-1FFFh, the mode-11 latch-bank region the EXE's `_CODE`
-        occupies); the kernel's interrupt path (the E000h vector page
-        and the bank-7 kernel code at 2000h-5FFFh) is excluded, as
-        tests/gfxprof.py attributes by address.
+        program when the working DAT bank is selected and its PC lies
+        below common memory. Kernel and interrupt steps use the system
+        context and do not enter the application's account.
         """
         marks = []
         intervals = []
@@ -198,10 +196,10 @@ class SndReplay(HwtestReplay):
         while steps < budget:
             before = z.tstates
             pc_before = z.pc
-            self.skip_delay(z)
+            in_app = z.mapper.dat_bank == 1 and 0x0100 <= pc_before < 0xE000
             self.feed(z)
             z.step()
-            if 0x0100 <= pc_before < 0x2000:
+            if in_app:
                 state["current"] += z.tstates - before
             if steps % every == 0:
                 self.pump(z)

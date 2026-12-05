@@ -33,7 +33,7 @@ IOC-driver code, the longest in the whole operation, and the ticks the
 CTC's single request latch swallowed.  The driver's own tick count is
 compared with the CTC model's deliveries throughout.
 
-Skipped when the production image has not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import itertools
@@ -49,18 +49,18 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 from maptools import evaluate, parse_c_header  # noqa: E402
-from replay import SHELL_PROMPT  # noqa: E402
+from replay import SHELL_PROMPT, in_driver, driver_physical  # noqa: E402
 from z80sim import Ctc, IocCommandPeer, opcode_cost  # noqa: E402
 from test_hwtest_sim import (HwtestReplay, KEEP_CONTENT,  # noqa: E402
                              KEEP_NAME)
 
-HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80", "public",
+HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80mk2", "public",
                           "hardware.h")
 PROTOCOL_H = os.path.join(ROOT, "abi", "kos", "protocol.h")
 OBJECT_H = os.path.join(ROOT, "abi", "kos", "object.h")
 IRQ_INIT = os.path.join(ROOT, "kernel", "irq", "init.asm")
 IRQ_ENTRY = os.path.join(ROOT, "kernel", "irq", "entry.asm")
-IRQ_H = os.path.join(ROOT, "platform", "zephyr80", "private", "irq.h")
+IRQ_H = os.path.join(ROOT, "platform", "zephyr80mk2", "private", "irq.h")
 DRIVER_C = os.path.join(ROOT, "drivers", "timer", "timer.c")
 TIMER_IO_ASM = os.path.join(ROOT, "drivers", "timer", "timer_io.asm")
 TIMER_PROGRAM = os.path.join(ROOT, "tests", "timer", "timer.c")
@@ -72,10 +72,10 @@ SDK_TIMER_H = os.path.join(ROOT, "user", "sdk", "include", "kos",
 SDK_TIMER_C = os.path.join(ROOT, "user", "sdk", "src", "timer.c")
 PRODUCTION_SYSTEM = os.path.join(ROOT, "systems", "production.json")
 CONSOLE_SERIAL_SYSTEM = os.path.join(ROOT, "systems", "console-serial.json")
-PLAN = os.path.join(ROOT, "build", "modules", "drivers.plan.json")
-TIMER_REPORT = os.path.join(ROOT, "build", "modules", "timer.report.json")
-IOC_REPORT = os.path.join(ROOT, "build", "modules", "ioc.report.json")
-STORE = os.path.join(ROOT, "build", "store.json")
+PLAN = os.path.join(ROOT, "build-mk2", "sys", "modules", "drivers.plan.json")
+TIMER_REPORT = os.path.join(ROOT, "build-mk2", "sys", "modules", "timer.report.json")
+IOC_REPORT = os.path.join(ROOT, "build-mk2", "sys", "modules", "ioc.report.json")
+STORE = os.path.join(ROOT, "build-mk2", "sys", "store.json")
 
 # One CTC count: the system clock through the prescaler, in T-states; one
 # tick is the channel's time constant in counts.
@@ -417,7 +417,7 @@ class TestTimerContract(unittest.TestCase):
     def test_the_resolved_endpoint_and_store(self):
         for path in (PLAN, TIMER_REPORT, STORE):
             if not os.path.exists(path):
-                raise unittest.SkipTest("%s has not been built" % path)
+                raise AssertionError("%s has not been built" % path)
         plan = json.loads(read(PLAN))
         self.assertIn("timer.mod", plan["order"])
         self.assertEqual(plan["order"][-1], "iocfat.mod")
@@ -560,6 +560,7 @@ class IrqCostProbe:
     """
 
     def __init__(self, syms, handler):
+        self.syms = syms
         self.stub = syms["irq_ctc2_stub"]
         self.dispatch = syms["_irq_dispatch"]
         self.handler = handler
@@ -581,7 +582,7 @@ class IrqCostProbe:
         elif self.phase == "dispatch" and z.pc == self.handler:
             self.phase = "handler"
         elif self.phase == "handler" and z.pc != self.handler and \
-                (z.latch & 0x18) == 0x18 and (z.latch & 0xE0) == 0x00:
+                not in_driver(z, self.syms, self.handler):
             self.phase = "return"
         if z.rd(z.pc) == 0xED and z.rd((z.pc + 1) & 0xFFFF) == 0x4D:
             self.deliveries.append(self.current)
@@ -600,14 +601,18 @@ class IrqCostProbe:
 class CountsProbe:
     """The T-state of every `_timer_counts_now` entry: a program's own
     readings bracket the work between them, so two entries give the
-    model's clock for exactly the span the program timed."""
+    model's clock for exactly the span the program timed.  The entry's
+    address must resolve to the driver's physical page because other
+    code runs at the same logical address."""
 
-    def __init__(self, entry):
+    def __init__(self, entry, syms):
+        self.syms = syms
         self.entry = entry
         self.calls = []
 
     def __call__(self, z):
-        if z.pc == self.entry:
+        if z.pc == self.entry and \
+                in_driver(z, self.syms, self.entry):
             self.calls.append(z.tstates)
 
 
@@ -616,17 +621,13 @@ class MaskWindowProbe:
     where it started, whether it carried IOC-driver code and the driver
     address range it touched.
 
-    The IOC driver's hot image only maps while the window shows the
-    driver page (mode 11, P = 1, latch 38h); the same addresses are the
-    nucleus' cold half in the OS window, so the driver-page latch is part
-    of the test.  With the correction the gate gives a syscall body the
-    caller's interrupt state, so a window that runs long is the work of
-    an explicit masking section (the IOC frame exchange and bulk
-    receive), and its driver address range names it."""
+    The IOC driver's hot image is identified by its physical DAT page.
+    A long masked window belongs to an explicit masking section, and
+    the touched driver address range names that section.
+    """
 
-    DRIVER_WINDOW = 0x38
-
-    def __init__(self, base, end):
+    def __init__(self, base, end, syms):
+        self.syms = syms
         self.base = base
         self.end = end
         self.start = None
@@ -640,7 +641,7 @@ class MaskWindowProbe:
                               "driver_hi": None,
                               "duration": 0, "end_pc": None}
             if (self.base <= z.pc < self.end and
-                    (z.latch & 0xF8) == self.DRIVER_WINDOW):
+                    in_driver(z, self.syms, z.pc)):
                 self.start["driver"] = True
                 low = self.start["driver_lo"]
                 self.start["driver_lo"] = z.pc if low is None \
@@ -695,8 +696,7 @@ class TimerSession(HwtestReplay):
     # state, and the two copy primitives, whose stacks are declared and
     # sized for exactly this push.
     STACK_SYMBOLS = (("kos_gate_stack", "kos_gate_stack_top"),
-                     ("_ipc_ap_stack", "_ipc_ap_stack_top"),
-                     ("kos_copy_stack", "kos_copy_stack_top"))
+                     ("kos_map_stack", "kos_map_stack_top"))
 
     def make_cpu(self, *args, **kwargs):
         """The base machine, with every delivered interrupt checked
@@ -722,7 +722,7 @@ class TimerSession(HwtestReplay):
         def guarded():
             sp = z.sp
             if gate[0] <= sp <= gate[1] and \
-                    (z.latch & 0xF8) != MaskWindowProbe.DRIVER_WINDOW:
+                    not in_driver(z, self.syms, 0x6000):
                 # SP on the gate stack: a syscall body was running, and
                 # not inside a driver's own enable window.
                 self.body_deliveries += 1
@@ -762,7 +762,7 @@ class TimerSession(HwtestReplay):
 
     def live_ticks(self, z):
         address = self.driver_address("_timer_ticks")
-        return int.from_bytes(bytes(z.banks[6][address:address + 4]),
+        return int.from_bytes(bytes(z.phys[driver_physical(z, self.syms, address):driver_physical(z, self.syms, address) + 4]),
                               "little")
 
     def ioc_entry(self):
@@ -814,12 +814,8 @@ class TimerSession(HwtestReplay):
         return where
 
     def assert_interruptible_body(self):
-        """The correction's own signature: an interrupt taken with SP in
-        the gate stack is one taken *inside* a syscall body.  Before the
-        correction every body ran masked, so the only acceptances on the
-        gate stack were inside the timer driver's own enable window (the
-        driver-page latch); one outside it is a body the executive now
-        lets through."""
+        """An IRQ on the gate stack outside the timer driver demonstrates
+        that a syscall body runs with interrupts enabled."""
         print("timer: %d deliveries interrupted a syscall body"
               % self.body_deliveries)
         self.assertGreater(self.body_deliveries, 0)
@@ -829,7 +825,6 @@ class TimerSession(HwtestReplay):
         before every step."""
         z.hid.hid_queue.extend(line.encode("ascii") + b"\r")
         for index in range(limit or 60000000):
-            self.skip_delay(z)
             self.feed(z)
             if probe is not None:
                 probe(z)
@@ -859,7 +854,6 @@ class TestTimerReplay(TimerSession):
         for _ in range(100000):
             if self.live_ticks(z) != ticks_before:
                 break
-            self.skip_delay(z)
             self.feed(z)
             z.step()
         else:
@@ -922,7 +916,7 @@ class TestTimerReplay(TimerSession):
         z = self.start(card=True, extra_files={"BIG.BIN": big})
         peer = z.ioc_peer
         ctc = z.ctc
-        probe = MaskWindowProbe(*self.ioc_hot_range())
+        probe = MaskWindowProbe(*self.ioc_hot_range(), self.syms)
         since = len(z.glyphs)
         delivered_before = ctc.delivered[2]
         expired_before = ctc.expiries[2]
@@ -982,8 +976,8 @@ class TestTimerReplay(TimerSession):
         z = self.start(card=True, extra_files={"BIG.BIN": big})
         peer = z.ioc_peer
         ctc = z.ctc
-        windows = MaskWindowProbe(*self.ioc_hot_range())
-        bracket = CountsProbe(self.driver_address("_timer_counts_now"))
+        windows = MaskWindowProbe(*self.ioc_hot_range(), self.syms)
+        bracket = CountsProbe(self.driver_address("_timer_counts_now"), self.syms)
         since = len(z.glyphs)
         delivered_before = ctc.delivered[2]
         expired_before = ctc.expiries[2]

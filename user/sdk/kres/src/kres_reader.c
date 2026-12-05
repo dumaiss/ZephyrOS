@@ -17,6 +17,12 @@
 #include "kos/reader.h"
 #include "kos/kres.h"
 
+/**
+ * Borrow a logical resource, seek its cursor absolutely and perform the
+ * selected byte read. A zero request returns zero before resource-open
+ * validation; subsequent reads mutate the borrowed cursor and shared
+ * backing position.
+ */
 static int kres_read_at(void *context, uint32_t offset, void *dst,
 			uint16_t requested)
 {
@@ -36,6 +42,12 @@ static int kres_read_at(void *context, uint32_t offset, void *dst,
 	return kres_read(resource, dst, requested);
 }
 
+/**
+ * Borrow a logical resource, seek its cursor absolutely and perform the
+ * selected byte read. A zero request returns zero before resource-open
+ * validation; subsequent reads mutate the borrowed cursor and shared
+ * backing position.
+ */
 static int kres_read_at_direct(void *context, uint32_t offset, void *dst,
 			       uint16_t requested)
 {
@@ -55,6 +67,12 @@ static int kres_read_at_direct(void *context, uint32_t offset, void *dst,
 	return kres_read_direct(resource, dst, requested);
 }
 
+/**
+ * Validate output/resource pointers and install a borrowed absolute-read
+ * callback with captured used length. This does not check resource open
+ * state, duplicate handles or arrange close; descriptor/container must
+ * outlive reader use.
+ */
 int kos_reader_from_kres_direct(kos_reader_t *out, kres_resource *resource)
 {
 	if (out == (kos_reader_t *)0 || resource == (kres_resource *)0) {
@@ -66,6 +84,12 @@ int kos_reader_from_kres_direct(kos_reader_t *out, kres_resource *resource)
 	return 0;
 }
 
+/**
+ * Validate output/resource pointers and install a borrowed absolute-read
+ * callback with captured used length. This does not check resource open
+ * state, duplicate handles or arrange close; descriptor/container must
+ * outlive reader use.
+ */
 int kos_reader_from_kres(kos_reader_t *out, kres_resource *resource)
 {
 	if (out == (kos_reader_t *)0 || resource == (kres_resource *)0) {

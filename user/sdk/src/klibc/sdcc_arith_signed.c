@@ -1,8 +1,7 @@
-/* KonaOS klibc: SDCC signed integer-arithmetic support.
- *
- * The signed counterparts of sdcc_arith.c; a separate member so a
- * program that never divides a signed value does not link them.  They
- * reuse the unsigned shift/subtract primitives.
+/**
+ * sdcc_arith_signed.c: native SDK implementation/contracts. Public
+ * declarations own caller-facing behavior; definitions document local state
+ * and ordering.
  */
 
 #include "kos/types.h"
@@ -12,6 +11,12 @@ unsigned int  kos_moduint(unsigned int a, unsigned int b);
 unsigned long kos_divulong(unsigned long a, unsigned long b);
 unsigned long kos_modulong(unsigned long a, unsigned long b);
 
+/**
+ * Convert signed operands to unsigned magnitudes, call unsigned helper,
+ * restore quotient sign or dividend remainder sign. Divisor0 returns0.
+ * Minimum-value overflow result follows target bit pattern, no error/exception
+ * mechanism.
+ */
 int kos_divsint(int a, int b)
 {
 	unsigned int ua;
@@ -29,6 +34,12 @@ int kos_divsint(int a, int b)
 	return neg ? (int)(0u - q) : (int)q;
 }
 
+/**
+ * Convert signed operands to unsigned magnitudes, call unsigned helper,
+ * restore quotient sign or dividend remainder sign. Divisor0 returns0.
+ * Minimum-value overflow result follows target bit pattern, no error/exception
+ * mechanism.
+ */
 int kos_modsint(int a, int b)
 {
 	unsigned int ua;
@@ -44,6 +55,12 @@ int kos_modsint(int a, int b)
 	return (a < 0) ? (int)(0u - r) : (int)r;
 }
 
+/**
+ * Convert signed operands to unsigned magnitudes, call unsigned helper,
+ * restore quotient sign or dividend remainder sign. Divisor0 returns0.
+ * Minimum-value overflow result follows target bit pattern, no error/exception
+ * mechanism.
+ */
 long kos_divslong(long a, long b)
 {
 	unsigned long ua;
@@ -63,6 +80,12 @@ long kos_divslong(long a, long b)
 	return neg ? (long)(0uL - q) : (long)q;
 }
 
+/**
+ * Convert signed operands to unsigned magnitudes, call unsigned helper,
+ * restore quotient sign or dividend remainder sign. Divisor0 returns0.
+ * Minimum-value overflow result follows target bit pattern, no error/exception
+ * mechanism.
+ */
 long kos_modslong(long a, long b)
 {
 	unsigned long ua;

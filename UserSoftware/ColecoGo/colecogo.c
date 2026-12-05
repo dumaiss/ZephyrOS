@@ -1,30 +1,24 @@
 /* ColecoGo for KonaOS.
- *
- * All file handling, validation, BIOS/cartridge adaptation and target-bank
- * construction are performed through the public KonaOS SDK.  The final
- * handoff is necessarily a small assembly routine: it disables the hardware
- * owned by KonaOS, changes the memory latch, completes the flat 64 KiB image
- * and jumps to the ColecoVision BIOS.  It never returns.
+ * File validation, BIOS/cartridge adaptation and guest construction use the
+ * public SDK. video.asm prepares the V9958; SYS_PERSONALITY stops the OS's
+ * interrupt sources, maps the eight guest pages and jumps to the BIOS.
+ * The handoff does not return.
  */
 
 #include "kos.h"
-#include "diag.h" /* SDK diagnostic wrappers (not part of kos.h) */
 
-#define TARGET_BANK             5u
 #define BIOS_BYTES              0x2000u
 #define CART_BYTES              0x8000u
 #define CART_BASE               0x8000u
-#define CART_HALF_BYTES         0x4000u
-#define TARGET_UPPER_STAGE      0x2000u
-#define TARGET_STAGE_B          0x5F00u
-#define TARGET_STAGE_B_BYTES    0x0100u
-#define TARGET_STUB_BACKUP      0x7A00u
-#define TARGET_STUB_BACKUP_MAX  0x0300u
-#define TARGET_BIOS_PAGE        0x7D00u
-#define TARGET_CART_TAIL        0x7E00u
-#define TARGET_CART_LOWER       0x8000u
-#define PAGE_BYTES              0x0100u
-#define TARGET_UPPER_PREFIX     0x3F00u
+/* The ColecoVision space by 8 KiB page: 0 the BIOS, 1-2 the open
+ * expansion area (FFh), 3 the RAM (cleared), 4-7 the cartridge.  An
+ * object holds at most seven pages, so pages 0-6 are one object and page
+ * 7 another. */
+#define TARGET_PAGE_BYTES       0x2000u
+#define TARGET_RAM_PAGE         3u
+#define TARGET_CART_PAGE        4u
+#define TARGET_LOW_PAGES        7u
+#define TARGET_ENTRY            0x0000u
 
 #define SCAN_BITMAP_BYTES       0x1000u
 #define SCAN_WORK_ITEMS         1024u
@@ -67,11 +61,8 @@ static uint8_t cart[CART_BYTES];
 static union work_area work_area;
 static uint16_t scan_work_count;
 
-extern uint8_t handoff_begin[];
-extern uint8_t handoff_end[];
-extern uint8_t stage_b_begin[];
-extern uint8_t stage_b_end[];
-extern void handoff(void);
+extern void coleco_video(void);
+static struct kos_personality_page target_pages[KOS_PERSONALITY_PAGES];
 
 /* Standard ColecoVision BIOS (CRC32 3AA93EF3).  Offsets name operand bytes. */
 static const struct bios_patch bios_patches[] = {
@@ -458,116 +449,59 @@ static int adapt_bios(void)
 	return 0;
 }
 
-static void commit_failure(void)
+/* Logical page `n` of the ColecoVision space: 8 KiB from `source`. */
+static int target_page(uint8_t n, const uint8_t *source)
 {
-	/* Returning to an OS whose target bank has been partly replaced is not
-	 * safe.  The kernel's reboot gate does not depend on a filesystem driver. */
-	reboot();
+	const struct kos_personality_page *page = &target_pages[n];
+	int result = xwrite(page->handle,
+			    (uint16_t)((uint16_t)page->page << 13), source,
+			    TARGET_PAGE_BYTES);
+
+	return result < 0 ? result : 0;
 }
 
-static void target_write(uint16_t address, const uint8_t *source,
-			 uint16_t length)
+/* The ColecoVision space in two objects (pages 0-6 and page 7), filled in
+ * place.  The objects go with the process if anything fails. */
+static int build_target(void)
 {
-	struct kos_diag_mem_write_args request;
-
-	request.bank = TARGET_BANK;
-	while (length != 0u) {
-		request.value = *source++;
-		request.address = address++;
-		if (diag_mem_write(&request) < 0) {
-			commit_failure();
-		}
-		--length;
-	}
-}
-
-static uint8_t target_read_byte(uint16_t address)
-{
-	struct kos_diag_mem_read_args request;
+	int low = xalloc((uint16_t)(TARGET_LOW_PAGES * TARGET_PAGE_BYTES),
+			 KOS_XMEM_FLAG_NONE);
+	int high = xalloc(TARGET_PAGE_BYTES, KOS_XMEM_FLAG_NONE);
+	uint8_t n;
 	int result;
 
-	request.bank = TARGET_BANK;
-	request.reserved = 0u;
-	request.address = address;
-	result = diag_mem_read(&request);
-	if (result < 0) {
-		commit_failure();
+	if (low < 0) {
+		return low;
 	}
-	return (uint8_t)result;
-}
-
-static uint8_t ranges_overlap(uint16_t a, uint16_t a_length,
-			      uint16_t b, uint16_t b_length)
-{
-	return (uint8_t)(a < (uint16_t)(b + b_length) &&
-			 b < (uint16_t)(a + a_length));
-}
-
-static int validate_handoff_layout(void)
-{
-	uint16_t handoff_address = (uint16_t)handoff_begin;
-	uint16_t handoff_length = (uint16_t)(handoff_end - handoff_begin);
-	uint16_t stage_length = (uint16_t)(stage_b_end - stage_b_begin);
-
-	if (handoff_length == 0u || handoff_length > TARGET_STUB_BACKUP_MAX ||
-	    handoff_address < KOS_DIAG_MEM_WRITE_MIN ||
-	    (uint16_t)(handoff_address + handoff_length) > 0xE000u ||
-	    stage_length == 0u || stage_length > TARGET_STAGE_B_BYTES) {
-		return -KOS_EINVAL;
+	if (high < 0) {
+		return high;
 	}
-	if (ranges_overlap(handoff_address, handoff_length,
-			   TARGET_STAGE_B, TARGET_STAGE_B_BYTES) ||
-	    ranges_overlap(handoff_address, handoff_length,
-			   TARGET_STUB_BACKUP, TARGET_STUB_BACKUP_MAX) ||
-	    ranges_overlap(handoff_address, handoff_length,
-			   TARGET_BIOS_PAGE, PAGE_BYTES) ||
-	    ranges_overlap(handoff_address, handoff_length,
-			   TARGET_CART_TAIL, PAGE_BYTES)) {
-		return -KOS_EINVAL;
+	for (n = 0u; n < KOS_PERSONALITY_PAGES; ++n) {
+		target_pages[n].handle =
+			(uint16_t)(n < TARGET_LOW_PAGES ? low : high);
+		target_pages[n].page = (uint8_t)(n < TARGET_LOW_PAGES ? n : 0u);
 	}
-	return 0;
-}
-
-static void build_target_and_go(void)
-{
-	uint16_t handoff_address = (uint16_t)handoff_begin;
-	uint16_t handoff_length = (uint16_t)(handoff_end - handoff_begin);
-	uint16_t stage_length = (uint16_t)(stage_b_end - stage_b_begin);
-	uint16_t index;
-
-	/* Page zero is protected by the diagnostic ABI, so Stage B installs it. */
-	target_write(TARGET_BIOS_PAGE, work_area.bios, PAGE_BYTES);
-	target_write(PAGE_BYTES, work_area.bios + PAGE_BYTES,
-		     (uint16_t)(BIOS_BYTES - PAGE_BYTES));
-
-	/* The upper half is staged low; Stage B copies it through C000h-FFFFh
-	 * after selecting KonaOS's flat personality mode. */
-	target_write(TARGET_CART_LOWER, cart, CART_HALF_BYTES);
-	target_write(TARGET_UPPER_STAGE, cart + CART_HALF_BYTES, CART_HALF_BYTES);
-
-	/* Preserve the final cartridge bytes hidden by the Stage-B body. */
-	target_write(TARGET_CART_TAIL,
-		     cart + CART_BYTES - PAGE_BYTES, PAGE_BYTES);
-
-	/* Preserve whatever final image belongs under the same-address switch
-	 * stub, then overlay the stub.  Stage B restores it after the jump. */
-	for (index = 0u; index < handoff_length; ++index) {
-		uint8_t value = target_read_byte((uint16_t)(handoff_address + index));
-		target_write((uint16_t)(TARGET_STUB_BACKUP + index), &value, 1u);
+	result = target_page(0u, work_area.bios);
+	memset(work_area.bios, 0xFF, BIOS_BYTES);
+	for (n = 1u; result == 0 && n < TARGET_RAM_PAGE; ++n) {
+		result = target_page(n, work_area.bios);
 	}
-	target_write(TARGET_STAGE_B, stage_b_begin, stage_length);
-	target_write(handoff_address, handoff_begin, handoff_length);
-
-	handoff();
-	commit_failure();
+	memset(work_area.bios, 0x00, BIOS_BYTES);
+	if (result == 0) {
+		result = target_page(TARGET_RAM_PAGE, work_area.bios);
+	}
+	for (n = TARGET_CART_PAGE; result == 0 && n < KOS_PERSONALITY_PAGES;
+	     ++n) {
+		result = target_page(n, cart + (uint16_t)((uint16_t)
+			(n - TARGET_CART_PAGE) * TARGET_PAGE_BYTES));
+	}
+	return result;
 }
 
 int main(int argc, char **argv)
 {
 	const char *cart_path;
 	struct scan_report report;
-	struct kos_bank_info bank_info;
-	struct kos_diag_system_info system_info;
 	uint32_t size32;
 	uint16_t cart_size;
 	uint16_t rounded_size;
@@ -617,23 +551,9 @@ int main(int argc, char **argv)
 		return fail("COLECO.ROM is not the supported standard BIOS", 0);
 	}
 
-	result = diag_bank_info(&bank_info);
+	result = build_target();
 	if (result < 0) {
-		return fail("bank diagnostics are unavailable", result);
-	}
-	if ((bank_info.mask & (1u << TARGET_BANK)) == 0u) {
-		return fail("bank 5 is unavailable", 0);
-	}
-	if (bank_info.bank == TARGET_BANK) {
-		return fail("KonaOS placed ColecoGo in reserved target bank 5", 0);
-	}
-	result = diag_system_info(&system_info);
-	if (result < 0 || system_info.app_mode != 0x10u ||
-	    system_info.common_base != 0xE000u || system_info.kernel_bank != 7u) {
-		return fail("unsupported KonaOS memory architecture", result);
-	}
-	if (validate_handoff_layout() < 0) {
-		return fail("linked handoff layout is unsafe", 0);
+		return fail("cannot build the ColecoVision memory", result);
 	}
 
 	if (!report.scanned) {
@@ -649,8 +569,10 @@ int main(int argc, char **argv)
 	if (manifest_count != 0u) {
 		printf("Patch manifest: %u entry(s) applied.\r\n", manifest_count);
 	}
-	console_puts("Images validated; starting ColecoVision from bank 5 (no return).\r\n");
-
-	build_target_and_go();
+	console_puts("Images validated; starting ColecoVision (no return).\r\n");
+	coleco_video();
+	(void)personality(target_pages, KOS_PERSONALITY_PAGES, TARGET_ENTRY);
+	/* Refused: the V9958 is set up for the ColecoVision, so restart. */
+	reboot();
 	return 1;
 }

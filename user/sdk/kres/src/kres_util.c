@@ -9,14 +9,21 @@
 
 #include "kres_internal.h"
 
-/* --- byte helpers (kres_layout.h declarations) ------------------------- */
 
+/**
+ * Store the unsigned value as little-endian bytes at caller-provided
+ * writable storage. No alignment or capacity check occurs.
+ */
 void kres_put16(uint8_t *at, uint16_t value)
 {
 	at[0] = (uint8_t)value;
 	at[1] = (uint8_t)(value >> 8);
 }
 
+/**
+ * Store the unsigned value as little-endian bytes at caller-provided
+ * writable storage. No alignment or capacity check occurs.
+ */
 void kres_put32(uint8_t *at, uint32_t value)
 {
 	at[0] = (uint8_t)value;
@@ -25,17 +32,30 @@ void kres_put32(uint8_t *at, uint32_t value)
 	at[3] = (uint8_t)(value >> 24);
 }
 
+/**
+ * Decode little-endian bytes from caller-provided readable storage without
+ * alignment assumptions or bounds checks.
+ */
 uint16_t kres_get16(const uint8_t *at)
 {
 	return (uint16_t)at[0] | ((uint16_t)at[1] << 8);
 }
 
+/**
+ * Decode little-endian bytes from caller-provided readable storage without
+ * alignment assumptions or bounds checks.
+ */
 uint32_t kres_get32(const uint8_t *at)
 {
 	return (uint32_t)at[0] | ((uint32_t)at[1] << 8) |
 	       ((uint32_t)at[2] << 16) | ((uint32_t)at[3] << 24);
 }
 
+/**
+ * Compute CRC-16/CCITT over header bytes before the check field, starting
+ * FFFFh with polynomial 1021h and no reflection. Caller provides those
+ * readable bytes.
+ */
 uint16_t kres_header_check(const uint8_t *header)
 {
 	uint16_t crc = 0xFFFFu;
@@ -54,8 +74,12 @@ uint16_t kres_header_check(const uint8_t *header)
 	return crc;
 }
 
-/* --- adapter block operations ----------------------------------------- */
 
+/**
+ * Move exactly one 512-byte record per adapter call. Negative errors
+ * propagate; short reads return completed-record count and short writes
+ * EIO. Partial current-record bytes can already change storage.
+ */
 int kres_io_blocks(void *ctx, uint8_t *buffer, uint16_t count, int writing)
 {
 	uint16_t i;
@@ -81,6 +105,11 @@ int kres_io_blocks(void *ctx, uint8_t *buffer, uint16_t count, int writing)
 	return (int)count;
 }
 
+/**
+ * Seek to record*512 and delegate complete record transfers. Caller
+ * supplies count*512 directly writable bytes and valid installed adapter;
+ * result counts records, not bytes.
+ */
 int kres_read_records_at(void *ctx, uint32_t record, uint8_t *dst,
 			 uint16_t count)
 {
@@ -95,12 +124,21 @@ int kres_read_records_at(void *ctx, uint32_t record, uint8_t *dst,
 
 /* --- the header -------------------------------------------------------- */
 
-/* A catalog extent lies inside [1, next_record). */
+/**
+ * Test that a catalog extent begins at record one or later and ends no
+ * later than next, using subtraction to avoid addition overflow.
+ */
 static int extent_ok(uint32_t start, uint32_t records, uint32_t next)
 {
 	return start >= 1u && start <= next && records <= next - start;
 }
 
+/**
+ * Validate magic/version/CRC/flags and dual-or-sealed catalog geometry,
+ * then fill container fields. A late capacity refusal can follow copied
+ * extent fields; reserved trailing bytes and resource extents are checked
+ * by kres_verify rather than this parser.
+ */
 int kres_header_parse(const uint8_t *header, kres_container *out)
 {
 	uint32_t next_record;
@@ -170,8 +208,12 @@ int kres_header_parse(const uint8_t *header, kres_container *out)
 	return 0;
 }
 
-/* --- catalog entry forms ------------------------------------------------ */
 
+/**
+ * Zero and emit one 64-byte wire entry from caller-validated name and
+ * extent values. name_length must fit 48; the helper does not validate
+ * bounds or geometry.
+ */
 void kres_entry_emit(uint8_t *entry, const uint8_t *name,
 		     uint8_t name_length, uint32_t start,
 		     uint32_t allocated, uint32_t used)
@@ -184,6 +226,11 @@ void kres_entry_emit(uint8_t *entry, const uint8_t *name,
 	entry[KRES_ENT_NAME_LENGTH] = name_length;
 }
 
+/**
+ * Expand a wire entry into caller info, clamping copied name length to 48
+ * and appending NUL. This conversion does not validate the entry;
+ * flags/extent values are copied as supplied.
+ */
 void kres_entry_info(const uint8_t *entry, struct kres_info *out)
 {
 	uint8_t length = entry[KRES_ENT_NAME_LENGTH];
@@ -200,8 +247,12 @@ void kres_entry_info(const uint8_t *entry, struct kres_info *out)
 	out->allocated_records = kres_get32(entry + KRES_ENT_ALLOCATED);
 }
 
-/* --- names -------------------------------------------------------------- */
 
+/**
+ * Accept a terminated nonempty name of at most 48 bytes; return its length
+ * or FFFFh for NULL/empty/too long. No path normalization or character
+ * folding occurs.
+ */
 uint16_t kres_name_check(const char *name)
 {
 	uint16_t length = 0u;
@@ -218,6 +269,11 @@ uint16_t kres_name_check(const char *name)
 	return (length == 0u) ? 0xFFFFu : length;
 }
 
+/**
+ * Compare explicit unsigned name bytes with a catalog entry, proper
+ * prefixes first. Caller supplies valid lengths; return
+ * negative/zero/positive ordering without locale or case folding.
+ */
 int kres_name_order(const uint8_t *name, uint8_t length,
 		    const uint8_t *entry)
 {
@@ -236,10 +292,25 @@ int kres_name_order(const uint8_t *name, uint8_t length,
 /* --- the catalog -------------------------------------------------------- */
 
 /* The record cache: one catalog record of one read-only container. */
+/**
+ * Singleton read-only catalog record, separate from kres_shared so
+ * verification bitmap state survives reads.
+ */
 static uint8_t record_cache[KRES_RECORD_SIZE];
+/**
+ * Identity owning the read-only record cache; NULL withdraws cache
+ * validity.
+ */
 static const kres_container *record_owner;
+/**
+ * Physical catalog record associated with record_owner.
+ */
 static uint16_t record_number;
 
+/**
+ * Invalidate the singleton read-only record cache only when its owner
+ * matches c. Storage is static and no file operation occurs.
+ */
 void kres_record_cache_drop(const kres_container *c)
 {
 	if (record_owner == c) {
@@ -247,11 +318,20 @@ void kres_record_cache_drop(const kres_container *c)
 	}
 }
 
+/**
+ * Read an entry from published packed cache, mutable catalog store or
+ * singleton file-record cache in that order. Returned storage is borrowed
+ * until the next cache operation unless it is caller scratch; failure
+ * returns NULL. Caller validates index and container lifetime.
+ */
 const uint8_t *kres_entry_at(kres_container *c, uint16_t index,
 			     uint8_t *scratch)
 {
 	uint16_t record;
 
+	if (c->catalog_span != (const struct kres_span *)0) {
+		return kres_catalog_hook(c, index);
+	}
 	if (c->writable != 0u) {
 		if (kres_cache->entry(c, index, scratch) < 0) {
 			return (const uint8_t *)0;
@@ -273,6 +353,11 @@ const uint8_t *kres_entry_at(kres_container *c, uint16_t index,
 	return record_cache + ((uint16_t)(index & 7u) << 6);
 }
 
+/**
+ * Binary-search sorted catalog entries and return one for match or zero
+ * plus insertion position. Entry-access failure becomes EIO; pos is written
+ * only on a completed search.
+ */
 int kres_search(kres_container *c, const char *name, uint8_t length,
 		uint16_t *pos)
 {
@@ -303,15 +388,28 @@ int kres_search(kres_container *c, const char *name, uint8_t length,
 	return 0;
 }
 
+/**
+ * Use a published cached hash lookup or binary search and return
+ * index/FFFFh. All lookup errors collapse to the miss sentinel, so callers
+ * cannot distinguish missing from failed storage access.
+ */
 uint16_t kres_find(kres_container *c, const char *name,
 		   uint8_t name_length)
 {
 	uint16_t pos;
 
+	if (c->catalog_span != (const struct kres_span *)0) {
+		return kres_catalog_find_hook(c, name, name_length);
+	}
 	return kres_search(c, name, name_length, &pos) == 1 ? pos
 							     : KRES_NO_ENTRY;
 }
 
+/**
+ * Acquire an entry and copy 64 bytes into caller output unless already
+ * there. NULL entry access becomes EIO; caller validates index and output
+ * capacity.
+ */
 int kres_entry_get(kres_container *c, uint16_t index, uint8_t *out)
 {
 	const uint8_t *entry = kres_entry_at(c, index, out);

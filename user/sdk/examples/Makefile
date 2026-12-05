@@ -12,11 +12,11 @@ include $(KOS_SDK_ROOT)/mk/kos.mk
 
 $(eval $(call exe_program,hello,.,hello.c,STACK=256))
 
-# The far-code example: fardemo_far.c is compiled into `_FAR1` at 8000h
-# with its own bank, so the `__banked` entry is called as plain C
-# through the SDK's trampoline.
-$(eval $(call exe_program,fardemo,.,fardemo.c,\
-	FAR1=fardemo_far.c,STACK=256))
+# The far-code example: fardemo_far.c is the CODE segment `far` in the
+# CODE zone `exec`, linked at 8000h. Its `__banked` entry is called as
+# plain C through the SDK's trampoline.
+$(eval $(call exe_program,fardemo,.,fardemo.c fardemo_far.c,STACK=256,\
+	ZONES=exec=4+2/code,OVERLAYS=far@exec,PLACE=fardemo_far.c=far))
 
 $(eval $(call exe_program,files,.,files.c,STACK=256))
 
@@ -32,14 +32,12 @@ $(eval $(call exe_program,tui_mouse,.,tui_mouse.c,STACK=512,\
 # The graphics example: libgfx's pointer following the mouse.
 $(eval $(call exe_program,gfx_mouse,.,gfx_mouse.c,STACK=256,LIBS=gfx))
 
-# The far-data example: levels.c is compiled into the
-# `_DATA1`/`_DATA1B` pair linked at 8000h as one mappable DATA segment and
-# mapped by the program itself, while fardata_far.c is the container's
-# FAR1 row - one window, used by the data first and the banked call after.
-$(eval $(call exe_program,fardata,.,fardata.c,\
-	DATA1=levels.c,\
-	FAR1=fardata_far.c,\
-	STACK=256))
+# The far-data example: levels.c is the bound DATA segment in the data
+# zone `lv`, shown by a view. fardata_far.c is a separate CODE segment
+# in the CODE zone `exec`.
+$(eval $(call exe_program,fardata,.,fardata.c levels.c fardata_far.c,\
+	ZONES=exec=4+2/code:lv=2+1,OVERLAYS=far@exec,DATASEGS=levels@lv,\
+	PLACE=levels.c=levels:fardata_far.c=far,STACK=256))
 
 # `make` packs every program listed here; each declaration is a target of
 # its own name too (`make fardemo`).

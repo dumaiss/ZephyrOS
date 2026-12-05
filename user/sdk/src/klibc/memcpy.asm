@@ -4,6 +4,30 @@
 	.module kos_memcpy
 	.globl _memcpy
 	.area _CODE
+; ----------------------------------------------------------------------
+; Routine: _memcpy
+; Purpose:
+;   Copy nonoverlapping bytes with unrolled LDI runs.
+; Entry:
+;   HL=dst,DE=src or fill int,n stacked after return.
+; Exit:
+;   DE=original dst; stacked n removed.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Valid nonwrapping extents. memcpy nonoverlap, memmove overlap-safe
+;   direction, memset low fill byte. n0 no memory access. IX/IY and alternate
+;   sets untouched; no mapping/IFF changes.
+; ----------------------------------------------------------------------
 _memcpy::
 	push	hl			; dst, for the return value
 	ld	hl,#4

@@ -14,18 +14,32 @@
 #include "klibc/stdarg.h"
 #include "klibc/string.h"
 
+/**
+ * Call-local formatter cursor and signed attempted-byte count, borrowing active static screen
+ * model. _xy uses a local cursor only; ordinary printf copies it back. Caller bounds signed
+ * count and numeric widths; no output allocation or flush occurs.
+ */
 struct tui_format_out {
 	uint8_t x;
 	uint8_t y;
 	int count;
 };
 
+/**
+ * @brief Feed one byte through the model control-byte interpreter and increment attempted
+ * formatted count, including clipped bytes. Caller owns local output state and bounds signed
+ * count.
+ */
 static void tui_format_putc(struct tui_format_out *out, char ch)
 {
 	tui_priv_put_byte(&out->x, &out->y, (uint8_t)ch);
 	++out->count;
 }
 
+/**
+ * @brief Emit a readable NUL-terminated string through the local formatter cursor. No implicit
+ * flush or capacity-limited source scan occurs.
+ */
 static void tui_format_str(struct tui_format_out *out, const char *text)
 {
 	while (*text != '\0') {
@@ -34,6 +48,9 @@ static void tui_format_str(struct tui_format_out *out, const char *text)
 	}
 }
 
+/**
+ * @brief Emit count padding bytes through the model; caller bounds total signed formatted count.
+ */
 static void tui_format_pad(struct tui_format_out *out, unsigned int count,
 			   char pad)
 {
@@ -42,9 +59,21 @@ static void tui_format_pad(struct tui_format_out *out, unsigned int count,
 	}
 }
 
+/**
+ * @brief Parse percent, optional zero/decimal width and supported string/character/integer
+ * conversions into model cells. Width wraps uint8; numeric temporary/helper width limits and
+ * signed result count are caller preconditions. Unknown conversions emit the conversion byte;
+ * output is not rolled back.
+ * Implementation walkthrough:
+ * 1. Consume literal/percent bytes without a fixed output stream buffer.
+ * 2. Parse wrapping byte width and optional zero pad.
+ * 3. Dispatch supported conversions using bounded caller widths; unknown conversion emits its
+ * byte.
+ */
 static int tui_format(struct tui_format_out *out, const char *format,
 		      va_list ap)
 {
+	/* Phase 1: Consume literal/percent bytes without a fixed output stream buffer. */
 	while (*format != '\0') {
 		char tmp[36];
 
@@ -60,6 +89,7 @@ static int tui_format(struct tui_format_out *out, const char *format,
 			continue;
 		}
 		{
+	/* Phase 2: Parse wrapping byte width and optional zero pad. */
 			char pad = ' ';
 			unsigned char width = 0;
 
@@ -72,6 +102,7 @@ static int tui_format(struct tui_format_out *out, const char *format,
 					(unsigned char)(*format - '0'));
 				++format;
 			}
+	/* Phase 3: Dispatch supported conversions using bounded caller widths; unknown conversion emits its byte. */
 			if (*format == 's') {
 				const char *text = va_arg(ap, char *);
 				unsigned int length;
@@ -139,6 +170,11 @@ static int tui_format(struct tui_format_out *out, const char *format,
 	return out->count;
 }
 
+/**
+ * @brief Format into the active window and publish resulting logical cursor. EINVAL rejects
+ * null/uninitialized; valid varargs/types, bounded numeric widths and total signed count are
+ * caller obligations. Returns attempted byte count including clipped cells; does not flush.
+ */
 int tui_printf(const char *format, ...)
 {
 	struct tui_format_out out;
@@ -162,6 +198,11 @@ int tui_printf(const char *format, ...)
 	return result;
 }
 
+/**
+ * @brief Format using a local window-relative cursor, preserving global cursor.
+ * Pointer/state/type/width/count obligations match tui_printf; positions clip through byte
+ * interpreter and output is model-only.
+ */
 int tui_printf_xy(uint8_t x, uint8_t y, const char *format, ...)
 {
 	struct tui_format_out out;

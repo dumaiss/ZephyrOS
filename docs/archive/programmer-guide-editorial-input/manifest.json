@@ -1,0 +1,150 @@
+{
+  "purpose": "Editorial input preserved for owner review",
+  "files": {
+    "docs/development.md": {
+      "snapshot": "docs__development.md",
+      "sha256": "02aa00f1ac1c472561d0a4b1344ae3b22cbca248b0462f96a2fcd3e9df99d25b",
+      "active_path": "docs/development.md"
+    },
+    "docs/konaos-tui-sdk-architecture.md": {
+      "snapshot": "docs__konaos-tui-sdk-architecture.md",
+      "sha256": "419ce3a9bb2fa5c49e122713904c6e050f77057f0b963d1e946d520242af3663",
+      "active_path": "docs/konaos-tui-sdk-architecture.md"
+    },
+    "docs/monitor.md": {
+      "snapshot": "docs__monitor.md",
+      "sha256": "bccdc3d6a3dee38fa685148590b792fd7139f3110689c22e1ca50b20498a151c",
+      "active_path": "docs/monitor.md"
+    },
+    "docs/CSM-Language.md": {
+      "snapshot": "docs__CSM-Language.md",
+      "sha256": "2b68b96302fefe8749c281e9e0fa11b11abeb952e7a50e96e4f6831e0221e266",
+      "active_path": "docs/csm-language.md"
+    },
+    "docs/romfs-format.md": {
+      "snapshot": "docs__romfs-format.md",
+      "sha256": "b102a05553ea27cdc4d894b4cec0f00bbb0c671e15026597235885eb98323984",
+      "active_path": "docs/romfs-format.md"
+    },
+    "docs/abi.md": {
+      "snapshot": "docs__abi.md",
+      "sha256": "2f7752f2536aef06fc5623cd592bbe550abf8a1e6c8a8996c08cf832a0a6f635",
+      "active_path": "docs/abi.md"
+    },
+    "docs/personalities.md": {
+      "snapshot": "docs__personalities.md",
+      "sha256": "e6844073f368ef493363f96ad0b276be942ba2ec2b318adf69e594797ecc1f42",
+      "active_path": "docs/personalities.md"
+    },
+    "docs/kres-sdk-design.md": {
+      "snapshot": "docs__kres-sdk-design.md",
+      "sha256": "c51f41c16e531efc817b99084bcb0cd77dcb0bb8f56d90cf03f2a8cd05f87c21",
+      "active_path": "docs/kres-sdk.md"
+    },
+    "docs/devices.md": {
+      "snapshot": "docs__devices.md",
+      "sha256": "8f6e13b173f20460766b19fcbbded069df7b8ad3425432141037c0408f1443d2",
+      "active_path": "docs/devices.md"
+    },
+    "docs/vfs.md": {
+      "snapshot": "docs__vfs.md",
+      "sha256": "29cb6ae31adfb7ae85558a6fb7504ccbb803c9ac3e3705c2a9900301c3871860",
+      "active_path": "docs/vfs.md"
+    },
+    "docs/tutorials.md": {
+      "snapshot": "docs__tutorials.md",
+      "sha256": "97300ccfd3dd1b16aa8d5a0ecd998a666620acdb44a305c63c8c71dbbe60cc0b",
+      "active_path": "docs/tutorials.md"
+    },
+    "docs/sdk.md": {
+      "snapshot": "docs__sdk.md",
+      "sha256": "2b31cafaa731e60bed033b3d33a0ebb75c062dd4fffed0959e36fad4d862c5b0",
+      "active_path": "docs/sdk.md"
+    },
+    "docs/sntrack-ui.md": {
+      "snapshot": "docs__sntrack-ui.md",
+      "sha256": "ee1e8bc8c8891c14c6e03d8f63fec6dbbaeb20b9be2d9669901e0420dc154430",
+      "active_path": "docs/sntrack-ui.md"
+    },
+    "docs/alteration-guide-outline.md": {
+      "snapshot": "docs__alteration-guide-outline.md",
+      "sha256": "c5d00d70a1112cdc53d4e89688f1847de71fbcc03471a0e33a5cb7b8fa8a0d0f",
+      "active_path": "docs/alteration-guide-outline.md"
+    },
+    "docs/ZTR-Format.md": {
+      "snapshot": "docs__ZTR-Format.md",
+      "sha256": "3fca7adae1b680641af4f2a502d3b9d1f0afa322686c78cdff1839c859c51b37",
+      "active_path": "docs/ZTR-Format.md"
+    },
+    "docs/LESSONS-LEARNED.md": {
+      "snapshot": "docs__LESSONS-LEARNED.md",
+      "sha256": "b55e0d075588c9289acdb00abab7aa0a261a3da97ac9e800e0af404c320d70af",
+      "active_path": "docs/LESSONS-LEARNED.md"
+    },
+    "docs/snd-sdk.md": {
+      "snapshot": "docs__snd-sdk.md",
+      "sha256": "7595f83688ad524e10e94face2fb82e36b4706660c172ee28c8d428fc8cfe360",
+      "active_path": "docs/snd-sdk.md"
+    },
+    "docs/tui.md": {
+      "snapshot": "docs__tui.md",
+      "sha256": "9ac7e82d35d3ab57b4e3d5ab3fcddb84c529d894c3f28ab3c4e5aaa9d34e1e69",
+      "active_path": "docs/tui-sdk.md"
+    },
+    "docs/boot.md": {
+      "snapshot": "docs__boot.md",
+      "sha256": "874f78762b4ab7da387068e5e993e65bc6256791243c0cba49bdfab4867c182a",
+      "active_path": "docs/boot.md"
+    },
+    "docs/module-format.md": {
+      "snapshot": "docs__module-format.md",
+      "sha256": "257a06003255978d07e57c7562ccbb01541b5d5763b1238849baaf1cda7d79ec",
+      "active_path": "docs/module-format.md"
+    },
+    "docs/memory.md": {
+      "snapshot": "docs__memory.md",
+      "sha256": "9c2079b21dce4a87c2bd23802735a788c58300036153694d5698011dcfacaf7f",
+      "active_path": "docs/memory.md"
+    },
+    "docs/filesystem.md": {
+      "snapshot": "docs__filesystem.md",
+      "sha256": "73c6defe35a444202306161576008bf7f49cec399144e52b11369b5b7da0a40b",
+      "active_path": "docs/filesystem.md"
+    },
+    "docs/architecture.md": {
+      "snapshot": "docs__architecture.md",
+      "sha256": "97958b5f12fcceabfeddb17b781d6cefea126321303c060b0154ef95afd215b9",
+      "active_path": "docs/architecture.md"
+    },
+    "docs/gfx-sdk.md": {
+      "snapshot": "docs__gfx-sdk.md",
+      "sha256": "0a7dd52369324bb20dcd05f4e5646cae3bcc3659fdb2c61c34ede0fe12793a81",
+      "active_path": "docs/gfx-sdk.md"
+    },
+    "docs/driver-development.md": {
+      "snapshot": "docs__driver-development.md",
+      "sha256": "57a23428dc34f991eb382e8dca994547e3271a602cd8eceb0e83bcdfd7ebd0dd",
+      "active_path": "docs/driver-development.md"
+    },
+    "docs/exe-format.md": {
+      "snapshot": "docs__exe-format.md",
+      "sha256": "0f342706a0f6d3715680c482f6d902696f8a4a81daef93533336b74cf18dfb1e",
+      "active_path": "docs/exe-format.md"
+    },
+    "docs/documentation/STRUCTURE.md": {
+      "snapshot": "docs__documentation__STRUCTURE.md",
+      "sha256": "6512910bbe3acc481e5a2fd44cb9c8e2aee601eed683447c62933c3d1e854420",
+      "active_path": "docs/documentation/STRUCTURE.md"
+    },
+    "docs/documentation/TEMPLATES.md": {
+      "snapshot": "docs__documentation__TEMPLATES.md",
+      "sha256": "1cd6bdcaa34dcaf8cd09ea18336015a5f84c3ebf1aa9e319ebc6e6836f583c71",
+      "active_path": "docs/documentation/TEMPLATES.md"
+    },
+    "README.md": {
+      "snapshot": "README.md",
+      "sha256": "c2c394d760a93a5971dad0291a2540f0f2d3def2f771beb71b6dcd61375f9c9d",
+      "active_path": "README.md"
+    }
+  }
+}

@@ -13,6 +13,10 @@
  *   gfxtest upload           four streaming uploads in chunks of 1, 7,
  *                            256 and 4,096 bytes, the short/overlong/
  *                            nested refusals, then the result codes
+ *   gfxtest uploadlz         one LZ block (16 literals, an overlapping
+ *                            match of 4,080) into 16 full-width rows,
+ *                            the refusals outside an upload and past
+ *                            its end, then the result codes
  *   gfxtest reopen           a close during an upload, the reopen, an
  *                            upload and a pointer show, then the codes
  *   gfxtest palette          G6 palette entries, a key, the G7 refusal,
@@ -327,6 +331,69 @@ static int gfxtest_upload(void)
 		return 0;
 	}
 	printf("gfxtest: upload FAIL\r\n");
+	return 1;
+}
+
+/* gfx_upload_lz: a block of the upload pattern (one period of 16
+ * literals and a match of 4,080 bytes 16 back), decoded into the
+ * transfer buffer and streamed into 16 full-width rows from y 100. */
+static unsigned char gfxtest_lz_block[40];
+
+static int gfxtest_uploadlz(void)
+{
+	unsigned int i;
+	int outside;
+	int streamed = -1;
+	int over = 0;
+	int result;
+
+	gfxtest_lz_block[0] = 0xFFu;	/* 15+ literals, a 19+ byte match */
+	gfxtest_lz_block[1] = 1u;	/* 16 literals */
+	for (i = 0u; i < 16u; ++i) {
+		gfxtest_lz_block[2u + i] = gfxtest_upload_byte(i);
+	}
+	gfxtest_lz_block[18] = 16u;	/* offset 16 */
+	gfxtest_lz_block[19] = 0u;
+	for (i = 0u; i < 15u; ++i) {	/* 19 + 15 * 255 + 236 = 4,080 */
+		gfxtest_lz_block[20u + i] = 0xFFu;
+	}
+	gfxtest_lz_block[35] = 236u;
+	gfxtest_lz_block[36] = 0u;	/* the end: no literals, offset 0 */
+	gfxtest_lz_block[37] = 0u;
+	gfxtest_lz_block[38] = 0u;
+
+	result = gfx_open();
+	if (result < 0) {
+		printf("gfxtest: FAIL open %d\r\n", result);
+		return 1;
+	}
+	result = gfx_set_mode(GFX_MODE_512x212_16);
+	if (result < 0) {
+		gfx_close();
+		printf("gfxtest: FAIL mode %d\r\n", result);
+		return 1;
+	}
+	outside = gfx_upload_lz(gfxtest_lz_block, gfxtest_upload_buffer);
+	if (gfx_upload_begin(0u, 100u, 512u, 16u) == 0) {
+		streamed = gfx_upload_lz(gfxtest_lz_block,
+					 gfxtest_upload_buffer);
+		if (gfx_upload_end() != 0) {
+			streamed = -1;
+		}
+	}
+	/* 4,096 decoded bytes into an 8-row upload: refused whole. */
+	if (gfx_upload_begin(0u, 400u, 512u, 8u) == 0) {
+		over = gfx_upload_lz(gfxtest_lz_block, gfxtest_upload_buffer);
+		(void)gfx_upload_end();
+	}
+	gfx_close();
+	printf("gfxtest: uploadlz %d %d %d\r\n", streamed, outside, over);
+	if (streamed == 4096 && outside == -KOS_EINVAL &&
+	    over == -KOS_EINVAL) {
+		printf("gfxtest: uploadlz PASS\r\n");
+		return 0;
+	}
+	printf("gfxtest: uploadlz FAIL\r\n");
 	return 1;
 }
 
@@ -996,10 +1063,11 @@ static void gfxtest_mark(void)
 /* YJK+YAE: a YJK "picture" (A clear, a pattern in Y and the J/K bits)
  * uploaded over the whole page, then every drawing path over it:
  * fills whole and in part, XOR, a line, a point, an outline, ellipses,
- * a batch, opaque text at an odd x, transparent atlas text and the
+ * a batch, opaque text at an odd x (widened, and GFX_TEXT_CELL's
+ * glyph cells only), transparent atlas text and the
  * refusals.  Key 1 holds the result on the peer; after the close one
  * line reports every call's result in order. */
-#define YAE_CALLS 22
+#define YAE_CALLS 23
 
 static int yae_results[YAE_CALLS];
 static uint8_t yae_row[256];
@@ -1018,6 +1086,8 @@ static int gfxtest_yae(void)
 		{255, 96, 96}, {255, 96, 255}, {255, 255, 96}, {255, 255, 255}
 	};
 	static const struct gfx_text_style opaque = {15u, 1u, 0u, 0u};
+	static const struct gfx_text_style cell = {15u, 1u, GFX_TEXT_CELL,
+		0u};
 	static const struct gfx_text_style clear = {14u, 0u,
 		GFX_TEXT_TRANSPARENT, 0u};
 	static const struct gfx_text_style bad = {16u, 1u, 0u, 0u};
@@ -1062,6 +1132,8 @@ static int gfxtest_yae(void)
 	yae_results[n++] = gfx_end();
 	/* Opaque text at x 101: padded to 100..115. */
 	yae_results[n++] = gfx_text(101u, 150u, "Hi", &opaque);
+	/* The cells only, 149..160: the groups 148 and 160 in part. */
+	yae_results[n++] = gfx_text(149u, 170u, "Hi", &cell);
 	/* Transparent text: one slot is too few, two hold mask and
 	 * colour. */
 	yae_results[n++] = gfx_text_atlas(GFX_FONT_6X8, 212u, 20u, 32u, 64u);
@@ -1511,6 +1583,9 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[0], "upload") == 0) {
 		return gfxtest_upload();
+	}
+	if (strcmp(argv[0], "uploadlz") == 0) {
+		return gfxtest_uploadlz();
 	}
 	if (strcmp(argv[0], "reopen") == 0) {
 		return gfxtest_reopen();

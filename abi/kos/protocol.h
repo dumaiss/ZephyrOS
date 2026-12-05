@@ -90,46 +90,23 @@
 /* The instance every device-facing driver registers (one instance). */
 #define KOS_CLASS_INSTANCE 0u
 
-/* --- common operations --------------------------------------------------
- *
- * Every endpoint answers these two numbers, above every class operation
- * number.  They carry the exclusive-handle contract of architecture 4.9:
- *
- *   KOS_OP_ACQUIRE (FEh)  the nucleus is about to bind one of the
- *                         endpoint's objects exclusively.  arg0 = the
- *                         object identity the bind named.  The driver
- *                         reports 0, or -KOS_EBUSY when another handle
- *                         already holds that object exclusively; any other
- *                         negative answer fails the bind with that error.
- *   KOS_OP_RELEASE (FFh)  a handle on one of the endpoint's objects went
- *                         away - unbound by its owner or released by a
- *                         process exit.  arg0 = the object, arg1 = 1 when
- *                         that handle was the exclusive one.  The driver
- *                         restores what the handle took over; the result
- *                         is ignored.
- *
- * Only an endpoint whose image declared MOD_EP_RELEASE (the manifest's
- * `"release": true`) is sent RELEASE, so a driver that owns no restoreable
- * hardware state pays nothing for the contract.  ACQUIRE reaches every
- * endpoint, because the exclusive answer is the driver's own.
- *
- *   KOS_OP_SUBSCRIBE (FDh)  an application subscribes to the endpoint's
- *                         events, or drops the subscription.  arg0 = the
- *                         subscription id (1..4) the nucleus assigned, or
- *                         0 when the subscription went away; the nucleus
- *                         keeps the handler, so the call names the id
- *                         only.  The driver reports 0, or a negative
- *                         error: -KOS_EBUSY when its one event source is
- *                         already subscribed, -KOS_EINVAL for an id it
- *                         never issued.  Only an endpoint whose image
- *                         declared MOD_EP_EVENTS (the manifest's
- *                         `"events": true`) is ever sent SUBSCRIBE: the
- *                         nucleus refuses SYS_NOTIFY on any other handle
- *                         with KOS_ENOTSUP before the driver sees
- *                         anything.
+/**
+ * Common endpoint lifecycle operation kos op subscribe; frame arguments and
+ * ignored release result are described above. No caller-buffer ownership
+ * transfer.
  */
 #define KOS_OP_SUBSCRIBE 0xFDu
+/**
+ * Common endpoint lifecycle operation kos op acquire; frame arguments and
+ * ignored release result are described above. No caller-buffer ownership
+ * transfer.
+ */
 #define KOS_OP_ACQUIRE 0xFEu
+/**
+ * Common endpoint lifecycle operation kos op release; frame arguments and
+ * ignored release result are described above. No caller-buffer ownership
+ * transfer.
+ */
 #define KOS_OP_RELEASE 0xFFu
 
 /* --- console driver (class KOS_CLASS_CONSOLE) ---------------------------
@@ -144,19 +121,19 @@
  *   KCONSOLE_OP_READ  (1)  desc OUT: arg0 = offset, arg1 = length.
  *                          Non-blocking drain: returns the bytes
  *                          transferred, 0 when nothing is pending.
- *   KCONSOLE_OP_GETC  (2)  returns one byte (0..255) or -KOS_EAGAIN.
+ *   KCONSOLE_OP_GETC  (2)  returns the driver byte/status; the console
+ *                          direct helper narrows high-bit bytes to int8,
+ *                          so use READ for unambiguous bytes0..255.
  *   KCONSOLE_OP_POLL  (3)  returns 1 when input is pending, else 0.
  *   KCONSOLE_OP_PUTC  (4)  arg0 = byte: one output byte, no descriptor;
  *                          returns the count (1) or a negative error.
- *                          The single-byte form the SDK uses for
- *                          putchar and the nucleus uses to prove the
- *                          driver from a call with no caller buffer.
- *   KCONSOLE_OP_RESET (5)  no payload: reset the terminal to its start
- *                          state - the output dependency's own reset
- *                          (KVIDEO_OP_RESET) plus an empty input queue -
- *                          so the next program starts on a clean screen
- *                          with nothing typed for its predecessor left to
- *                          read.  Returns 0 or a negative error.
+ *                          The descriptor-free single-byte form; SDK putchar
+ *                          instead appends to its buffered WRITE path.
+ *   KCONSOLE_OP_RESET (5) attempts output reset and bounded HID flushing.
+ *                          Rescue ownership/tee are retained; while SERIAL
+ *                          owns input the HID queue remains. Continuous input
+ *                          can exceed the bounded flush, so no empty-queue
+ *                          guarantee follows. Returns backend result.
  *   KCONSOLE_OP_RENDER (6) desc IN: arg0 = offset, arg1 = byte length.
  *                          One kos/console_render.h command stream, bounded
  *                          by the reported grid; returns its byte length
@@ -281,12 +258,10 @@
  *                        the bytes to the terminal parser and returns
  *                        the bytes consumed.
  *   KVIDEO_OP_PUTC  (2)  arg0 = byte: one terminal byte; returns 0.
- *   KVIDEO_OP_RESET (3)  the full display re-init as its own operation,
- *                        so the console reset reaches it without the
- *                        native-operation wrapper: every driver-owned
- *                        register, selector, palette entry and VRAM asset
- *                        is rewritten from any state.  No payload;
- *                        returns 0 or a negative error.
+ *   KVIDEO_OP_RESET (3) invokes display reset with retained font/expansion
+ *                        mappings; it hides pointer and rebuilds console state.
+ *                        No asset reload or transaction rollback is promised.
+ *                        Returns0 or negative error.
  *   KVIDEO_OP_RENDER (4) desc IN: the console render stream, forwarded
  *                        unchanged by the V9958 console composition.
  *   KVIDEO_OP_INFO  (5)  no descriptor: the reply payload is the terminal's
@@ -311,8 +286,8 @@
  *                        drawing keeps it visible; KVIDEO_OP_RESET and
  *                        KVIDEO_RESET hide it.  Returns 0.
  *
- * KVIDEO_RESET re-establishes every driver-owned state; it is the same
- * chain KVIDEO_OP_RESET runs.
+ * KVIDEO_RESET and KVIDEO_OP_RESET share the reset chain. Font/expansion
+ * mappings are retained; reset does not reload assets from ROMFS.
  */
 #define KVIDEO_OP_SEND  0u
 #define KVIDEO_OP_WRITE 1u
@@ -433,22 +408,30 @@
  *                            driver's init runs the bounded LINK_SYNC
  *                            bring-up once; the HID driver reports this
  *                            through KHID_OP_READY.
- *   KIOC_OP_COMMAND_READ (6) a COMMAND (arg0, arg1 = 0..22, payload) and,
+ *   KIOC_OP_COMMAND_READ (6) a COMMAND (arg0, arg1 = 0..20, payload) and,
  *                            when its reply admitted an MCU-to-Z80 bulk
  *                            phase, that phase's receive in the same
- *                            call, straight into the hot-tier buffer
- *                            payload[22..23] names (the direct form);
- *                            an FS2_READ_RUN run is received as its
- *                            512-byte packets, back to back (all of them,
- *                            or the error).  The reply is published as
- *                            for COMMAND.  Returns the bulk length, 0
- *                            when no bulk phase was admitted, or a
- *                            negative KIOC_E*.
+ *                            call, straight into the buffer
+ *                            payload[22..23] names (the direct form, or
+ *                            the live borrow's range) with the capacity
+ *                            payload[20..21] gives; an FS2_READ_RUN run
+ *                            is received as its 512-byte packets, back to
+ *                            back (all of them, or the error).  Before the
+ *                            first byte is stored the READY must admit at
+ *                            most the capacity, into that buffer, and echo
+ *                            the request's DATA 2-5 (the FS2 offset) at
+ *                            its DATA 4-7; a READY that does not is
+ *                            refused (-KOS_EINVAL) and the link recovers
+ *                            before the next command.  The reply is
+ *                            published as for COMMAND.  Returns the bulk
+ *                            length, 0 when no bulk phase was admitted, or
+ *                            a negative KIOC_E*.
  *
  *   KIOC_OP_RT_CLOCK    (7)  arg1 = rate in Hz (KOS_RT_RATE_MIN..
  *                            KOS_RT_RATE_MAX, abi/kos/rt.h), or 0 to
  *                            stop; arg0 = the lane gap in microseconds,
- *                            0 for KIOC_RT_GAP_US.  Starts the
+ *                            0 for KIOC_RT_GAP_US; payload[0] = guard
+ *                            microseconds, 0 for KIOC_RT_GUARD_US. Starts the
  *                            controller's RT clock: an NMI at that rate,
  *                            with both lanes' byte streams held from a
  *                            guard before each one (KIOC_RT_GUARD_US: the
@@ -462,11 +445,12 @@
  *                            range), -KOS_ENOTSUP (firmware without the
  *                            RT clock) or a negative KIOC_E*.
  *
- * The direct form (no descriptor) is the resident-domain convention:
- * every resident driver is mapped together in bank 6's hot tier
- * (6000h-DFFFh), so a driver client names a buffer of its own and the
- * bulk loop moves the payload to or from it with no intermediate copy.
- * A buffer outside the hot tier is refused with KOS_EINVAL.
+ * The direct form (no descriptor) names a driver-domain buffer in the
+ * active resident mapping; driver-side bounds and live borrow range rules
+ * apply. It is not an application pointer. IOC staged WRITE requires callers
+ * to keep length<=512 before staging; its later transport bound is not an
+ * earlier copy guard. Read errors may leave partial payload. Bulk READ omits
+ * trailer CRC validation; WRITE completion still needs matching status.
  */
 #define KIOC_OP_COMMAND    0u
 #define KIOC_OP_REPLY      1u
@@ -483,9 +467,10 @@
  * before it, microseconds. */
 #define KIOC_RT_GAP_US     16u
 #define KIOC_RT_GUARD_US   10u
-/* KIOC_OP_COMMAND_READ: the buffer word's payload offset, below it the
- * request DATA. */
-#define KIOC_COMMAND_READ_BUFFER 22u
+/* KIOC_OP_COMMAND_READ: the capacity word's and the buffer word's
+ * payload offsets; below them the request DATA. */
+#define KIOC_COMMAND_READ_CAPACITY 20u
+#define KIOC_COMMAND_READ_BUFFER   22u
 
 /* The native frame geometry the IOC protocol moves (drivers/include/
  * ioc.h): TYPE, STATUS, LENGTH, DATA[26]. */
@@ -519,7 +504,8 @@
  *                       subscription is -KOS_EINVAL.  The timer posts the
  *                       event at absolute deadlines (the period is exact
  *                       from count to count, whatever the count rate's
- *                       granularity), so a subscriber sees no drift.  The
+ *                       granularity), under signed-half-range modular scheduling assumptions. Arbitrary large
+ *                       nonzero periods are accepted without proving those assumptions. The
  *                       channel stays off until an arm, and the handle's
  *                       release stops it; see docs/devices.md.
  *
@@ -550,7 +536,7 @@
  * Instance identity: `payload[0]` of every operation names the bound
  * instance (the provider's object identity).  The FS provider stamps it
  * from the caller's handle before it forwards the call to its driver, so
- * a bank-6 dispatch finds its per-open state without a handle table of
+ * a mapped driver dispatch finds its per-open state without a handle table of
  * its own; the in-process ROMFS provider reads its instance from the
  * handle entry.
  *
@@ -640,10 +626,13 @@
 #define KFILE_PHASE_PATH_C       2u
 #define KFILE_PHASE_PATH_UNKNOWN 0xFFu
 
-/* One block read's stamps: `elapsed_1`/`elapsed_2` hold one byte per
- * channel per phase (KFILE_PHASE_*), each increasing with time modulo
- * that channel's cycle length; `valid` marks the phases written since the
- * read began.  Exactly the 24-byte frame payload. */
+/**
+ * Twenty-four-byte optional FILE read instrument snapshot: two modulo-channel
+ * bytes per phase, valid bitmap, flags and path tag. Provider owns singleton
+ * capture; caller owns reply copy. Interpret only valid stamps and bounded LCM
+ * interval, not a monotonic full clock. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kfile_phases {
 	uint8_t elapsed_1[KFILE_PHASE_COUNT];
 	uint8_t elapsed_2[KFILE_PHASE_COUNT];
@@ -681,9 +670,9 @@ struct kfile_phases {
  * its root: the FS provider forwards the remainder to the filesystem
  * driver (kernel/vfs/fs.c), which performs it.
  *
- * **Nucleus transport.**  Between the nucleus provider and a bank-6
+ * **Nucleus transport.**  Between the nucleus provider and a mapped
  * filesystem driver the same operations travel with the path staged in a
- * nucleus request buffer (the fixed core, always visible to a driver)
+ * nucleus request buffer available through the documented callback/mapping lifetime
  *
  *   KFS_OP_OPEN  (13, 0Dh)  payload[0..1] = path address, payload[2..3] =
  *                      KFS_O_* flags; reply payload[0] = the provider

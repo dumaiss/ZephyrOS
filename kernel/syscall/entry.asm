@@ -1,37 +1,17 @@
-; -----------------------------------------------------------------------------
-; KonaOS native syscall gate and dispatch boundary.
-;
-; Native entry is RST 30h; page zero at 0030h holds JP kos_syscall_entry
-; (see page_zero.asm).  Everything on the crossing path is in permanent
-; common memory; the dispatcher boundary and the dispatcher itself are in
-; bank 7.
-;
-; Entry state (documented ABI, docs/abi.md):
-;   mode 10 active
-;   A  = syscall number
-;   HL = pointer to the argument block (must lie in 0000h-1FFFh)
-;   SP = caller stack, possibly in 2000h-DFFFh (hidden by mode 11)
-;
-; The caller's interrupt state is snapshotted at entry and restored for the
-; body (the crossing's own steps stay masked), then restored to the caller
-; on return; see the comments at both points.
-;
-; Return state:
-;   carry set, A = error code, HL = primary result (carry clear: success)
-;   BC, DE, IX, IY preserved; SP and the selected bank restored;
-;   mode 10 restored; other flags unspecified
-;
-; Single-entry and non-reentrant; the common transition state is
-; single-depth.  SYS_EXIT never takes this return path: the C dispatcher
-; tears the process down and resumes the parent through the process gate.
-;
-; Register clobbers are documented per routine.  Nothing here exposes SDCC
-; calling conventions to syscall callers.
-; -----------------------------------------------------------------------------
+; KonaOS Mk2 native syscall gate and dispatch boundary.
+; RST 30h enters from the working context: A is the syscall number, HL the
+; page-zero argument block and SP the caller stack. The gate saves exact
+; IFF/SP/mapping state, switches to its common stack before selecting the
+; system context and lends the caller page zero at system entry 0.
+; Return restores the caller's exact image, SP and IFF, preserves BC/DE/IX/IY
+; and publishes A/error, HL/result and carry. Enabled return uses EI; RET.
+; SYS_EXIT instead tears down the child and resumes its saved parent.
+; All crossing instructions and state remain in common memory.
 
 	.module syscall_entry
 	.include "hardware.inc"
 	.include "memory.inc"
+	.include "map_ops.inc"
 
 	.globl kos_syscall_entry
 	.globl kos_syscall_dispatch
@@ -54,20 +34,41 @@
 
 	.area _COMMON
 
-; ---------------------------------------------------------------------------
-; kos_syscall_entry - common-memory syscall gate.
-;
-; An RST has already pushed the return PC on the caller's stack, which may
-; be anywhere in the selected application bank and may disappear above
-; 1FFFh once mode 11 is entered.  The gate therefore never pushes before
-; switching stacks.
-;
-; Clobbers: none observable (see ABI); internally AF/HL/C/SP.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: kos_syscall_entry
+; Purpose:
+;   RST30 common syscall gate with caller image and IFF restoration.
+; Entry:
+;   Working mapping; A=number,HL=page-zero block, SP points to RST-pushed return PC.
+; Exit:
+;   A=errno, HL=result, carry=failure; BC/DE/IX/IY preserved, caller
+;   mapping/SP/IFF restored unless nonreturning body/event transfer.
+; Clobbers:
+;   AF, HL and alternate sets unspecified by syscall ABI; internal
+;   BC/DE/IX/IY saved; gate scratch common, dispatcher follows private ABI.
+; Stack:
+;   No pushes before saving caller SP and switching to common gate stack;
+;   return mapping restored before foreground SP.
+; Mapping:
+;   Common gate survives both contexts; lends caller page0 at system entry0,
+;   saves full working image including zones. System caller faults.
+; Interrupts:
+;   Up to three IFF2 samples then DI; body inherits saved IFF, DI before
+;   return state use. Final enabled path EI/RET; NMI never remaps.
+; Implementation walkthrough:
+;   1. Save number, sample IFF and mask before capturing SP. 2. Switch
+;   common stack, save ABI registers, capture working image and lend page0
+;   before selecting system. 3. Restore caller IFF for dispatcher, then DI
+;   and snapshot result. 4. Restore registers/image/SP, offer event
+;   delivery, reconstruct result and choose EI/RET or masked RET. Fault
+;   abandons crossing via common panic; nonreturning lifecycle bodies own
+;   continuation.
+; ----------------------------------------------------------------------
 kos_syscall_entry::
 	; Save A before LD A,I, then atomically snapshot IFF2 and mask IRQs.
 	; An IRQ between the first store and DI cannot observe transition state:
 	; no mapping or stack state has changed yet, and IRQ state is disjoint.
+	; Phase 1: save syscall number and sample IFF before any stack/mapping change.
 	ld	(kos_gate_saved_a),a
 	; IFF2 is read up to three times: on the board an interrupt
 	; accepted right after LD A,I makes that read report 0 (the
@@ -92,6 +93,7 @@ entry_iff1:
 	; Switch to the reserved common gate stack BEFORE the mapping changes,
 	; then save the ABI-preserved registers before any of them is used as
 	; scratch.
+	; Phase 2: common SP and preserved-register saves precede gate DAT entry.
 	ld	sp,#kos_gate_stack_top
 	push	bc
 	push	de
@@ -101,26 +103,9 @@ entry_iff1:
 	ld	a,(kos_gate_saved_a)
 	push	af			; syscall number for the dispatcher
 
-	; Validate the entry state: mode 10 over an application bank 0-6.
-	; Anything else takes the defined common-resident fatal path rather
-	; than returning through an unsafe mapping.
-	in	a,(KOS_MEMCTL_PORT)
-	ld	(kos_gate_saved_latch),a	; preserve the full caller latch
-	and	#KOS_MODE_MASK
-	cp	#KOS_MODE_APPLICATION
-	jp	nz,__kos_mode_fault
-	ld	a,(kos_gate_saved_latch)
-	and	#KOS_BANK_MASK
-	cp	#KOS_BANK_MASK		; bank 7 is not an application bank
-	jp	z,__kos_mode_fault
-
-	; Enter OS mode over the caller bank: bank and mode only, so the
-	; revision-13 page field is cleared and the whole bank-7 decode is
-	; visible (architecture 4.2: the syscall gate is P-normalizing).
-	ld	a,(kos_gate_saved_latch)
-	and	#KOS_BANK_MASK
-	or	#KOS_MODE_OS
-	out	(KOS_MEMCTL_PORT),a
+	; Preserve the caller image and lend its page zero at system entry 0.
+	; A system-context caller takes the common fatal path.
+	KOS_MAP_GATE_ENTER kos_gate_saved_latch, __kos_mode_fault
 
 	; The body runs under the caller's interrupt state: the CTC holds one
 	; interrupt, so a body that ran masked for longer than two ticks would
@@ -135,13 +120,14 @@ entry_iff1:
 	ei
 003$:
 
-	; Restore the syscall inputs; bank 7 is visible at 2000h-DFFFh.
+	; Restore the syscall inputs; the nucleus is visible at 2000h-DFFFh.
 	pop	af
 	pop	hl
 
 	; Dispatch.  Boundary contract (internal): A = syscall number,
 	; HL = arg block; returns HL = primary result, A = error code,
 	; carry set.
+	; Phase 3: run body with caller IFF, then mask before return-state writes.
 	call	kos_syscall_dispatch
 
 	; Mask again before touching the gate's saved state: the body ran with
@@ -163,10 +149,11 @@ entry_iff1:
 	pop	de
 	pop	bc
 
-	; Back to application mode over the caller bank (common code; the
-	; next instructions are fetched from memory mapped in both modes).
+	; Back to the caller's exact mapping (common code; the next
+	; instructions are fetched from memory mapped in both).
+	; Phase 4: restore mapping before caller SP and optional event delivery.
 	ld	a,(kos_gate_saved_latch)
-	out	(KOS_MEMCTL_PORT),a
+	KOS_MAP_RESTORE
 
 	; Restore the exact caller SP; the caller stack is visible again.
 	ld	hl,(kos_gate_saved_sp)
@@ -182,6 +169,7 @@ entry_iff1:
 
 	; Restore the prior interrupt state immediately before returning.  The
 	; result setup is duplicated so testing saved IFF cannot alter carry.
+	; Phase 5: reconstruct results on both IFF paths; enabled exit ends EI/RET.
 	ld	a,(kos_gate_saved_iff)
 	or	a
 	jr	z,002$
@@ -200,16 +188,26 @@ entry_iff1:
 
 	.area _CODE
 
-; ---------------------------------------------------------------------------
-; kos_syscall_dispatch - bank-7 boundary that converts the stable register
-; ABI to the internal (private) C calling convention.
-;
-; In:  A = syscall number, HL = argument block pointer.
-; Out: HL = primary result, A = error code; carry set on failure and
-;      clear on success (the C dispatcher publishes it in
-;      _kos_syscall_result_c).
-; Clobbers: AF, BC, DE, HL (internal; the gate restores the ABI state).
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: kos_syscall_dispatch
+; Purpose:
+;   Bridge syscall register ABI to fixed C dispatcher globals.
+; Entry:
+;   A=number, HL=argument pointer; system mapping, caller-owned gate stack.
+; Exit:
+;   HL=primary result,A=error,carry from C result flag bit0.
+; Clobbers:
+;   AF, BC, DE, HL and C ABI callees; IX/IY follow compiler convention;
+;   alternate sets no guarantee across public syscall.
+; Stack:
+;   Ordinary CALL frame on gate stack, no SP switch.
+; Mapping:
+;   Fixed code/globals; C dispatcher uses cold veneers, resets abandoned
+;   veneer state at entry.
+; Interrupts:
+;   C body runs with caller IFF selected by gate; gate masks on return
+;   before saved-state mutation.
+; ----------------------------------------------------------------------
 kos_syscall_dispatch::
 	ld	(_kos_syscall_number),a
 	ld	(_kos_syscall_args),hl

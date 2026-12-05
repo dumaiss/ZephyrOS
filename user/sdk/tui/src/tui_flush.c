@@ -1,17 +1,9 @@
-/* libtui transaction boundaries and the dirty/run output backend.
- *
- * tui_begin() increases a bounded nesting count.  tui_end() decreases it
- * and flushes only when it closes the outermost transaction.  tui_flush()
- * always flushes explicitly, inside a transaction too.
- *
- * A flush scans the dirty map in row-major order, coalesces adjacent
- * dirty cells of one attribute into a horizontal run, and emits one
- * cursor position when needed, one SGR only when the physical attribute
- * changes, and the run as one console write.  It then synchronizes cursor
- * visibility and, while visible, its logical position before finishing
- * with one console_flush.  Dirty state and the tracked physical state are
- * kept on failure.
- */
+/* TUI dirty/run transport. Transactions saturate at eight unmatched begins;
+ * end decrements before an outermost flush and does not restore depth on failure.
+ * ANSI emits cursor positioning for each run and parks cursor even when hidden;
+ * global physical tracking/maps commit after final successful console flush.
+ * RENDER commits each exact acknowledged request independently, so later failure
+ * can follow earlier committed spans. Both paths can have partial physical effects. */
 
 #include "tui_internal.h"
 #include "kos/console.h"
@@ -25,6 +17,10 @@
 
 /* Append a decimal row or column (1..255: a 128-column grid's columns
  * have three digits). */
+/**
+ * @brief Append decimal value to shared tui_run at at and return next offset. Caller reserves
+ * three bytes and serializes the shared buffer; no capacity check occurs.
+ */
 static uint8_t tui_append_dec(uint8_t at, uint8_t value)
 {
 	uint8_t hundreds = 0u;
@@ -52,6 +48,10 @@ static uint8_t tui_append_dec(uint8_t at, uint8_t value)
 }
 
 /* Append one 1-based CSI row;column H to the run buffer. */
+/**
+ * @brief Append one 1-based CSI row/column positioning sequence to tui_run. Caller supplies
+ * capacity and valid byte coordinates; returns next offset.
+ */
 static uint8_t tui_append_cursor(uint8_t at, uint8_t row, uint8_t col)
 {
 	tui_run[at++] = 0x1Bu;
@@ -63,6 +63,10 @@ static uint8_t tui_append_cursor(uint8_t at, uint8_t row, uint8_t col)
 	return at;
 }
 
+/**
+ * @brief Copy exactly length literal bytes into tui_run and return next offset. Caller proves
+ * both extents; offsets are eight-bit.
+ */
 static uint8_t tui_append_text(uint8_t at, const char *text,
 			       uint8_t length)
 {
@@ -75,6 +79,12 @@ static uint8_t tui_append_text(uint8_t at, const char *text,
 }
 
 /* Emit one horizontal run and advance the tracked physical cursor. */
+/**
+ * @brief Build cursor position, optional SGR and same-attribute cell run into shared scratch,
+ * then call console_write. Always emits cursor positioning. Negative output returns immediately;
+ * local physical attribute may already change, while global tracking is committed only by
+ * caller.
+ */
 static int tui_emit_run(uint8_t row, uint8_t col, uint8_t length,
 			uint8_t attr, uint8_t *phys_x, uint8_t *phys_y,
 			uint8_t *phys_attr)
@@ -113,6 +123,10 @@ static int tui_emit_run(uint8_t row, uint8_t col, uint8_t length,
 	return 0;
 }
 
+/**
+ * @brief Clear dirty/invert bitmaps and all row hints after acknowledged ANSI flush. Does not
+ * alter cells or cursor state.
+ */
 static void tui_clear_dirty(void)
 {
 	uint16_t i;
@@ -129,6 +143,10 @@ static void tui_clear_dirty(void)
 /* Mark every logical cell dirty (and none invert-only): the ANSI
  * backend has never seen a screen the RENDER backend owned, so the
  * first ANSI flush repaints the whole screen. */
+/**
+ * @brief Mark all capacity cells dirty and row hints set, clearing invert-only changes for a
+ * full ANSI repaint. Includes off-screen capacity bits.
+ */
 static void tui_dirty_all(void)
 {
 	uint16_t i;
@@ -142,6 +160,11 @@ static void tui_dirty_all(void)
 	}
 }
 
+/**
+ * @brief Write absolute screen cursor coordinates, clamping a just-past-edge logical cursor
+ * inside the nonempty active window. Caller supplies writable x/y outputs and initialized
+ * geometry.
+ */
 static void tui_physical_cursor(uint8_t *x, uint8_t *y)
 {
 	uint8_t col = tui_state.cursor_x;
@@ -157,6 +180,17 @@ static void tui_physical_cursor(uint8_t *x, uint8_t *y)
 	*y = (uint8_t)(tui_state.window.y + row);
 }
 
+/**
+ * @brief Scan pending cells into same-attribute row runs, synchronize cursor position even when
+ * hidden, then visibility and final console flush. Commit global physical tracking/maps only
+ * after success; partial transport effects survive failures and dirty state is retained for
+ * retry.
+ * Implementation walkthrough:
+ * 1. Validate and stage global physical state locally.
+ * 2. Emit same-attribute dirty/invert runs; retain maps on error.
+ * 3. Park cursor even hidden and synchronize visibility.
+ * 4. Acknowledge final transport before committing maps/global tracking.
+ */
 static int tui_flush_ansi(void)
 {
 	uint8_t phys_x;
@@ -170,6 +204,7 @@ static int tui_flush_ansi(void)
 	uint16_t index;
 	int result;
 
+	/* Phase 1: Validate and stage global physical state locally. */
 	if (tui_state.initialized == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -179,6 +214,7 @@ static int tui_flush_ansi(void)
 	phys_attr = tui_state.phys_attr;
 	phys_visible = tui_state.phys_cursor_visible;
 
+	/* Phase 2: Emit same-attribute dirty/invert runs; retain maps on error. */
 	for (row = 0u; row < tui_state.screen.rows; ++row) {
 		if (tui_row_pending[row] == 0u) {
 			continue;
@@ -212,6 +248,7 @@ static int tui_flush_ansi(void)
 	/* Park the physical cursor on the logical one, clamped where the
 	 * model allows a cursor just past the right edge.  Emit visibility
 	 * only when it differs. */
+	/* Phase 3: Park cursor even hidden and synchronize visibility. */
 	tui_physical_cursor(&col, &row);
 	if (col != phys_x || row != phys_y) {
 		uint8_t at = tui_append_cursor(0u,
@@ -244,6 +281,7 @@ static int tui_flush_ansi(void)
 		}
 	}
 
+	/* Phase 4: Acknowledge final transport before committing maps/global tracking. */
 	result = console_flush();
 	if (result < 0) {
 		return result;
@@ -256,6 +294,10 @@ static int tui_flush_ansi(void)
 	return 0;
 }
 
+/**
+ * @brief Initialize the shared versioned RENDER header with zero flags/length and return first
+ * record offset. Caller owns exclusive scratch use.
+ */
 static uint8_t tui_render_start(void)
 {
 	tui_render[0] = KCONSOLE_RENDER_VERSION;
@@ -265,6 +307,10 @@ static uint8_t tui_render_start(void)
 	return KCONSOLE_RENDER_HEADER_SIZE;
 }
 
+/**
+ * @brief Append absolute TEXT/INVERT span metadata and cell bytes to shared request. Caller
+ * reserves room and supplies screen-bounded run; return next eight-bit offset.
+ */
 static uint8_t tui_render_add_span(uint8_t at, uint8_t op, uint8_t row,
 				    uint8_t col, uint8_t count, uint8_t attr)
 {
@@ -284,10 +330,20 @@ static uint8_t tui_render_add_span(uint8_t at, uint8_t op, uint8_t row,
 }
 
 /* Clear only records that this successful request committed. */
+/**
+ * @brief Parse the successfully submitted private request and clear only its TEXT dirty or
+ * INVERT bits. Trust internally constructed record lengths; row hints are cleared after the
+ * complete scan.
+ * Implementation walkthrough:
+ * 1. Walk only acknowledged internally constructed records.
+ * 2. Retire TEXT or INVERT bits for exactly this request.
+ * 3. Advance trusted record extent; row hints remain for scan completion.
+ */
 static void tui_render_commit(uint8_t length)
 {
 	uint8_t at = KCONSOLE_RENDER_HEADER_SIZE;
 
+	/* Phase 1: Walk only acknowledged internally constructed records. */
 	while (at < length) {
 		uint8_t op = tui_render[at];
 		uint8_t record_length = tui_render[(uint8_t)(at + 1u)];
@@ -299,6 +355,7 @@ static void tui_render_commit(uint8_t length)
 			uint8_t count = tui_render[(uint8_t)(at + 5u)];
 			uint16_t index = TUI_CELL_INDEX(col, row);
 
+	/* Phase 2: Retire TEXT or INVERT bits for exactly this request. */
 			while (count-- != 0u) {
 				if (op == KCONSOLE_RENDER_TEXT) {
 					TUI_DIRTY_CLEAR(index);
@@ -308,16 +365,27 @@ static void tui_render_commit(uint8_t length)
 				++index;
 			}
 		}
+	/* Phase 3: Advance trusted record extent; row hints remain for scan completion. */
 		at = (uint8_t)(at + record_length);
 	}
 }
 
+/**
+ * @brief Append logical cursor/attribute state and submit one request. Negative result
+ * propagates; nonexact positive count becomes EIO. Exact success commits only this request's
+ * bits and physical tracking, so a later request failure retains earlier commits.
+ * Implementation walkthrough:
+ * 1. Append state snapshot and exact request length.
+ * 2. Require exact acknowledged byte count; partial physical effects persist.
+ * 3. Commit per-request bits and tracking after acknowledgment.
+ */
 static int tui_render_send(uint8_t at)
 {
 	uint8_t cursor_x;
 	uint8_t cursor_y;
 	int result;
 
+	/* Phase 1: Append state snapshot and exact request length. */
 	tui_physical_cursor(&cursor_x, &cursor_y);
 	tui_render[at++] = KCONSOLE_RENDER_STATE;
 	tui_render[at++] = KCONSOLE_RENDER_STATE_SIZE;
@@ -328,6 +396,7 @@ static int tui_render_send(uint8_t at)
 	tui_render[2] = (uint8_t)(at & 0xFFu);
 	tui_render[3] = 0u;
 
+	/* Phase 2: Require exact acknowledged byte count; partial physical effects persist. */
 	result = console_render(tui_render, at);
 	if (result < 0) {
 		/* The console's answer changed at run time: tui_flush owns
@@ -338,6 +407,7 @@ static int tui_render_send(uint8_t at)
 	if (result != at) {
 		return -KOS_EIO;
 	}
+	/* Phase 3: Commit per-request bits and tracking after acknowledgment. */
 	tui_state.render_support = 1u;
 	tui_render_commit(at);
 	tui_state.phys_x = cursor_x;
@@ -349,6 +419,10 @@ static int tui_render_send(uint8_t at)
 
 /* The first row at or after `row` with its pending flag set, or the
  * screen's row count when none is. */
+/**
+ * @brief Find first set row hint at or after row, or return screen row count. Caller bounds
+ * initial row through screen rows; hint may be set without any remaining cell bits.
+ */
 static uint8_t tui_next_pending(uint8_t row)
 {
 	const uint8_t *flag = &tui_row_pending[row];
@@ -361,6 +435,17 @@ static uint8_t tui_next_pending(uint8_t row)
 	return row;
 }
 
+/**
+ * @brief Scan TEXT then INVERT bitmaps, coalesce same-attribute spans and submit bounded
+ * requests with state. Each successful request commits immediately; failure can follow prior
+ * commits. Clear visible row hints only after complete success; scratch capacity arithmetic is
+ * eight-bit and grid configuration must fit.
+ * Implementation walkthrough:
+ * 1. Scan TEXT then INVERT with byte/bit cursor invariants.
+ * 2. Flush full request before appending the next span; each success commits.
+ * 3. Send remaining spans or changed state.
+ * 4. Clear visible row hints only after every required request succeeds.
+ */
 static int tui_flush_render(void)
 {
 	uint8_t at = tui_render_start();
@@ -379,6 +464,7 @@ static int tui_flush_render(void)
 	 * the current cell, and `mask` is that cell's bit within it (the
 	 * bitmap is linear over the cells, so both step with the cell).  A
 	 * whole clean byte skips eight cells at once. */
+	/* Phase 1: Scan TEXT then INVERT with byte/bit cursor invariants. */
 	for (kind = KCONSOLE_RENDER_TEXT;
 	     kind <= KCONSOLE_RENDER_INVERT; ++kind) {
 		uint8_t *map = kind == KCONSOLE_RENDER_TEXT ?
@@ -436,6 +522,7 @@ static int tui_flush_render(void)
 				} while ((bits & mask) != 0u &&
 					 tui_priv_attr(index) == attr);
 				count = (uint8_t)(col - start);
+	/* Phase 2: Flush full request before appending the next span; each success commits. */
 				if ((uint8_t)(at + KCONSOLE_RENDER_SPAN_BASE +
 					      count + KCONSOLE_RENDER_STATE_SIZE) >
 				    TUI_RENDER_MAX) {
@@ -451,6 +538,7 @@ static int tui_flush_render(void)
 		}
 	}
 
+	/* Phase 3: Send remaining spans or changed state. */
 	tui_physical_cursor(&cursor_x, &cursor_y);
 	if (at != KCONSOLE_RENDER_HEADER_SIZE ||
 	    cursor_x != tui_state.phys_x || cursor_y != tui_state.phys_y ||
@@ -464,21 +552,34 @@ static int tui_flush_render(void)
 	/* Every walked row is now committed.  Clear its pending flag so the
 	 * next flush skips it; rows at or past the screen edge keep their
 	 * flags because their bits stay set. */
+	/* Phase 4: Clear visible row hints only after every required request succeeds. */
 	memset(tui_row_pending, 0, tui_state.screen.rows);
 	return 0;
 }
 
+/**
+ * @brief Require initialized state, try semantic RENDER until ENOTSUP then permanently select
+ * ANSI. If RENDER had worked, schedule full repaint before fallback. Return backend error with
+ * its actual partial effects; explicit flush operates inside transactions too.
+ * Implementation walkthrough:
+ * 1. Require live model and honor permanent ANSI selection.
+ * 2. Try semantic render, retaining any successful request commits.
+ * 3. Switch to ANSI and schedule full repaint if semantic backend had worked.
+ */
 int tui_flush(void)
 {
 	int result;
 
+	/* Phase 1: Require live model and honor permanent ANSI selection. */
 	if (tui_state.initialized == 0u) {
 		return -KOS_EINVAL;
 	}
 	if (tui_state.render_support == 2u) {
 		return tui_flush_ansi();
 	}
+	/* Phase 2: Try semantic render, retaining any successful request commits. */
 	result = tui_flush_render();
+	/* Phase 3: Switch to ANSI and schedule full repaint if semantic backend had worked. */
 	if (result == -KOS_ENOTSUP) {
 		/* RENDER is gone: switch for good.  When it answered
 		 * before, the ANSI backend has not seen this screen, so
@@ -493,6 +594,11 @@ int tui_flush(void)
 	return result;
 }
 
+/**
+ * @brief Increment initialized transaction nesting up to eight, silently saturating; before init
+ * do nothing. Caller must keep unmatched begins within the bound to retain nesting
+ * correspondence.
+ */
 void tui_begin(void)
 {
 	if (tui_state.initialized == 0u) {
@@ -503,6 +609,10 @@ void tui_begin(void)
 	}
 }
 
+/**
+ * @brief Reject uninitialized/unmatched end with EINVAL. Decrement depth before flushing at
+ * zero; a flush failure does not restore transaction depth or undo output/model changes.
+ */
 int tui_end(void)
 {
 	if (tui_state.initialized == 0u) {

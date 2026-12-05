@@ -1,0 +1,212 @@
+{
+  "purpose": "Temporary byte-exact owner-review originals; not current documentation or alternate authority. Delete only after owner review. Historical validation remains in place.",
+  "rows": [
+    {
+      "original_path": "docs/CSM-Language.md",
+      "original_sha256": "a6a3ef6d77fc7d2eb3e1194df464a6cbe80b316a35d2a4a1e70f75214773dcbe",
+      "review_copy": "docs/archive/architecture-review/CSM-Language.md",
+      "replacement_path": "docs/CSM-Language.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/CSM-Language.md"
+    },
+    {
+      "original_path": "docs/LESSONS-LEARNED.md",
+      "original_sha256": "8d5820e88ac1ffe92943f7a772b18fae4cf8b364fc95c9c14ac0a932f10402ad",
+      "review_copy": "docs/archive/architecture-review/LESSONS-LEARNED.md",
+      "replacement_path": "docs/architecture.md",
+      "review_owner": "repository owner",
+      "disposition": "consolidated/redirected to current authoritative home; practical topics assigned in205 handoff",
+      "stable_public_path": "docs/LESSONS-LEARNED.md"
+    },
+    {
+      "original_path": "docs/ZTR-Format.md",
+      "original_sha256": "ff56bf4d451decf3471e49bdb501f190de7875236ab49f9f245a8eee1a8a5f3f",
+      "review_copy": "docs/archive/architecture-review/ZTR-Format.md",
+      "replacement_path": "docs/ZTR-Format.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/ZTR-Format.md"
+    },
+    {
+      "original_path": "docs/abi.md",
+      "original_sha256": "195af52d5074c120a035f968ad981a60ea11929ecb548ad75d40a874f6044af7",
+      "review_copy": "docs/archive/architecture-review/abi.md",
+      "replacement_path": "docs/abi.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/abi.md"
+    },
+    {
+      "original_path": "docs/alteration-guide-outline.md",
+      "original_sha256": "a0c274c43abf6ca4e6ec138a4ff6c007f11dc87d287c2666044a127584615b49",
+      "review_copy": "docs/archive/architecture-review/alteration-guide-outline.md",
+      "replacement_path": "docs/architecture.md",
+      "review_owner": "repository owner",
+      "disposition": "consolidated/redirected to current authoritative home; practical topics assigned in205 handoff",
+      "stable_public_path": "docs/alteration-guide-outline.md"
+    },
+    {
+      "original_path": "docs/architecture.md",
+      "original_sha256": "7d2b94970be0997395a6cc07f352a12e462fce986153acf578a63ea7a1c3ae07",
+      "review_copy": "docs/archive/architecture-review/architecture.md",
+      "replacement_path": "docs/architecture.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/architecture.md"
+    },
+    {
+      "original_path": "docs/boot.md",
+      "original_sha256": "5e35cdd3b632162a39fc8a55ec2ee305aa9bf53704f26b29158739dfd70351bf",
+      "review_copy": "docs/archive/architecture-review/boot.md",
+      "replacement_path": "docs/boot.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/boot.md"
+    },
+    {
+      "original_path": "docs/devices.md",
+      "original_sha256": "bd108fbc994ef9eb3099e8335a44b53dbf5a87743f8c3f722e432c816ea0f285",
+      "review_copy": "docs/archive/architecture-review/devices.md",
+      "replacement_path": "docs/devices.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/devices.md"
+    },
+    {
+      "original_path": "docs/exe-format.md",
+      "original_sha256": "32cdb7fa36043ae0780f272d0ef53e5c3bcb68bb6c4191903c0505b5ac641bb4",
+      "review_copy": "docs/archive/architecture-review/exe-format.md",
+      "replacement_path": "docs/exe-format.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/exe-format.md"
+    },
+    {
+      "original_path": "docs/filesystem.md",
+      "original_sha256": "1f11a315702a32f547c31cc20e5114c3020dd3808f128fa02e4e96b2f630ae1a",
+      "review_copy": "docs/archive/architecture-review/filesystem.md",
+      "replacement_path": "docs/filesystem.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/filesystem.md"
+    },
+    {
+      "original_path": "docs/gfx-sdk.md",
+      "original_sha256": "8acb5cb0c5ff3f0b93510b85ce7c53cb8dbc4780f13dc6281ea4113e5796397e",
+      "review_copy": "docs/archive/architecture-review/gfx-sdk.md",
+      "replacement_path": "docs/gfx-sdk.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/gfx-sdk.md"
+    },
+    {
+      "original_path": "docs/konaos-tui-sdk-architecture.md",
+      "original_sha256": "c23a45c3e8e620eb5fff2ddaae80e625565c640ce3a6f0bcb1c1aa27a98cf509",
+      "review_copy": "docs/archive/architecture-review/konaos-tui-sdk-architecture.md",
+      "replacement_path": "docs/tui.md",
+      "review_owner": "repository owner",
+      "disposition": "consolidated/redirected to current authoritative home; practical topics assigned in205 handoff",
+      "stable_public_path": "docs/konaos-tui-sdk-architecture.md"
+    },
+    {
+      "original_path": "docs/kres-sdk-design.md",
+      "original_sha256": "e4b942033222166d912e753e3476179caf68a6cd9e92069662ba7f6500a7db8b",
+      "review_copy": "docs/archive/architecture-review/kres-sdk-design.md",
+      "replacement_path": "docs/kres-sdk-design.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/kres-sdk-design.md"
+    },
+    {
+      "original_path": "docs/memory.md",
+      "original_sha256": "12f0abe39fddae3e83da7f48382049cb299f57738afb56e3961cc252e9e58d78",
+      "review_copy": "docs/archive/architecture-review/memory.md",
+      "replacement_path": "docs/memory.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/memory.md"
+    },
+    {
+      "original_path": "docs/module-format.md",
+      "original_sha256": "e1e0bbe39837e9a924de001c1c5a2663f41d8ee22258eda47498f82b396966e5",
+      "review_copy": "docs/archive/architecture-review/module-format.md",
+      "replacement_path": "docs/module-format.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/module-format.md"
+    },
+    {
+      "original_path": "docs/monitor.md",
+      "original_sha256": "47619e06d0b5160ddfb434f1afa36443ae37675ed2b2065d03dd37099b61aac7",
+      "review_copy": "docs/archive/architecture-review/monitor.md",
+      "replacement_path": "docs/monitor.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/monitor.md"
+    },
+    {
+      "original_path": "docs/personalities.md",
+      "original_sha256": "9abeca664e8fcff313a6a6ce79372de59cd31d36a14186a540916c0b3306a700",
+      "review_copy": "docs/archive/architecture-review/personalities.md",
+      "replacement_path": "docs/personalities.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/personalities.md"
+    },
+    {
+      "original_path": "docs/romfs-format.md",
+      "original_sha256": "485a098dde3eb99c32a24c28799084602198c21ffa723c6eff246dba2e5c2567",
+      "review_copy": "docs/archive/architecture-review/romfs-format.md",
+      "replacement_path": "docs/romfs-format.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/romfs-format.md"
+    },
+    {
+      "original_path": "docs/sdk.md",
+      "original_sha256": "fcacb558365671f7a0971a8e26edcbf90fb9e692c8118a96e71ae6894041cb66",
+      "review_copy": "docs/archive/architecture-review/sdk.md",
+      "replacement_path": "docs/sdk.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/sdk.md"
+    },
+    {
+      "original_path": "docs/snd-sdk.md",
+      "original_sha256": "1bfde1bd8fb7d50cbb7e0737f2a2c2d00212a1b33196768195204e5863515e81",
+      "review_copy": "docs/archive/architecture-review/snd-sdk.md",
+      "replacement_path": "docs/snd-sdk.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/snd-sdk.md"
+    },
+    {
+      "original_path": "docs/sntrack-ui.md",
+      "original_sha256": "5a69fe864408772fe92d0bb48f375d3cec12edc50b85fccc349975088379e891",
+      "review_copy": "docs/archive/architecture-review/sntrack-ui.md",
+      "replacement_path": "docs/sntrack-ui.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/sntrack-ui.md"
+    },
+    {
+      "original_path": "docs/tui.md",
+      "original_sha256": "75e8565e04d6a4ebb5920a37915693f25aed3d2efec48f13341ed441926d5444",
+      "review_copy": "docs/archive/architecture-review/tui.md",
+      "replacement_path": "docs/tui.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/tui.md"
+    },
+    {
+      "original_path": "docs/vfs.md",
+      "original_sha256": "4c1a6f8c391c4ddf8928d24bf451c450953b67d7df75d94d28c2e91627492884",
+      "review_copy": "docs/archive/architecture-review/vfs.md",
+      "replacement_path": "docs/vfs.md",
+      "review_owner": "repository owner",
+      "disposition": "source-led12-section reference; useful concepts/format details retained, procedural material explicitly handed off",
+      "stable_public_path": "docs/vfs.md"
+    }
+  ]
+}

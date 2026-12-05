@@ -21,13 +21,70 @@
 
 	.area _CODE
 
+; ----------------------------------------------------------------------
+; Routine: ___sdcc_call_iy
+;
+; Purpose:
+;   Tail-jump to SDCC borrowed function.
+; Entry:
+;   IY executable in current mapping, ordinary CALL return and callback
+;   arguments arranged.
+; Exit:
+;   Callee returns directly to original caller with its result convention.
+; Clobbers:
+;   Callee contract; local JP changes no registers/flags.
+; Stack:
+;   No extra frame or stack switch; callee owns ABI argument cleanup.
+; Mapping:
+;   No local DAT change; caller owns target/argument lifetime.
+; Interrupts:
+;   No local DI/EI; callee contract applies.
+; ----------------------------------------------------------------------
 ___sdcc_call_iy::
 	jp	(iy)
 
+; ----------------------------------------------------------------------
+; Routine: ___sdcc_call_hl
+;
+; Purpose:
+;   Tail-jump to SDCC borrowed function.
+; Entry:
+;   HL executable in current mapping, ordinary CALL return and callback
+;   arguments arranged.
+; Exit:
+;   Callee returns directly to original caller with its result convention.
+; Clobbers:
+;   Callee contract; local JP changes no registers/flags.
+; Stack:
+;   No extra frame or stack switch; callee owns ABI argument cleanup.
+; Mapping:
+;   No local DAT change; caller owns target/argument lifetime.
+; Interrupts:
+;   No local DI/EI; callee contract applies.
+; ----------------------------------------------------------------------
 ___sdcc_call_hl::
 	jp	(hl)
 
-; Canonical sdcc z80 crtenter.s frame-entry helper (see kernel copy).
+; ----------------------------------------------------------------------
+; Routine: ___sdcc_enter_ix
+;
+; Purpose:
+;   Enter SDCC frame.
+; Entry:
+;   CALL return on stack, caller IX to preserve in new frame.
+; Exit:
+;   HL helper return; old IX saved on stack, IX=SP; jump to body
+;   continuation.
+; Clobbers:
+;   HL/IX/flags; all other main/alternate registers unchanged locally.
+; Stack:
+;   Pop helper return, push caller IX; body/epilogue owns saved IX and
+;   locals, no stack switch.
+; Mapping:
+;   No local DAT change; code and current stack remain visible.
+; Interrupts:
+;   No local DI/EI.
+; ----------------------------------------------------------------------
 ___sdcc_enter_ix::
 	pop	hl
 	push	ix
@@ -35,14 +92,40 @@ ___sdcc_enter_ix::
 	add	ix, sp
 	jp	(hl)
 
-; ---------------------------------------------------------------------------
-; void kos_block_copy(void *dst, const void *src, uint16_t count);
+; ----------------------------------------------------------------------
+; Routine: _kos_block_copy
 ;
-; The drivers' block copy: an unrolled LDI run, 16.6 T-states a byte (LDIR
-; costs 21, and a C byte loop compiles to several hundred).  sdcccall(1): HL = dst, DE = src,
-; count on the stack, which the callee removes.  A count of 0 copies
-; nothing.  Clobbers AF, BC, DE, HL (IX and IY are untouched).
-; ---------------------------------------------------------------------------
+; Purpose:
+;   Forward-copy borrowed memory using unrolled LDI.
+; Entry:
+;   HL dst,DE src, stack count; caller validates visible extents and
+;   overlap semantics.
+; Exit:
+;   count 0 no bytes; stack count consumed, IX/IY retained, no error
+;   status.
+; Clobbers:
+;   AF/BC/DE/HL and callback caller-saved registers may change; no
+;   additional register preservation is promised beyond explicit saves.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller supplies foreground serialization. Called
+;   callbacks/port primitives follow their stated entry-IFF policy.
+;
+;
+; Algorithm details:
+;   void kos_block_copy(void *dst, const void *src, uint16_t count);
+;
+;   The drivers' block copy: an unrolled LDI run, 16.6 T-states a byte (LDIR
+;   costs 21, and a C byte loop compiles to several hundred).  sdcccall(1): HL
+;   = dst, DE = src,
+;   count on the stack, which the callee removes.  A count of 0 copies
+;   nothing.  Clobbers AF, BC, DE, HL (IX and IY are untouched).
+;
+; ----------------------------------------------------------------------
 _kos_block_copy::
 	push	hl			; dst
 	ld	hl,#4

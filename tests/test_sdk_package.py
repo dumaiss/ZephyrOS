@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone SDK package tests.
 
-`make sdk` assembles build/kos-sdk-<version>/ (and a tarball of it) from
+`make sdk` assembles build-mk2/sys/kos-sdk-<version>-mk2/ (and a tarball of it) from
 the SDK sources, the public ABI headers and the built library.  These
 tests unpack the tarball outside the repository and pin the package:
 
@@ -18,8 +18,7 @@ tests unpack the tarball outside the repository and pin the package:
   reports `invalid argument`, the refusal SYS_EXEC maps for a malformed
   container) while the unchanged copy runs.
 
-Skipped when the packed programs or the production image have not been
-built.
+The SDK archive, packed programs and native production image are required.
 """
 
 import ast
@@ -45,14 +44,14 @@ import exepack  # noqa: E402
 import pack_image  # noqa: E402
 import romfspack  # noqa: E402
 import sdkpack  # noqa: E402
-from replay import ConsoleReplay  # noqa: E402
+from replay import Mk2ConsoleReplay, splice_store  # noqa: E402
 from z80sim import read_symbols  # noqa: E402
 
-BUILD = os.path.join(ROOT, "build")
+BUILD = os.path.join(ROOT, "build-mk2", "sys")
 CONFIG = os.path.join(ROOT, "config", "sdk.mk")
 ABI_HEADER = os.path.join(ROOT, "formats", "include", "exe.h")
-IMAGE = os.path.join(BUILD, "konaos.bin")
-IMAGE_MAP = os.path.join(BUILD, "konaos.map")
+IMAGE = os.path.join(ROOT, "build-mk2", "konaos-mk2.bin")
+IMAGE_MAP = os.path.join(ROOT, "build-mk2", "konaos-mk2.map")
 STORE_JSON = os.path.join(BUILD, "store.json")
 MODULES = os.path.join(BUILD, "modules")
 
@@ -130,10 +129,12 @@ SDK_FILES = {
     "tools/exeplace.py",
     "tools/ihx.py",
     "tools/kimg.py",
+    "tools/kimglz.py",
     "tools/pcmconv.py",
     "tools/exerun.py",
     "tools/kres",
     "mk/kos.mk",
+    "mk/board.mk",
     "template/Makefile",
     "template/hello.c",
     "examples/Makefile",
@@ -230,37 +231,15 @@ def _run_make(cwd):
     return result.stdout
 
 
-def _splice_store(image, stream):
-    """Place a ROMFS stream into a packed image (pack_image's placement).
-
-    Logical byte L goes to offset L % window of recovery page first + L /
-    window; the C000h-FFFFh half of every recovery page (the ROM-access
-    stub mirror) and the boot pages stay untouched.
-    """
-    data = bytearray(image)
-    window = pack_image.ROMFS_WINDOW_SIZE
-    for page in range(pack_image.ROMFS_FIRST_PAGE,
-                      pack_image.ROMFS_FIRST_PAGE + pack_image.ROMFS_PAGE_COUNT):
-        base = page * pack_image.PAGE_SIZE
-        data[base:base + window] = bytes([pack_image.FILL]) * window
-    logical = 0
-    while logical < len(stream):
-        page = pack_image.ROMFS_FIRST_PAGE + logical // window
-        offset = logical % window
-        chunk = min(window - offset, len(stream) - logical)
-        base = page * pack_image.PAGE_SIZE + offset
-        data[base:base + chunk] = stream[logical:logical + chunk]
-        logical += chunk
-    return bytes(data)
 
 
-class _PatchedReplay(ConsoleReplay):
+class _PatchedReplay(Mk2ConsoleReplay):
     """The production image with a test store in its recovery pages."""
 
     def __init__(self, image):
         self.root = ROOT
-        self.subdir = "build"
-        self.image_name = "konaos.bin"
+        self.subdir = "build-mk2"
+        self.image_name = "konaos-mk2.bin"
         self.image = image
         self.syms = read_symbols(IMAGE_MAP)
 
@@ -307,9 +286,9 @@ class TestSdkPackage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.version = _sdk_version()
-        cls.tarball = os.path.join(BUILD, "kos-sdk-%s.tar.gz" % cls.version)
+        cls.tarball = os.path.join(BUILD, "kos-sdk-%s-mk2.tar.gz" % cls.version)
         result = subprocess.run(
-            ["make", "--no-print-directory", "sdk"], cwd=ROOT,
+            ["make", "--no-print-directory", "KOS_JOBS=1", "BOARD=mk2", "sdk"], cwd=ROOT,
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                  "HOME": os.environ.get("HOME", "/tmp")},
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -322,7 +301,7 @@ class TestSdkPackage(unittest.TestCase):
             cls.members = {member.name for member in cls.entries
                            if member.isfile()}
             archive.extractall(cls.tmp)
-        cls.tree = os.path.join(cls.tmp, "kos-sdk-%s" % cls.version)
+        cls.tree = os.path.join(cls.tmp, "kos-sdk-%s-mk2" % cls.version)
         if not os.path.isdir(cls.tree):
             raise AssertionError("%s carries no kos-sdk-%s tree"
                                  % (cls.tarball, cls.version))
@@ -375,9 +354,10 @@ class TestSdkPackage(unittest.TestCase):
                     if not os.path.isfile(exe):
                         raise AssertionError("%s was not packed" % exe)
                     fields, _geo = exepack.validate_image(
-                        Path(exe).read_bytes())
-                    if fields["format_version"] != 2:
-                        raise AssertionError("%s is not a EXE v2" % exe)
+                        Path(exe).read_bytes(), board="mk2")
+                    if fields["format_version"] != exepack.MK2_FORMAT_VERSION:
+                        raise AssertionError("%s is not the current EXE "
+                                             "format" % exe)
                     outputs[name] = exe
         except Exception as exc:
             cls.build_error = exc
@@ -388,7 +368,7 @@ class TestSdkPackage(unittest.TestCase):
     def _require_image(self):
         for path in (IMAGE, IMAGE_MAP):
             if not os.path.isfile(path):
-                self.skipTest("%s is missing; run make" % path)
+                self.fail("%s is missing; run make" % path)
 
     def _pack_test_store(self, extra):
         """The production store plus the out-of-tree programs, packed to
@@ -407,8 +387,8 @@ class TestSdkPackage(unittest.TestCase):
         return stream
 
     def _boot(self, stream):
-        replay = _PatchedReplay(_splice_store(Path(IMAGE).read_bytes(),
-                                              stream))
+        replay = _PatchedReplay(splice_store(Path(IMAGE).read_bytes(),
+                                             stream, board="mk2"))
         z = replay.make_cpu()
         replay.boot_to_shell(z)
         return replay, z
@@ -416,10 +396,13 @@ class TestSdkPackage(unittest.TestCase):
     # -- the pinned layout -------------------------------------------------
 
     def test_the_tarball_holds_the_pinned_layout(self):
-        expected = {"kos-sdk-%s/%s" % (self.version, dest)
+        expected = {"kos-sdk-%s-mk2/%s" % (self.version, dest)
                     for dest in SDK_FILES}
         self.assertEqual(self.members, expected)
         self.assertEqual(_tree_files(self.tree), SDK_FILES)
+        # The Zephyr-80 SDK: mk/kos.mk builds and packs for its board.
+        self.assertIn("KOS_BOARD := mk2\n",
+                      _read(os.path.join(self.tree, "mk", "board.mk")))
 
     def test_the_shipped_library_carries_no_build_dates(self):
         """lib/libkos.lib and lib/libtui.lib are packed with `sdar -rcD`:
@@ -444,8 +427,8 @@ class TestSdkPackage(unittest.TestCase):
             self.assertEqual(entry.mtime, 0, entry.name)
             self.assertEqual((entry.uid, entry.gid), (0, 0), entry.name)
         repack = os.path.join(self.tmp, "repack")
-        tree = os.path.join(repack, "kos-sdk-%s" % self.version)
-        again = os.path.join(repack, "kos-sdk-%s.tar.gz" % self.version)
+        tree = os.path.join(repack, "kos-sdk-%s-mk2" % self.version)
+        again = os.path.join(repack, "kos-sdk-%s-mk2.tar.gz" % self.version)
         sdkpack.build_tree(
             ROOT, tree, self.version,
             os.path.join(self.tree, "lib", "libkos.lib"),
@@ -456,7 +439,7 @@ class TestSdkPackage(unittest.TestCase):
             os.path.join(self.tree, "lib", "libkres.lib"),
             os.path.join(self.tree, "lib", "libsnd.lib"),
             os.path.join(self.tree, "lib", "crt0.rel"),
-            os.path.join(self.tree, "tools", "kres"))
+            os.path.join(self.tree, "tools", "kres"), board="mk2")
         sdkpack.pack_tar(tree, again)
         # Same tree, same bytes: neither the member order nor the gzip
         # header carries anything of the build that produced them.
@@ -512,7 +495,7 @@ class TestSdkPackage(unittest.TestCase):
         the archive: it packs, verifies and lists a container from the
         unpacked SDK."""
         modes = {entry.name: entry.mode for entry in self.entries}
-        self.assertEqual(modes["kos-sdk-%s/tools/kres" % self.version],
+        self.assertEqual(modes["kos-sdk-%s-mk2/tools/kres" % self.version],
                          0o755)
         tool = os.path.join(self.tree, "tools", "kres")
         self.assertTrue(os.access(tool, os.X_OK))
@@ -533,6 +516,10 @@ class TestSdkPackage(unittest.TestCase):
 
     def test_version_matches_the_config_and_the_abi_header(self):
         abi = sdkpack.abi_version(_read(ABI_HEADER))
+        self.assertEqual(abi, 2)
+        fields, _geometry = exepack.validate_image(
+            (Path(BUILD) / "user/exetest.exe").read_bytes())
+        self.assertEqual(abi, fields["abi_version"])
         self.assertEqual(_read(os.path.join(self.tree, "VERSION")),
                          "%s abi %d\n" % (self.version, abi))
 
@@ -649,8 +636,8 @@ class TestSdkPackage(unittest.TestCase):
         hello = self._build()["hello"]
         data = bytearray(Path(hello).read_bytes())
         self.assertEqual(data[0:4], b"KEX2")
-        self.assertNotEqual(data[5], 0x02)
-        data[5] = 0x02
+        self.assertNotEqual(data[5], 0xFF)
+        data[5] = 0xFF
         path = os.path.join(self.tmp, BAD_ABI_NAME)
         Path(path).write_bytes(bytes(data))
         stream = self._pack_test_store([("hello.exe", hello),

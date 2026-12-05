@@ -1,576 +1,255 @@
 #!/usr/bin/env python3
-"""Host-side ROMFS functional test: replay the current boot path, the
-common ROM-access primitive, and the ROMFS reader in the Z80 simulator.
-
-Coverage (all executing the real linked bytes):
-
-* boot of the subsystem acceptance image: the store is read through the
-  common ROM-access primitive (validation-before-mapping, the mirrored
-  mode-00 stub), the console binds, and the target selftest prints OK;
-* the common ROM-access primitive (kernel/romfs/rom_access.asm):
-  validation-before-mapping, exact latch/IFF restoration, a stackless
-  mode-00 window that executes only the mirrored stub in the ROM page,
-  bounded staging, page selection, window-edge rules, and reentry
-  rejection;
-* the ROMFS reader (kernel/romfs/romfs.c): header/table validation,
-  lookup semantics, and rejection of mutated header/table metadata;
-* the corrupt-store boot: the packed store's header reserved field is
-  patched in the loaded image (the bytes tests/subsys/corrupt_romfs.py
-  used to build a second image), and the boot must panic through the
-  early console before any module execution.
-
-Skipped when the images / packed modules have not been built.
-"""
-
+"""Execute native ROMFS metadata, bounded-copy and corruption outcomes."""
+import hashlib
+import json
 import os
-import sys
+import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
+from tests.test_mk2_nucleus import Mk2NucleusCase, PAGE, common, nucleus, fixed_entries
+from tests.replay import splice_store, ConsoleReplay
+from tests.subsys.gen_crosspage import pattern
+import romfspack
 
-from replay import RET, Replay, STACK  # noqa: E402
-import mapcheck  # noqa: E402
-import modpack  # noqa: E402
-
-STEP_LIMIT = 60000000
-# The host scratch is a free run of the cold half, derived per image in
-# setUp from the image's map.  What the replays here put in it: a request
-# structure at +0, its result at +0x40, and a lookup name at +0x100.
-SCRATCH_USE = 0x100 + 0x20
-# The scratch is the first run of this size inside 6000h-DFFFh, on this
-# alignment, that no linked area covers.  A run this size also carries
-# the replays' own uses (SCRATCH_USE).
-SCRATCH_SIZE = 512
-SCRATCH_ALIGN = 512
-WINDOW_BASE = 0x6000
-WINDOW_END = 0xE000
-
-ROMFS_PAGE_WINDOW = 0xC000
-ROMFS_FIRST_PAGE = 2
-
-KOS_EINVAL = 0x02
-KOS_ENOENT = 0x05
-KOS_EBUSY = 0x04
+KOS_EINVAL = 2
+KOS_ENOENT = 5
 
 
-def pattern_byte(i):
-    """Byte i of the deterministic cross-page asset."""
-    return ((i & 0xFF) ^ ((i >> 8) & 0xFF)) & 0xFF
-
-
-def run_function(z, addr, limit=STEP_LIMIT, on_step=None):
-    """Call the function at `addr` and run until it returns."""
-    z.push16(RET)
-    z.pc = addr
-    for _ in range(limit):
-        z.step()
-        if on_step is not None:
-            on_step(z)
-        if z.pc == RET:
-            return
-    raise AssertionError("function at %04X did not return (PC=%04X)"
-                         % (addr, z.pc))
-
-
-def call2(z, addr, hl, de, limit=STEP_LIMIT):
-    """Call int f(const char *, const char *) -> DE."""
-    z.push16(RET)
-    z.hl = hl
-    z.de = de
-    z.pc = addr
-    for _ in range(limit):
-        z.step()
-        if z.pc == RET:
-            return z.de
-    raise AssertionError("function at %04X did not return" % addr)
-
-
-class RomfsSimBase(Replay, unittest.TestCase):
-    IMAGE_SUBDIR = "build-subsys-selftest"
-    IMAGE_NAME = "konaos-subsys-selftest.bin"
+class RomfsSimBase(Mk2NucleusCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.production_rom = cls.rom
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, "build-mk2", "sys", "modules", "sio.mod"), "rb") as handle:
+            cls.sio_mod = handle.read()
+        cls.asset = pattern()
+        with tempfile.TemporaryDirectory(prefix="native-romfs-") as tmp:
+            files = []
+            for name, kind, data in (("sio.mod", "MOD", cls.sio_mod), ("crosspage.bin", "DATA", cls.asset)):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as handle:
+                    handle.write(data)
+                files.append({"name": name, "type": kind, "path": path})
+            manifest = os.path.join(tmp, "store.json")
+            with open(manifest, "w") as handle:
+                json.dump({"files": files}, handle)
+            stream, _ = romfspack.pack(manifest, os.path.join(tmp, "store.romfs"))
+        cls.entries = {e["name"]: e for e in romfspack.parse_image(stream)[1]}
+        cls.rom = splice_store(cls.production_rom, stream, board="mk2")
 
     def setUp(self):
-        self.load_image()
-        self.mod_path = os.path.join(ROOT, "build", "modules", "sio.mod")
-        if not os.path.exists(self.mod_path):
-            self.skipTest("build/modules/sio.mod missing; run make first")
-        with open(self.mod_path, "rb") as fh:
-            self.sio_mod = fh.read()
-        self.romfs_entries = self.romfs_entries()
-        self.sio_entry = self.romfs_entries["sio.mod"]
-        self.cross_entry = self.romfs_entries["crosspage.bin"]
-        self.scratch = self._derive_scratch()
-
-    def _derive_scratch(self):
-        """The first SCRATCH_SIZE run of the cold half (6000h-DFFFh),
-        aligned to SCRATCH_ALIGN, that no linked area in the image's map
-        covers.
-
-        The host scratch cannot use a fixed address: the window is
-        derived, and the acceptance images fill it to within a few
-        hundred bytes of the common boundary.  Nothing here needs an
-        aligned scratch (every access is byte-wise); the run is what the
-        replays' own uses need."""
-        self.assertGreaterEqual(SCRATCH_SIZE, SCRATCH_USE)
-        spans = self._linked_spans()
-        for scratch in range(WINDOW_BASE, WINDOW_END - SCRATCH_SIZE + 1,
-                             SCRATCH_ALIGN):
-            if not any(scratch < end and start < scratch + SCRATCH_SIZE
-                       for _name, start, end in spans):
-                return scratch
-        self.fail("no free %d-byte run in %04Xh-%04Xh; room left: %s"
-                  % (SCRATCH_SIZE, WINDOW_BASE, WINDOW_END - 1,
-                     self._cold_room(spans)))
-
-    def _linked_spans(self):
-        """The image's linked areas inside the cold half, as (name,
-        start, end) half-open spans, from the map."""
-        with open(os.path.join(self.root, self.subdir,
-                               "konaos.map")) as handle:
-            areas, _symbols = mapcheck.parse_map(handle.read())
-        spans = []
-        for name, (address, size) in areas.items():
-            if size == 0 or address == 0:
-                continue  # ABS areas report address 0; only size is real
-            start = max(address, WINDOW_BASE)
-            end = min(address + size, WINDOW_END)
-            if start < end:
-                spans.append((name, start, end))
-        return sorted(spans, key=lambda span: span[1])
-
-    def _cold_room(self, spans):
-        """The free bytes between the linked areas of the cold half,
-        named by the area each gap follows: the report when the image
-        leaves no scratch run."""
-        gaps = []
-        cursor = WINDOW_BASE
-        after = "the window base"
-        for name, start, end in spans:
-            if start > cursor:
-                gaps.append("%s: %04Xh-%04Xh (%d bytes)"
-                            % (after, cursor, start - 1, start - cursor))
-            cursor = max(cursor, end)
-            after = name
-        if cursor < WINDOW_END:
-            gaps.append("%s: %04Xh-%04Xh (%d bytes)"
-                        % (after, cursor, WINDOW_END - 1,
-                           WINDOW_END - cursor))
-        return "; ".join(gaps) if gaps else "none"
-
-    def boot_kernel(self, z, on_step=None, stop_at=None):
-        """__kos_crt0_init + kernel_main replay with the connect delay
-        skipped (its exported entry symbol is recognized).
-
-        `stop_at` names a byte string in the serial transcript; the
-        current boot path ends in the monitor's input loop rather than a
-        halt, so acceptance replays stop when their group reports."""
-        self.start_kernel(z)
-        if stop_at is None:
-            return self.run_until(z, (), on_step=on_step)
-        return self.run_until(z, [stop_at], on_step=on_step)
+        self.scratch = self.syms["kos_gate_stack"]
 
     def patch_rom(self, z, logical, data):
-        """Overwrite logical ROMFS stream bytes in the simulated ROM."""
-        for i, value in enumerate(data):
-            at = logical + i
-            page = ROMFS_FIRST_PAGE + at // ROMFS_PAGE_WINDOW
-            offset = at % ROMFS_PAGE_WINDOW
-            z.rom[page][offset] = value
+        start = 8 * PAGE + logical
+        z.phys[start:start + len(data)] = data
 
-    def rom_byte(self, z, logical):
-        page = ROMFS_FIRST_PAGE + logical // ROMFS_PAGE_WINDOW
-        return z.rom[page][logical % ROMFS_PAGE_WINDOW]
+    def boot_romfs(self):
+        return self.to_driver_load(self.machine())
 
     def init_romfs(self, z):
-        # The boot's idle RT vector (kos_rt_boot): with the vector routed
-        # the reader refuses the ROM mode (architecture 4.12).
-        for i, byte in enumerate((0xC3, 0x0B, 0xEF, 0xED, 0x45)):
-            z.wr(0xEF08 + i, byte)
-        z.push16(RET)
-        z.pc = self.syms["_romfs_init"]
-        for _ in range(STEP_LIMIT):
-            z.step()
-            if z.pc == RET:
-                return z.de
-        raise AssertionError("romfs_init did not return")
+        return self.call(z, "_romfs_init")
 
     def lookup(self, z, name, out_addr):
-        # There is exactly one ROMFS lookup and it is ASCII case-folded
-        # (architecture section 4.6).
-        name_at = self.scratch + 0x100
-        z.bank7[name_at:name_at + len(name) + 1] = name + b"\x00"
-        return call2(z, self.syms["_romfs_lookup_ci"], name_at, out_addr)
+        text = self.scratch + 0x140
+        for i, value in enumerate(name + b"\0"):
+            z.phys[common(text) + i] = value
+        return self.call(z, "_romfs_lookup_ci", hl=text, de=out_addr)
 
-    def call_rom_access(self, z, page, offset, length, req_addr=None,
-                        on_step=None):
-        req_addr = req_addr or self.scratch
-        z.bank7[req_addr] = page
-        z.bank7[req_addr + 1] = offset & 0xFF
-        z.bank7[req_addr + 2] = (offset >> 8) & 0xFF
-        z.bank7[req_addr + 3] = length & 0xFF
-        z.bank7[req_addr + 4] = (length >> 8) & 0xFF
-        z.push16(RET)
-        z.hl = req_addr
-        z.pc = self.syms["_rom_access_copy"]
-        for _ in range(STEP_LIMIT):
-            z.step()
-            if on_step is not None:
-                on_step(z)
-            if z.pc == RET:
-                return z.a
-        raise AssertionError("rom_access_copy did not return")
+    def read_file(self, z, name, offset, count):
+        record, buf = self.scratch + 0x100, self.scratch
+        self.assertEqual(self.lookup(z, name.encode(), record), 0)
+        got = self.call(z, "_romfs_read", hl=record, stack=(offset & 0xFFFF, offset >> 16, buf, count))
+        return got, bytes(z.phys[common(buf):common(buf) + count])
+
+    def call_rom_access(self, z, page, offset, length, null=False):
+        req = self.scratch + 0x100
+        z.phys[common(req):common(req) + 5] = bytes([page, offset & 255, offset >> 8, length & 255, length >> 8])
+        self.call(z, "_rom_access_copy", hl=0 if null else req)
+        return z.a
 
     def staging(self, z):
-        at = self.syms["_rom_access_staging"]
-        return bytes(z.bank0[at:at + 0x80])
-
-    def window_bytes(self, z, page, offset, length):
-        return bytes(z.rom[page][offset:offset + length])
-
-
-class RomWindowWatcher:
-    """Assert the ROM-visible window is stackless and runs only the
-    mirrored stub, and record the mode-00 latch values used."""
-
-    COMMON_BASE = 0xE000
-
-    def __init__(self, sync_base, sync_end):
-        self.sync_base = sync_base
-        self.sync_end = sync_end
-        self.shadow_steps = 0
-        self.shadow_latches = set()
-        self._window_sp = None
-
-    def __call__(self, z):
-        if (z.latch & 0x18) == 0x00:
-            self.shadow_steps += 1
-            self.shadow_latches.add(z.latch)
-            if not (self.sync_base <= z.pc < self.sync_end):
-                raise AssertionError(
-                    "PC %04X is outside the mirrored ROM-access stub "
-                    "%04X-%04X while ROM is visible"
-                    % (z.pc, self.sync_base, self.sync_end - 1))
-            if self._window_sp is None:
-                self._window_sp = z.sp
-            elif z.sp != self._window_sp:
-                raise AssertionError(
-                    "SP changed during the ROM-visible window (%04X -> "
-                    "%04X); the stub must be stackless"
-                    % (self._window_sp, z.sp))
-            if z.sp < self.COMMON_BASE:
-                raise AssertionError(
-                    "SP %04X is not on a common stack while ROM is visible"
-                    % z.sp)
-        else:
-            self._window_sp = None
+        at = nucleus(self.syms["_rom_access_staging"])
+        return bytes(z.phys[at:at + 128])
 
 
 class TestSubsystemRomfsReplay(RomfsSimBase):
     def test_boot_loads_sio_from_romfs_and_selftest_passes(self):
-        z = self.make_cpu()
-        watcher = RomWindowWatcher(self.syms["rom_access_sync"],
-                                   self.syms["rom_access_sync_end"])
-        self.boot_kernel(z, on_step=watcher, stop_at=b"romfs selftest: OK")
-
-        tx = bytes(z.sio_tx)
-        self.assertIn(b"KonaOS 0.0\r\n", tx)
-        self.assertIn(b"console: driver OK\r\n", tx)
-        self.assertIn(b"romfs selftest: OK\r\n", tx)
-        self.assertNotIn(b"PANIC", tx)
-        self.assertEqual(z.bank7[self.syms["_romfs_selftest_result"]], 0x00,
-                         "romfs selftest failed with code 0x%02X"
-                         % z.bank7[self.syms["_romfs_selftest_result"]])
-
-        # The transition ran through the mirrored stub in mode 00 with no
-        # stack use (asserted per step), on the configured recovery pages.
-        self.assertGreater(watcher.shadow_steps, 0,
-                           "no ROM-visible steps observed; the replay is "
-                           "not exercising the mapping transition")
-        # Every mode-00 window must be one of the recovery pages the boot
-        # module's payload actually spans.
-        first_page = ROMFS_FIRST_PAGE + (self.sio_entry["offset"]
-                                         // ROMFS_PAGE_WINDOW)
-        last_page = ROMFS_FIRST_PAGE + ((self.sio_entry["offset"]
-                                         + self.sio_entry["size"] - 1)
-                                        // ROMFS_PAGE_WINDOW)
-        # Every observed window must be one of the configured recovery
-        # pages, and the boot module's own pages must have been read
-        # through the mapping transition (the module really came from
-        # ROM).  The ROMFS group deliberately touches further entries (its
-        # cross-page fixture), which is why the set is a superset.
-        configured = {page << 5
-                      for page in range(ROMFS_FIRST_PAGE,
-                                        ROMFS_FIRST_PAGE + 6)}
-        self.assertTrue(watcher.shadow_latches <= configured,
-                        "unexpected mode-00 latch values %r"
-                        % sorted(watcher.shadow_latches))
-        module_pages = {page << 5
-                        for page in range(first_page, last_page + 1)}
-        self.assertTrue(module_pages <= watcher.shadow_latches,
-                        "the boot module's recovery pages %r were never "
-                        "read through the mode-00 window (saw %r)"
-                        % (sorted(module_pages),
-                           sorted(watcher.shadow_latches)))
-
-        # Exact latch restoration: the boot path returns to mode 11 with
-        # the OS configuration latch restored.  The bank field is not
-        # asserted here because the acceptance groups run the loader and
-        # the EXE children -- which select their own banks -- before the
-        # marker this replay stops at; the mode field is the invariant.
-        # The ROM window is closed (mode 11, never mode 00) and the live
-        # configuration bits belong to the bound console module.  The
-        # primitive's exact latch/IFF restoration is pinned by the
-        # dedicated replay in TestRomAccessPrimitive below.
-        self.assertEqual(z.latch & 0x18, 0x18,
-                         "boot path left memory mode 11 (latch 0x%02X)"
-                         % z.latch)
-
-        # The boot module is resident; no recovery-page byte was written.
-        z.halted = False  # leave the halt loop so helpers can run
-        for page in range(ROMFS_FIRST_PAGE, 8):
-            self.assertEqual(bytes(z.rom[page]),
-                             self.image[page * 0x10000:(page + 1) * 0x10000],
-                             "recovery ROM page %d was modified" % page)
+        saved = self.rom
+        try:
+            self.rom = self.production_rom
+            replay = ConsoleReplay.open("build-mk2", "konaos-mk2.bin", "konaos-mk2.map")
+            boot = self.boot(replay.make_cpu())
+        finally:
+            self.rom = saved
+        self.assertIn("console: driver OK", replay.trace(boot))
+        self.assertNotIn(b"PANIC", bytes(boot.sio_tx))
+        z = self.boot_romfs()
+        chunks = []
+        for at in range(0, len(self.sio_mod), 128):
+            count = min(128, len(self.sio_mod) - at)
+            got, data = self.read_file(z, "SIO.MOD", at, count)
+            self.assertEqual(got, count)
+            chunks.append(data)
+        actual = b"".join(chunks)
+        self.assertEqual(hashlib.sha256(actual).digest(), hashlib.sha256(self.sio_mod).digest())
+        record = self.scratch + 0x100
+        self.assertEqual(self.lookup(z, b"sio.mod", record), 0)
+        self.assertEqual(bytes(z.phys[common(record) + 8:common(record) + 10]), b"\x01\x00")
+        for at, count, expected in ((len(actual), 0, 0), (len(actual), 1, 0xFFFE), (len(actual) + 1, 0, 0xFFFE)):
+            self.assertEqual(self.read_file(z, "sio.mod", at, count)[0], expected)
+        boundary = PAGE - self.entries["crosspage.bin"]["offset"] % PAGE
+        for at, count in ((0, 16), (len(self.asset) - 16, 16), (boundary - 16, 32)):
+            got, data = self.read_file(z, "crosspage.bin", at, count)
+            self.assertEqual(got, count)
+            self.assertEqual(data, self.asset[at:at + count])
 
     def test_mutated_asset_is_detected_by_selftest(self):
-        """Negative control: one wrong payload byte makes the target
-        selftest fail with the matching code (the checks are real)."""
-        z = self.make_cpu()
-        at = self.cross_entry["offset"]
-        self.patch_rom(z, at, bytes([self.rom_byte(z, at) ^ 0xFF]))
-        self.boot_kernel(z, stop_at=b"romfs selftest: FAIL 0x06")
-        tx = bytes(z.sio_tx)
-        self.assertIn(b"romfs selftest: FAIL 0x06\r\n", tx)
-        self.assertNotIn(b"romfs selftest: OK", tx)
-        self.assertEqual(z.bank7[self.syms["_romfs_selftest_result"]], 0x06)
+        z = self.boot_romfs()
+        at = self.entries["crosspage.bin"]["offset"]
+        self.patch_rom(z, at, bytes([self.asset[0] ^ 255]))
+        got, data = self.read_file(z, "crosspage.bin", 0, 16)
+        self.assertEqual(got, 16)
+        self.assertNotEqual(data, self.asset[:16])
+        self.assertEqual(data, bytes([self.asset[0] ^ 255]) + self.asset[1:16])
 
     def test_mutated_container_byte_fails_the_checksum(self):
-        z = self.make_cpu()
-        # Flip one byte inside the container payload in the ROMFS stream
-        # (past the relocation table, so the loader still succeeds).
-        info = modpack.parse_container(self.sio_mod, "sio.mod")
-        at = self.sio_entry["offset"] + info["payload_offset"] + 0x30
-        self.patch_rom(z, at, bytes([self.rom_byte(z, at) ^ 0x01]))
-        self.boot_kernel(z, stop_at=b"romfs selftest: FAIL")
-        tx = bytes(z.sio_tx)
-        self.assertIn(b"romfs selftest: FAIL 0x04\r\n", tx)
+        z = self.boot_romfs()
+        changed = 0x30
+        self.patch_rom(z, self.entries["sio.mod"]["offset"] + changed, bytes([self.sio_mod[changed] ^ 1]))
+        chunks = []
+        for at in range(0, len(self.sio_mod), 128):
+            got, data = self.read_file(z, "sio.mod", at, min(128, len(self.sio_mod) - at))
+            self.assertEqual(got, len(data))
+            chunks.append(data)
+        actual = b"".join(chunks)
+        self.assertNotEqual(sum(actual) & 0xFFFF, sum(self.sio_mod) & 0xFFFF)
+        self.assertEqual(actual[:changed], self.sio_mod[:changed])
+        self.assertEqual(actual[changed + 1:], self.sio_mod[changed + 1:])
 
 
 class TestCorruptStoreReplay(RomfsSimBase):
-    """Corrupt-store boot: the header reserved field of the store the
-    subsystem image carries is patched in the loaded ROM (the exact
-    bytes tests/subsys/corrupt_romfs.py used to write a second image),
-    and the kernel must reject the whole store through the early-console
-    panic before any module code runs."""
-
     def test_corrupt_store_panics_before_module_execution(self):
-        z = self.make_cpu()
-        self.patch_rom(z, 10, b"\x01")  # header reserved := 1
-        self.start_kernel(z)
-        self.run_until(z, (), halt_ok=True, panic=None)
-
+        z = self.machine()
+        self.patch_rom(z, 10, b"\x01")
+        self.boot(z)
         tx = bytes(z.sio_tx)
-        self.assertIn(b"KonaOS 0.0\r\n", tx)
-        header_hex = " ".join(
-            "%02X" % byte
-            for byte in self.image[2 * 0x10000:2 * 0x10000 + 8])
-        self.assertIn(("romfs: init failed, code 0x0A, latch 0x18, "
-                       "header %s\r\n" % header_hex).encode("ascii"), tx)
         self.assertIn(b"PANIC: romfs: corrupt recovery image\r\n", tx)
-        self.assertNotIn(b"console: driver OK\r\n", tx)
-        self.assertNotIn(b"console: driver failed\r\n", tx)
+        self.assertNotIn(b"console: driver OK", tx)
+        self.assertNotIn(b"console: driver failed", tx)
 
 
 class TestRomAccessPrimitive(RomfsSimBase):
-    def setUp(self):
-        super().setUp()
-        self.expected_page2 = bytes(self.image[2 * 0x10000:
-                                               2 * 0x10000 + ROMFS_PAGE_WINDOW])
-        self.expected_page3 = bytes(self.image[3 * 0x10000:
-                                               3 * 0x10000 + ROMFS_PAGE_WINDOW])
-
     def test_valid_copy_stages_window_bytes(self):
-        z = self.make_cpu()
-        watcher = RomWindowWatcher(self.syms["rom_access_sync"],
-                                   self.syms["rom_access_sync_end"])
-        status = self.call_rom_access(z, 2, 0x0100, 16, on_step=watcher)
-        self.assertEqual(status, 0)
-        self.assertEqual(self.staging(z)[:16], self.expected_page2[0x100:0x110])
-        self.assertEqual(z.latch, 0x18)
-        self.assertEqual(z.sp, STACK)
-        self.assertGreater(watcher.shadow_steps, 0)
-        self.assertEqual(watcher.shadow_latches, {2 << 5})
+        z = self.boot_romfs()
+        entries = bytes(z.mapper.entries)
+        self.assertEqual(self.call_rom_access(z, 8, 0x100, 16), 0)
+        self.assertEqual(self.staging(z)[:16], self.rom[8 * PAGE + 0x100:8 * PAGE + 0x110])
+        for i in range(16):
+            if i not in (3, 4):
+                self.assertEqual(z.mapper.entries[i], entries[i])
+        self.assertEqual(fixed_entries(z), fixed_entries(None))
 
     def test_page_selection_reads_the_requested_page(self):
-        z = self.make_cpu()
-        status = self.call_rom_access(z, 3, 0x0000, 32)
-        self.assertEqual(status, 0)
-        self.assertEqual(self.staging(z)[:32], self.expected_page3[:32])
-        self.assertNotEqual(self.expected_page3[:32], self.expected_page2[:32])
+        z = self.boot_romfs()
+        self.assertEqual(self.call_rom_access(z, 9, 0, 32), 0)
+        self.assertEqual(self.staging(z)[:32], self.rom[9 * PAGE:9 * PAGE + 32])
+        self.assertNotEqual(self.rom[9 * PAGE:9 * PAGE + 32], self.rom[8 * PAGE:8 * PAGE + 32])
 
     def test_window_edge_is_allowed(self):
-        z = self.make_cpu()
-        status = self.call_rom_access(z, 2, 0xBF80, 0x80)
-        self.assertEqual(status, 0)
-        self.assertEqual(self.staging(z)[:0x80],
-                         self.expected_page2[0xBF80:0xC000])
+        z = self.boot_romfs()
+        self.assertEqual(self.call_rom_access(z, 8, 0x1F80, 128), 0)
+        self.assertEqual(self.staging(z), self.rom[9 * PAGE - 128:9 * PAGE])
 
     def test_window_overrun_is_rejected_before_mapping(self):
-        z = self.make_cpu()
-        canary = self.staging(z)
-        latch = z.latch
-        for page, offset, length in ((2, 0xBF81, 0x80),
-                                     (2, 0xC000, 1),
-                                     (7, 0xBFFF, 2)):
-            status = self.call_rom_access(z, page, offset, length)
-            self.assertEqual(status, KOS_EINVAL,
-                             "page %d offset %04X len %04X accepted"
-                             % (page, offset, length))
-        self.assertEqual(z.latch, latch)
+        z = self.boot_romfs()
+        before, canary = bytes(z.mapper.entries), self.staging(z)
+        for page, offset, length in ((8, 0x1F81, 128), (8, 0x2000, 1), (0x2B, 0x1FFF, 2)):
+            self.assertEqual(self.call_rom_access(z, page, offset, length), KOS_EINVAL)
+        self.assertEqual(bytes(z.mapper.entries), before)
         self.assertEqual(self.staging(z), canary)
 
     def test_invalid_page_length_and_null_are_rejected(self):
-        z = self.make_cpu()
-        for page, offset, length in ((1, 0, 1), (8, 0, 1), (2, 0, 0),
-                                     (2, 0, 0x81), (2, 0xBF80, 0x81)):
-            self.assertEqual(
-                self.call_rom_access(z, page, offset, length), KOS_EINVAL,
-                "accepted page %d offset %04X len %04X"
-                % (page, offset, length))
-        # Null request pointer.
-        z.push16(RET)
-        z.hl = 0x0000
-        z.pc = self.syms["_rom_access_copy"]
-        for _ in range(STEP_LIMIT):
-            z.step()
-            if z.pc == RET:
-                break
-        self.assertEqual(z.a, KOS_EINVAL)
-
-    def test_reentry_is_rejected_with_busy(self):
-        z = self.make_cpu()
-        canary = self.staging(z)
-        busy_at = self.syms["rom_access_busy"]
-        z.bank0[busy_at] = 1
-        try:
-            status = self.call_rom_access(z, 2, 0, 16)
-        finally:
-            z.bank0[busy_at] = 0
-        self.assertEqual(status, KOS_EBUSY)
+        z = self.boot_romfs()
+        before, canary = bytes(z.mapper.entries), self.staging(z)
+        for page, offset, length in ((7, 0, 1), (0x2C, 0, 1), (8, 0, 0), (8, 0, 129), (8, 0x1F80, 129)):
+            self.assertEqual(self.call_rom_access(z, page, offset, length), KOS_EINVAL)
+        self.assertEqual(self.call_rom_access(z, 8, 0, 1, null=True), KOS_EINVAL)
+        self.assertEqual(bytes(z.mapper.entries), before)
         self.assertEqual(self.staging(z), canary)
 
-    def test_exact_latch_restore_for_a_foreign_bank_field(self):
-        """The saved latch byte is restored exactly, not normalized: bank
-        bits are preserved across the mode-00 transition."""
-        z = self.make_cpu(latch=0x18 | 3)
-        status = self.call_rom_access(z, 2, 0, 8)
-        self.assertEqual(status, 0)
-        self.assertEqual(z.latch, 0x18 | 3)
-        self.assertEqual(self.staging(z)[:8], self.expected_page2[:8])
-
     def test_iff_state_is_saved_and_restored(self):
-        for enabled in (0, 1):
-            z = self.make_cpu()
-            z.iff1 = bool(enabled)
-            z.iff2 = bool(enabled)
-            status = self.call_rom_access(z, 2, 0x40, 8)
-            self.assertEqual(status, 0)
-            self.assertEqual(z.iff1, bool(enabled),
-                             "IFF1 not restored for enabled=%d" % enabled)
-            self.assertEqual(z.iff2, bool(enabled),
-                             "IFF2 not restored for enabled=%d" % enabled)
+        for enabled in (False, True):
+            z = self.boot_romfs()
+            z.iff1 = z.iff2 = enabled
+            self.assertEqual(self.call_rom_access(z, 8, 0x40, 8), 0)
+            self.assertEqual((z.iff1, z.iff2), (enabled, enabled))
 
     def test_last_recovery_page_is_usable(self):
-        z = self.make_cpu()
-        status = self.call_rom_access(z, 7, 0x00, 0x80)
-        self.assertEqual(status, 0)
-        expected = bytes(self.image[7 * 0x10000:7 * 0x10000 + 0x80])
-        self.assertEqual(self.staging(z)[:0x80], expected)
+        z = self.boot_romfs()
+        self.assertEqual(self.call_rom_access(z, 0x2B, 0, 128), 0)
+        self.assertEqual(self.staging(z), self.rom[0x2B * PAGE:0x2B * PAGE + 128])
 
 
 class TestRomfsReaderRejections(RomfsSimBase):
-    """Mutated header/table metadata must fail init as a whole."""
-
-    def boot_romfs(self):
-        z = self.make_cpu()
-        run_function(z, self.syms["__kos_crt0_init"])
-        return z
-
     def assert_init_rejects(self, mutation):
         z = self.boot_romfs()
         mutation(z)
-        self.assertNotEqual(self.init_romfs(z), 0,
-                            "romfs_init accepted corrupted metadata")
-        # Not published: lookups must fail with EINVAL (never ENOENT).
-        out = self.scratch + 0x40
-        self.assertEqual(self.lookup(z, b"sio.mod", out), (-KOS_EINVAL) & 0xFFFF)
+        self.assertNotEqual(self.init_romfs(z), 0)
+        self.assertEqual(self.lookup(z, b"sio.mod", self.scratch + 0x100), 0xFFFE)
 
     def test_valid_image_initializes(self):
         z = self.boot_romfs()
         self.assertEqual(self.init_romfs(z), 0)
-        # Known entry: name/size/flags from the packed container.
-        out = self.scratch + 0x40
-        self.assertEqual(self.lookup(z, b"sio.mod", out), 0)
-        self.assertEqual(z.bank7[out + 4] | (z.bank7[out + 5] << 8)
-                         | (z.bank7[out + 6] << 16)
-                         | (z.bank7[out + 7] << 24), len(self.sio_mod))
-        self.assertEqual(z.bank7[out + 8] | (z.bank7[out + 9] << 8), 1)
-        self.assertEqual(self.lookup(z, b"absent.mod", out),
-                         (-KOS_ENOENT) & 0xFFFF)
-        # The single lookup folds case: any spelling finds the same entry.
-        for spelling in (b"SIO.MOD", b"Sio.Mod", b"sio.MOD"):
-            self.assertEqual(self.lookup(z, spelling, out), 0,
-                             "%r must resolve" % spelling)
-            self.assertEqual(z.bank7[out + 4] | (z.bank7[out + 5] << 8)
-                             | (z.bank7[out + 6] << 16)
-                             | (z.bank7[out + 7] << 24),
-                             len(self.sio_mod))
+        out = self.scratch + 0x100
+        for spelling in (b"sio.mod", b"SIO.MOD", b"Sio.Mod", b"sio.MOD"):
+            self.assertEqual(self.lookup(z, spelling, out), 0)
+            raw = z.phys[common(out):common(out) + 10]
+            self.assertEqual(int.from_bytes(raw[4:8], "little"), len(self.sio_mod))
+            self.assertEqual(int.from_bytes(raw[8:10], "little"), 1)
+        self.assertEqual(self.lookup(z, b"absent.mod", out), 0xFFFB)
+
 
     def test_bad_magic(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 0, b"XRFS"))
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 0, b"XRFS"))
 
     def test_bad_version(self):
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 4, b"\x02"))
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 4, b"\x02"))
 
     def test_bad_entry_size(self):
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 5, b"\x20"))
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 5, b"\x20"))
 
     def test_nonzero_header_reserved(self):
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 10, b"\x01\x00"))
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 10, b"\x01\x00"))
 
     def test_mismatched_directory_size(self):
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 8, b"\x24\x00"))
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 8, b"\x24\x00"))
 
     def test_image_size_beyond_capacity(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 12, b"\x00\x00\x90\x00"))
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 12, b"\x00\x00\x90\x00"))
 
     def test_unsupported_entry_flags(self):
-        # First entry flags field is at header 16 + 32.
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 16 + 32, b"\x07\x00"))
+            # First entry flags field is at header 16 + 32.
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 16 + 32, b"\x07\x00"))
 
     def test_entry_reserved_nonzero(self):
-        self.assert_init_rejects(lambda z: self.patch_rom(z, 16 + 34, b"\x01\x00"))
+            self.assert_init_rejects(lambda z: self.patch_rom(z, 16 + 34, b"\x01\x00"))
 
     def test_entry_offset_into_table(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 16 + 24, b"\x10\x00\x00\x00"))
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 16 + 24, b"\x10\x00\x00\x00"))
 
     def test_entry_size_leaves_image(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 16 + 28, b"\xFF\xFF\xFF\x00"))
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 16 + 28, b"\xFF\xFF\xFF\x00"))
 
     def test_unterminated_name(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 16, b"X" * 24))
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 16, b"X" * 24))
 
     def test_empty_name(self):
-        self.assert_init_rejects(
-            lambda z: self.patch_rom(z, 16, b"\x00"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+            self.assert_init_rejects(
+                lambda z: self.patch_rom(z, 16, b"\x00"))

@@ -22,13 +22,27 @@
 #include "kos/key.h"
 #include "kos.h"
 
-/* tui_getkey() reads the mouse on one of this many wakes (about 52 Hz). */
+/* Mouse pacing in idle wakes; no wall-time polling rate is guaranteed. */
 #define TUI_KEY_MOUSE_WAKES 3u
 
+/**
+ * Keyboard member singleton generation cache and temporary mouse-pacing suppression. Lifecycle
+ * reset is lazy on next key call; blocking getkey restores suppression after every poll. No
+ * wall-time cadence guarantee.
+ */
 static uint16_t tui_key_generation;
 /* Set by tui_getkey() around a poll that must not read the mouse. */
+/**
+ * Keyboard member singleton generation cache and temporary mouse-pacing suppression. Lifecycle
+ * reset is lazy on next key call; blocking getkey restores suppression after every poll. No
+ * wall-time cadence guarantee.
+ */
 static uint8_t tui_key_mouse_idle;
 
+/**
+ * @brief Reset the shared SDK key decoder lazily when lifecycle generation changes, then
+ * remember the generation. Foreground use only; generation wraps at uint16.
+ */
 static void tui_key_sync(void)
 {
 	if (tui_key_generation != tui_state.key_generation) {
@@ -37,6 +51,10 @@ static void tui_key_sync(void)
 	}
 }
 
+/**
+ * @brief Require initialized TUI then synchronize generation and return SDK key_pending. This
+ * probes keyboard decoding only, not pending mouse events; EINVAL rejects uninitialized state.
+ */
 int tui_key_pending(void)
 {
 	if (tui_state.initialized == 0u) {
@@ -46,6 +64,11 @@ int tui_key_pending(void)
 	return key_pending();
 }
 
+/**
+ * @brief Return SDK key first, else poll enabled mouse once unless blocking-loop pacing
+ * suppresses it. Uninitialized/no key/read error returns NONE; mouse event returns MOUSE. Shared
+ * decoder/hook state is nonreentrant.
+ */
 tui_key_t tui_pollkey(void)
 {
 	tui_key_t key;
@@ -63,6 +86,11 @@ tui_key_t tui_pollkey(void)
 	return key;
 }
 
+/**
+ * @brief Wait for a key or mouse event, polling keys each idle wake and mouse initially/every
+ * third wake. Uninitialized returns NONE; persistent swallowed input errors can wait forever. No
+ * independent wall-clock polling bound is proved.
+ */
 tui_key_t tui_getkey(void)
 {
 	tui_key_t key;

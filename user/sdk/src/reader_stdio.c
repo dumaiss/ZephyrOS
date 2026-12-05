@@ -1,13 +1,17 @@
-/* kos_reader_from_stdio - the `FILE *` adapter (libkos, own member).
- *
- * Borrows the buffered stream: every read is an absolute `fseek` then
- * an `fread`, using the stream's own buffer (no extra cache), no
- * second open, no close.  The size is captured with `fseek`/`ftell`
- * at construction. */
+/**
+ * reader_stdio.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
+ */
 
 #include "kos.h"
 #include "kos/reader.h"
 
+/**
+ * Require nonnull borrowed FILE*, else EINVAL. Compare ftell to signed offset;
+ * seek SET only if unequal, then fread byte items. Mutates stream
+ * logical/provider positions and flags; fread error can appear as short/zero
+ * count. Caller bounds offset by signed long and owns writable destination.
+ */
 static int stdio_read_at(void *context, uint32_t offset, void *dst,
 			 uint16_t requested)
 {
@@ -30,6 +34,11 @@ static int stdio_read_at(void *context, uint32_t offset, void *dst,
 	return (int)fread(dst, 1u, (size_t)requested, stream);
 }
 
+/**
+ *  Require nonnull out/stream, seek stream END then ftell; propagate failure,
+ * leaving source position/flags possibly changed and out untouched.
+ * @see user/sdk/include/kos/reader.h for caller contract.
+ */
 int kos_reader_from_stdio(kos_reader_t *out, FILE *stream)
 {
 	long size;

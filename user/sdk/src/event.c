@@ -1,16 +1,6 @@
-/* KonaOS libkos: device events.
- *
- * `notify` marshals the subscription block through the shared low-window
- * scratch (kos_internal.h) and the raw gate stub; the trampoline it hands
- * the nucleus is `kos_event_entry` (event_entry.asm), which is the libkos
- * code the nucleus returns to and the only place SYS_EVENT_RETURN is
- * issued.
- *
- * `timer_event` is an ordinary TIMER protocol call: an event-timer period
- * is four bytes of request payload and needs no descriptor.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * event.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -26,6 +16,11 @@
  * program never calls it. */
 extern void kos_event_entry(unsigned int count, unsigned int missed);
 
+/**
+ *  Marshal the truncated8-bit handle, handler address and permanent trampoline
+ * through shared scratch.
+ * @see user/sdk/include/kos/event.h for caller contract.
+ */
 int notify(int handle, kos_event_handler_t handler)
 {
 	kos_scratch.notify.handle = (unsigned char)handle;
@@ -35,6 +30,11 @@ int notify(int handle, kos_event_handler_t handler)
 	return kos_ipc_raw(KOS_SYSCALL_NOTIFY, &kos_scratch.notify);
 }
 
+/**
+ *  Encode period_counts as four little-endian payload bytes and call TIMER
+ * EVENT without a descriptor.
+ * @see user/sdk/include/kos/event.h for caller contract.
+ */
 int timer_event(int handle, uint32_t period_counts)
 {
 	struct kos_ipc_request req;

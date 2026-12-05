@@ -148,7 +148,6 @@ static int16_t irqx_copies(struct kos_ipc_frame *frame)
 }
 
 extern const uint8_t irqx_mapped[IPC_SPAN_BYTES];
-static __sfr __at 0x00 irqx_latch;
 static const uint8_t *irqx_pattern; /* set at init (echo.c's note) */
 
 /* IPC_OP_IRQX_SPAN (ipc_test.h): deliveries inside a bulk-map span return
@@ -176,9 +175,6 @@ static int16_t irqx_span(struct kos_ipc_frame *frame)
 		di
 	__endasm;
 	irqx_timer_stop();
-	if ((irqx_latch & 0x07u) != 6u) {
-		ok = 0u;
-	}
 	pattern = irqx_pattern;
 	for (i = 0u; i < IPC_SPAN_BYTES; ++i) {
 		if (*pattern++ != (uint8_t)(0xC0u + i)) {

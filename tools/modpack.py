@@ -145,7 +145,7 @@ TIERS = {
     "bulk": (0x0000, 0x6000),
     "mapped": (0x0100, 0x2000),
 }
-# Bank-6 destination geometry (architecture 5.2), mirrored by
+# Native driver-domain logical geometry, mirrored by
 # kernel/driver/driver_loader.c: the hot tier 6000h-DFFFh (driver I/O
 # buffers first, inside 8000h-BFFFh), the boot/bulk tier 0000h-5FFFh.
 HOT_TIER_BASE = 0x6000
@@ -157,7 +157,7 @@ DRIVER_IO_AREA = "_DRIVER_IO"
 BOOT_TIER_BASE = 0x0000
 BOOT_TIER_END = 0x6000
 # The mapped range (architecture 5.2): inside the boot/bulk tier, above
-# bank 6's reserved page zero and below 2000h, the extent a bulk-map span
+# the domain's reserved low bytes and below 2000h, the extent a bulk-map span
 # shows at 0000h-1FFFh.  Mapped segments come first, in load order; boot
 # code and bulk data are placed above them.
 MAPPED_BASE = 0x0100
@@ -203,9 +203,14 @@ class ModError(Exception):
 # --------------------------------------------------------------------------
 
 class Symbol:
+    """Mutable parsed symbol row: name, kind(def/ref), value and defining area index.
+
+    Values are retained, not validated/copied; ref rows use area None/value 0.
+    Object owns row lifetime; consumers borrow it for layout/relocation."""
     __slots__ = ("name", "kind", "value", "area")
 
     def __init__(self, name, kind, value, area):
+        """Retain name/kind/value/area in slots without validation or ownership transfer."""
         self.name = name
         self.kind = kind          # "def" or "ref"
         self.value = value        # area-relative offset for defs
@@ -213,9 +218,14 @@ class Symbol:
 
 
 class Area:
+    """Mutable object-area descriptor with name, byte size, flags and ordinal index.
+
+    Rows live with their RelObject; flags retain raw XL4 bits, including absolute.
+    Constructor retains inputs without schema/range checks."""
     __slots__ = ("name", "size", "flags", "index")
 
     def __init__(self, name, size, flags, index):
+        """Retain name,size,flags,index as parsed area metadata; no validation."""
         self.name = name
         self.size = size
         self.flags = flags
@@ -223,9 +233,15 @@ class Area:
 
 
 class Chunk:
+    """Mutable paired XL4 T/R payload: area_index,area-relative addr,data,relocs.
+
+    data is retained immutable bytes; relocs retains mutable (mode,rtp,ref_index)
+    list. rtp counts from the T address field. Lifetime follows owning RelObject;
+    constructor does not check extents or relocation support."""
     __slots__ = ("area_index", "addr", "data", "relocs")
 
     def __init__(self, area_index, addr, data, relocs):
+        """Retain area_index,addr,data,relocs without copying/validation."""
         self.area_index = area_index
         self.addr = addr
         self.data = data
@@ -233,7 +249,12 @@ class Chunk:
 
 
 class RelObject:
+    """Mutable parsed object retaining diagnostic path, module and ordered rows.
+
+    areas,symbols,chunks are owned lists populated by parse_rel; path is retained
+    text and module starts None. No file handle/resource ownership or implicit read."""
     def __init__(self, path):
+        """Retain diagnostic path and initialize empty module/area/symbol/chunk state."""
         self.path = path
         self.module = None
         self.areas = []
@@ -241,6 +262,7 @@ class RelObject:
         self.chunks = []
 
     def area_by_name(self, name):
+        """Return first borrowed Area whose name matches, otherwise None; no mutation."""
         for area in self.areas:
             if area.name == name:
                 return area
@@ -248,7 +270,18 @@ class RelObject:
 
 
 def parse_rel(text, path):
-    """Parse one XL4 .rel file into areas/symbols/chunks (file order)."""
+    """Parse borrowed XL4 text and return a newly owned RelObject in file order.
+
+    path supplies diagnostics, not a file read. ModError rejects unsupported radix/
+    record kinds, malformed recognized fields, unmatched T/R or declared-count
+    mismatches. Some byte conversion/index errors may propagate from helpers.
+    Algorithm:
+        Track current area and optional header counts while collecting symbols.
+        Retain one pending T record until its R pair decodes into a chunk; reject
+        unmatched pairs immediately and at EOF. Compare optional area/symbol counts
+        only after parsing. Local partial objects are abandoned on error; no files
+        or input state change."""
+    # Phase 1: Initialize ordered object tables and pending T/R state.
     obj = RelObject(path)
     current_area = None
     pending = None
@@ -302,6 +335,7 @@ def parse_rel(text, path):
                 raise ModError("%s:%d: malformed area line" % (path, lineno))
             current_area = len(obj.areas)
             obj.areas.append(Area(name, size, flags, current_area))
+        # Phase 2: Pair every text record with exactly one relocation record.
         elif kind == "T":
             if pending is not None:
                 raise ModError("%s:%d: T line without matching R line"
@@ -328,6 +362,7 @@ def parse_rel(text, path):
             raise ModError("%s:%d: unsupported record %r"
                             % (path, lineno, kind))
 
+    # Phase 3: Refuse incomplete EOF state and mismatching declared row counts.
     if pending is not None:
         raise ModError("%s: trailing T line without R line" % path)
 
@@ -343,7 +378,12 @@ def parse_rel(text, path):
 
 
 def decode_chunk(values, reloc_values, path, lineno):
-    """Decode a T/R pair.  Returns None for an empty data chunk."""
+    """Return Chunk from borrowed T values/R bytes, or None for empty payload.
+
+    path/lineno label errors. Decode four-byte little-endian area-relative address;
+    require first R group word/rtp0 identifying area. ModError rejects short address,
+    bad/missing header or relocations on empty data; bytes ValueError can propagate.
+    Remaining relocation modes are retained for later admission, not applied here."""
     if len(values) < A_BYTES:
         raise ModError("%s:%d: T line shorter than the address field"
                         % (path, lineno))
@@ -373,7 +413,11 @@ def decode_chunk(values, reloc_values, path, lineno):
 
 
 def decode_relocs(values, path, lineno):
-    """Decode the flat R byte list into (mode, rtp, ref) groups."""
+    """Return (mode,rtp,little_endian_ref) groups from borrowed R values.
+
+    Decode escaped mode when high nibble F; require the following three fields.
+    ModError reports truncated mode/group with path/lineno context. No supported-
+    mode/range validation or input mutation."""
     groups = []
     pos = 0
     while pos < len(values):
@@ -401,7 +445,15 @@ def decode_relocs(values, path, lineno):
 # --------------------------------------------------------------------------
 
 class Packed:
+    """Mutable intermediate driver image, relative symbols and relocation/link metadata.
+
+    Constructor owns zeroed image/counters/maps. pack_driver_manifest adds segments,
+    records,endpoints,dependencies,publications and symbol roles; plan_driver_set
+    then assigns endpoint/dependency/publication numbers in place. image is segment-
+    concatenated bytes before final absolute-base relocation. init_offset is relative
+    hot entry or FFFFh. No files/physical pages are owned by this host descriptor."""
     def __init__(self, name):
+        """Initialize name,driver kind,empty image/BSS/symbol maps and absent-init sentinel."""
         self.kind = "driver"
         self.name = name
         self.image = bytearray()
@@ -412,6 +464,12 @@ class Packed:
 
 
 def load_manifest(path, objdir):
+    """Read driver JSON path and return normalized loaded driver metadata.
+
+    objdir overrides relative object/asset base (None uses manifest directory).
+    Require name/objects and optional type driver, then delegate schema/load checks.
+    ModError wraps read/JSON and checked refusals; nonobject/type errors may propagate.
+    No files written; parsed nested rows can be normalized in place by loader."""
     try:
         with open(path, "r") as handle:
             manifest = json.load(handle)
@@ -430,13 +488,18 @@ def load_manifest(path, objdir):
 
 
 def read_manifest_objects(manifest, path, objdir):
+    """Return parsed objects in manifest order, reading names relative to objdir/path.
+
+    manifest is borrowed; None objdir uses manifest path directory, absolute names
+    pass through. ModError wraps read failures and parser refusals; no writes."""
     resolve_dir = objdir if objdir is not None else os.path.dirname(path)
     objects = []
     for name in manifest["objects"]:
         obj_path = name if os.path.isabs(name) else os.path.join(resolve_dir,
                                                                  name)
         try:
-            text = open(obj_path).read()
+            with open(obj_path) as handle:
+                text = handle.read()
         except OSError as exc:
             raise ModError("cannot read object %s: %s" % (obj_path, exc))
         objects.append(parse_rel(text, obj_path))
@@ -444,12 +507,10 @@ def read_manifest_objects(manifest, path, objdir):
 
 
 def read_manifest_asset(segment, path, objdir):
-    """Load one segment's raw image asset (a bulk-data payload).
+    """Return nonempty raw bytes for borrowed segment asset, without relocation.
 
-    The asset is a binary file (the pinned V9958 font):
-    the segment's image bytes are exactly the file, there are no
-    relocations, and the loader places it verbatim.  Paths resolve like
-    object names (objdir first, manifest directory otherwise)."""
+    Resolve absolute or objdir/manifest-directory relative path. Stringify asset
+    value. ModError wraps read/empty refusal; path is diagnostic/base only. No writes."""
     resolve_dir = objdir if objdir is not None else os.path.dirname(path)
     name = str(segment["asset"])
     asset_path = name if os.path.isabs(name) else os.path.join(resolve_dir,
@@ -465,8 +526,21 @@ def read_manifest_asset(segment, path, objdir):
 
 
 def load_driver_manifest(manifest, path, objdir):
-    """Validate the driver schema (segment roles, endpoints, symlinks
-    resolved later against the area layout)."""
+    """Validate/normalize manifest rows and return loaded driver metadata.
+
+    manifest is borrowed mutable JSON; path labels errors/base and objdir optionally
+    overrides object/asset base. Segments stay shared; endpoint/publish/dependency
+    lists are shallow copied, with nested endpoint/publication rows mutated to add
+    flags/type/name/class/instance/object defaults. Failure can retain earlier row
+    normalization. ModError reports checked schema/range/name/role refusals; ordinary
+    int/type/key errors may propagate. Reads listed objects/assets, writes no files.
+    Algorithm:
+        Admit unique roles and exclusive area ownership/asset shape, I/O role,
+        boot-only entry and mapped alignment; require hot. Normalize endpoints,
+        publications and dependencies in that order, enforcing table limits and
+        namespace forms. Only then load objects/assets and return metadata. Actual
+        symbol definitions, tier placement and dependency numbers are resolved later."""
+    # Phase 1: Admit role/area ownership and entry/alignment declarations.
     if "type" in manifest and manifest["type"] != "driver":
         raise ModError("manifest %s: unknown module type %r"
                         % (path, manifest["type"]))
@@ -527,6 +601,7 @@ def load_driver_manifest(manifest, path, objdir):
     if "hot" not in roles:
         raise ModError("%s: a driver image needs a hot segment" % path)
 
+    # Phase 2: Normalize endpoint capabilities before publication/dependency rows.
     endpoints = list(manifest.get("endpoints", []))
     if len(endpoints) > MAX_ENDPOINTS:
         raise ModError("manifest %s: more than %d endpoints"
@@ -552,6 +627,7 @@ def load_driver_manifest(manifest, path, objdir):
             raise ModError("%s: events must be true or false" % where)
         endpoint["events"] = events
 
+    # Phase 3: Validate namespace forms and retain provider-relative publication data.
     publishes = list(manifest.get("publishes", []))
     if len(publishes) > MAX_PUBLICATIONS:
         raise ModError("manifest %s: more than %d publications"
@@ -619,6 +695,7 @@ def load_driver_manifest(manifest, path, objdir):
             raise ModError("%s: object out of range" % where)
         publish["object"] = object_id
 
+    # Phase 4: Admit dependency shapes, then read declared objects/assets.
     depends = list(manifest.get("depends", []))
     if len(depends) > MAX_DEPENDENCIES:
         raise ModError("manifest %s: more than %d dependencies"
@@ -655,7 +732,11 @@ def load_driver_manifest(manifest, path, objdir):
 
 
 def build_symbol_table(manifest):
-    """Global Def table across objects; duplicates are rejected."""
+    """Return global name->(object_index,area_name,relative_value) Def table.
+
+    Borrow manifest objects; skip area-less and absolute-area symbols. ModError
+    rejects differing duplicate definitions; identical tuple repeats coalesce.
+    No object mutation or files; malformed indices can raise IndexError."""
     table = {}
     for obj_index, obj in enumerate(manifest["objects"]):
         for symbol in obj.symbols:
@@ -675,7 +756,10 @@ def build_symbol_table(manifest):
 
 
 def collect_symbol_offsets(manifest, layout):
-    """All module-local Def symbols as module-relative offsets (report)."""
+    """Return report name->segment-relative offset from borrowed manifest/layout.
+
+    Include Def symbols with listed area instances; later same names overwrite.
+    No absolute-base addition or mutation."""
     offsets = {}
     for obj_index, obj in enumerate(manifest["objects"]):
         for symbol in obj.symbols:
@@ -691,7 +775,9 @@ def collect_symbol_offsets(manifest, layout):
 
 
 def collect_symbol_segments(manifest, layout):
-    """Segment role of every module-local Def symbol (driver reports)."""
+    """Return report name->role for listed Def symbols in borrowed manifest/layout.
+
+    Skip absent area instances; later same names overwrite. No mutation/file access."""
     roles = {}
     for obj_index, obj in enumerate(manifest["objects"]):
         for symbol in obj.symbols:
@@ -706,16 +792,22 @@ def collect_symbol_segments(manifest, layout):
 
 
 def build_driver_layout(manifest):
-    """Assign per-segment image/BSS bases and per-object instance bases.
+    """Return segment-relative layout facts for admitted manifest objects/segments.
 
-    Every area belongs to exactly one segment; a segment's coordinate
-    space starts at its image (image areas in manifest order) and
-    continues with its BSS areas.  The returned bases are therefore
-    segment-relative, which is exactly the coordinate space the loader's
-    `word += segment base` relocation uses."""
+    manifest is borrowed normalized driver metadata. New maps record area sizes,
+    bases, segment ownership, instance offsets and concatenated payload totals.
+    ModError rejects unlisted nonabsolute storage, missing/empty claimed areas or
+    empty segment. No address-tier assignment, file writes or caller mutation.
+    Algorithm:
+        Index manifest area ownership, accumulate object instances in object order,
+        then assign image areas followed by BSS per segment. Raw asset overrides
+        image size with zero BSS. Add area bases to instance offsets last. Payload
+        offsets concatenate only image bytes; BSS occupies relative address space
+        but no stored bytes. Final absolute addresses belong to host tier planning."""
     objects = manifest["objects"]
     segments = manifest["segments"]
 
+    # Phase 1: Index exclusive declared area ownership and aggregate object sizes.
     area_segment = {}
     area_size = {}
     for index, segment in enumerate(segments):
@@ -740,6 +832,7 @@ def build_driver_layout(manifest):
             raise ModError("%s: manifest area %s is empty or missing"
                             % (manifest["path"], name))
 
+    # Phase 2: Lay out each segment's image then BSS; assets supply image bytes.
     layout_segments = []
     area_base = {}
     payload_offset = 0
@@ -771,6 +864,7 @@ def build_driver_layout(manifest):
         })
         payload_offset += image_size
 
+    # Phase 3: Convert instance-local offsets into their segment-relative coordinates.
     for (obj_index, name), value in list(instance_offset.items()):
         instance_offset[(obj_index, name)] = area_base[name] + value
 
@@ -787,7 +881,11 @@ def build_driver_layout(manifest):
 
 
 def symbol_location(manifest, layout, symbols, name, where):
-    """(segment index, segment-relative offset) of a named symbol."""
+    """Return (segment_index,segment_relative_offset) for name or '_'+name.
+
+    Borrow manifest/layout/symbols (symbols argument is not used); where labels
+    ModError for absolute/unlisted/undefined symbol. Search candidate name first,
+    then objects/symbols in order. No mutation or output."""
     for candidate in (name, "_" + name):
         for obj_index, obj in enumerate(manifest["objects"]):
             for symbol in obj.symbols:
@@ -807,7 +905,28 @@ def symbol_location(manifest, layout, symbols, name, where):
 
 
 def pack_driver_manifest(manifest):
-    """Mini-link one driver image into its per-segment coordinate spaces."""
+    """Mini-link admitted manifest into a new Packed driver with relative relocations.
+
+    manifest is borrowed loaded metadata. Return mutable Packed image,segments,
+    symbol maps,records,endpoints/dependencies/publications. No files written.
+    ModError refuses chunk/area/BSS/relocation/visibility/entry/size problems;
+    malformed trusted indices/types can raise ordinary errors.
+    Algorithm:
+        Build relative area layout and unique Def table, then copy initialized
+        chunks into a zero-filled concatenated image. Later chunks win, but may
+        overwrite an old relocation only as a whole word. Validate supported word/
+        symbol modes, resolve target-relative addends and retain target-segment
+        patch records; refuse hot->boot/bulk and all bulk-origin relocations.
+        Copy raw assets after object chunks. Derive segment entries/init/dispatch
+        within their own hot/boot images, normalize tables with unresolved numbers,
+        then enforce 16-bit aggregate size. Failure abandons local image/records;
+        final absolute-base relocation and publication happen later.
+
+    Whole-word overwrite removes reloc_sites bookkeeping only; prior entries in
+    records[segment] remain. Final base linking replays those records, potentially
+    including stale or multiple relocations at one replaced patch. This conditional
+    limitation is preserved, not repaired by byte last-writer handling."""
+    # Phase 1: Build relative layout/symbol ownership before initialized bytes.
     layout = build_driver_layout(manifest)
     symbols = build_symbol_table(manifest)
     segments = layout["segments"]
@@ -816,6 +935,7 @@ def pack_driver_manifest(manifest):
     records = [[] for _ in segments]       # per segment, segment-relative
     where = manifest["path"]
 
+    # Phase 2: Copy chunks, replacing old relocations only as complete words.
     for obj_index, obj in enumerate(manifest["objects"]):
         for chunk in obj.chunks:
             if chunk.area_index >= len(obj.areas):
@@ -855,6 +975,7 @@ def pack_driver_manifest(manifest):
                         "at %04Xh" % (obj.path, site))
             image[start:end] = chunk.data
 
+            # Phase 3: Resolve admitted word relocations and record target-segment patches.
             for mode, rtp, ref in chunk.relocs:
                 if mode not in SUPPORTED_MODES:
                     reason = "unsupported relocation mode %02Xh" % mode
@@ -878,14 +999,10 @@ def pack_driver_manifest(manifest):
                 target_segment = layout["area_segment"][target_area]
                 patch_role = manifest["segments"][segment]["role"]
                 target_role = manifest["segments"][target_segment]["role"]
-                # Segments relocate against their own base, so a record
-                # names the target segment (its second byte, reserved in
-                # driver containers).  Visibility decides which crossings
-                # are legal: hot code runs in the mode-11 window, where
-                # only the hot and io tiers are visible (and the mapped
-                # range inside a bulk-map span); boot code runs in mode 10
-                # over the whole bank; bulk data is opaque and moved by
-                # nucleus copies, never executed or followed.
+                # Retained patch records name the target segment base.
+                # Hot callbacks cannot reach boot/bulk bytes; mapped data
+                # requires its explicit span. Bulk is copied through nucleus
+                # services rather than followed through stored pointers.
                 if patch_role == "hot" and target_role in ("boot", "bulk"):
                     raise ModError(
                         "%s: relocation at %04Xh reaches from the hot "
@@ -907,6 +1024,7 @@ def pack_driver_manifest(manifest):
                 reloc_sites[start + index] = True
                 records[segment].append((target_segment, patch))
 
+    # Phase 4: Copy raw assets, then derive segment/entry/endpoint metadata.
     # Segment assets (bulk data): the file's bytes are
     # the segment image, copied verbatim, with no relocation records.
     for index, segment in enumerate(layout["segments"]):
@@ -953,6 +1071,7 @@ def pack_driver_manifest(manifest):
         })
         packed.records.extend(records[index])
 
+    # Phase 5: Require init/dispatch inside hot image before unresolved table output.
     if manifest["init"] is not None:
         init_segment, init_offset = symbol_location(
             manifest, layout, symbols, manifest["init"],
@@ -1003,19 +1122,27 @@ def pack_driver_manifest(manifest):
             "number": 0,
         })
 
+    # Phase 6: Enforce aggregate wire-size bounds before returning local Packed state.
     if packed.bss_size > 0xFFFF or len(packed.image) + packed.bss_size > 0xFFFF:
         raise ModError("%s: image + bss overflows 16 bits" % where)
     return packed
 
 
 def link_driver_image(packed, row):
-    """Link one image at the host-planned segment bases (architecture
-    5.3): every KREL_ABS16 record is applied here as
-    `word += target segment base`, exactly the arithmetic the loader used
-    to perform, so the container carries final addresses and no relocation
-    records.  Returns the linked payload."""
+    """Return copied image with host-planned absolute bases added to relocation words.
+
+    Borrow packed and row role->base map. For each retained patch, add target role
+    base to little-endian word; ModError rejects >FFFFh. Input image stays unchanged.
+    Record order is preserved; no emitted relocation table or filesystem effect.
+
+    Algorithm:
+        Copy relative payload, traverse retained records per source segment,
+        read little-endian patch, add target role base and check u16 overflow
+        before storing. Repeated/stale records replay in order, not deduplicated."""
+    # Phase 1: Copy payload so relative input bytes remain unchanged.
     image = bytearray(packed.image)
     roles = [segment["role"] for segment in packed.segments]
+    # Phase 2: Replay recorded target-base additions in order, checking each u16 sum.
     for segment in packed.segments:
         start = segment["payload_offset"]
         for index in range(segment["reloc_count"]):
@@ -1032,12 +1159,22 @@ def link_driver_image(packed, row):
 
 
 def build_driver_container(packed, row):
-    """Assemble the host-linked driver container: the flat plan header,
-    the segment/endpoint/dependency/publication tables and the
-    concatenated linked segment images.  `row` carries the host-planned
-    absolute base of each segment role; every address field in the
-    container is final (architecture 5.3) and no version is stored: the
-    packer validates, the loader only checks bounds."""
+    """Return canonical host-linked MOD bytes for borrowed packed and placement row.
+
+    row supplies final logical base per role; packed endpoints/dependencies/
+    publications must already carry assigned numbers. ModError rejects publication
+    count, >FFFFh container length or table-size mismatch; byte/index/encoding errors
+    can propagate. No mutation/file writes.
+    Algorithm:
+        Compute canonical table-end payload offset, apply final absolute relocations,
+        then emit zero-reserved 16-byte header. Serialize 12/8/4/20-byte segment,
+        endpoint,dependency,publication rows in retained order, using little-endian
+        u16 fields. Segment payload offsets are relative to concatenated payload,
+        entry/dispatch/init are absolute logical addresses. Append linked bytes only
+        after table-size agreement. No version/import/relocation/fini table is stored.
+
+    See docs/module-format.md and formats/include/mod.h for architecture/layout."""
+    # Phase 1: Size canonical tables and apply final absolute-base relocations.
     publications = list(getattr(packed, "publications", []))
     if len(publications) > MAX_PUBLICATIONS:
         raise ModError("%s: %d publications; the table holds %d"
@@ -1056,6 +1193,7 @@ def build_driver_container(packed, row):
     init = (NO_ENTRY if packed.init_offset == NO_ENTRY
             else hot_base + packed.init_offset)
 
+    # Phase 2: Emit fixed-width identity/counts/absolute init and table offsets.
     header = bytearray(HEADER_SIZE)
     header[0:4] = MAGIC
     header[4] = len(packed.segments)
@@ -1067,6 +1205,7 @@ def build_driver_container(packed, row):
     put16(header, 0x0C, total_size)
     put16(header, 0x0E, 0)
 
+    # Phase 3: Serialize role and endpoint/dependency/publication tables in order.
     body = bytearray()
     for segment in packed.segments:
         base = row[segment["role"]]
@@ -1105,14 +1244,19 @@ def build_driver_container(packed, row):
         record[0x12] = publication["object"]
         record[0x13] = 0
         body += record
+    # Phase 4: Require table-size agreement before appending linked payload.
     if len(body) != payload_offset - HEADER_SIZE:
         raise ModError("internal: container table size mismatch")
     return bytes(header + body + bytes(image))
 
 
 def resolve_relocation_area(manifest, layout, symbols, obj_index, mode, ref):
-    """(offset, area name) for an R group, so cross-segment references can
-    be rejected: segments relocate against their own base only."""
+    """Return (segment_relative_target_offset,area_name) for one relocation reference.
+
+    Borrow manifest/layout/symbols; obj_index selects referring object, mode's SYM
+    bit selects symbol or area reference, ref is table index. ModError rejects
+    out-of-range/absolute/unlisted/unresolved references. No cross-role visibility
+    check here (caller owns it), no input mutation. Negative indices are not refused."""
     obj = manifest["objects"][obj_index]
     if (mode & R_SYM) == 0:
         if ref >= len(obj.areas):
@@ -1153,11 +1297,15 @@ def resolve_relocation_area(manifest, layout, symbols, obj_index, mode, ref):
 
 
 def put16(buf, offset, value):
+    """Store low 16 bits of value little-endian in mutable buf at offset; return None.
+
+    Caller supplies two writable bytes; IndexError can follow first-byte mutation."""
     buf[offset] = value & 0xFF
     buf[offset + 1] = (value >> 8) & 0xFF
 
 
 def get16(buf, offset):
+    """Return little-endian u16 from borrowed buf at offset; caller ensures two bytes."""
     return buf[offset] | (buf[offset + 1] << 8)
 
 
@@ -1166,10 +1314,21 @@ def get16(buf, offset):
 # --------------------------------------------------------------------------
 
 def parse_container(data, source="<container>"):
-    """Validate one driver container against the flat plan contract and
-    return its summary.  This is the host's authoritative validation: the
-    container carries no version, so every field is checked here once (the
-    target loader only bounds what protects the nucleus)."""
+    """Validate borrowed flat MOD bytes and return a new summary with payload slice.
+
+    source labels errors, default <container>. ModError rejects checked header,
+    canonical table-end/exact file length, role/tier/entry, endpoint/flags/dispatch,
+    dependency-number and publication record failures. Publication non-ASCII decoding
+    can raise UnicodeDecodeError. Inputs are unchanged; no files read/written.
+    Algorithm:
+        Bound header/counts/table layout before indexing records. Validate unique
+        nonempty role extents and hot/init ownership, then endpoint records. Compare
+        dependency number only against this container's highest exported number;
+        whole-set identity/load-order checks belong to cmd_plan. Finally decode
+        publications and return totals/payload. It does not prove payload spans are
+        canonical/disjoint, tier cross-role overlaps or full publication padding/name
+        cleanliness; set/schema checks provide additional admission. No runtime proof."""
+    # Phase 1: Bound header/counts/exact length and canonical table end.
     if len(data) < HEADER_SIZE:
         raise ModError("%s: shorter than the %d-byte header"
                         % (source, HEADER_SIZE))
@@ -1210,6 +1369,7 @@ def parse_container(data, source="<container>"):
     if payload_offset > total_size:
         raise ModError("%s: payload starts past the container" % source)
 
+    # Phase 2: Admit role/tier/payload extents and hot/init ownership.
     segments = []
     roles = set()
     image_size = 0
@@ -1274,6 +1434,7 @@ def parse_container(data, source="<container>"):
         raise ModError("%s: the init entry %04Xh is outside the hot image"
                         % (source, init))
 
+    # Phase 3: Check exported dispatch/flags before local dependency-number bounds.
     endpoints = []
     for index in range(endpoint_count):
         at = HEADER_SIZE + SEGMENT_SIZE * segment_count + \
@@ -1317,6 +1478,7 @@ def parse_container(data, source="<container>"):
             "number": number,
         })
 
+    # Phase 4: Decode publication records; whole-set checks remain separate.
     publications = []
     for index in range(publication_count):
         at = HEADER_SIZE + SEGMENT_SIZE * segment_count + \
@@ -1358,6 +1520,11 @@ def parse_container(data, source="<container>"):
 
 
 def format_report(info, name=None):
+    """Return multiline text from borrowed parsed info, using optional name label.
+
+    Retain table order and absolute addresses. Any nonzero endpoint flags print
+    'reentrant', even release/events-only flags; this is display behavior, not flag
+    semantics. No files/output/state changes."""
     lines = []
     label = name if name else info["source"]
     lines.append("%s" % label)
@@ -1402,6 +1569,10 @@ def format_report(info, name=None):
 
 
 def report_json(info, name, packed=None):
+    """Return JSON-ready report from borrowed info and name, optionally packed symbols.
+
+    Retain shared segment/endpoint/dependency/publication lists; copy/sort symbol
+    maps. Hash linked payload bytes. No filesystem publication or caller mutation."""
     report = {
         "name": name,
         "module_type": "driver",
@@ -1428,12 +1599,9 @@ def report_json(info, name, packed=None):
 # --------------------------------------------------------------------------
 
 def set_member_location(spec, objdir):
-    """Split one --set entry into (manifest path, object directory).
+    """Return (manifest_path,objdir) from optional OBJDIR:MANIFEST spec.
 
-    `[OBJDIR:]MANIFEST` names the manifest's object directory explicitly,
-    so a set that mixes the production images (one module directory) with
-    an acceptance image's synthetic images (another) links as one plan;
-    a plain path uses the command's --objdir."""
+    Split first colon; a plain spec retains supplied objdir. No validation/resolution."""
     if ":" in spec:
         member_objdir, path = spec.split(":", 1)
         return path, member_objdir
@@ -1441,13 +1609,14 @@ def set_member_location(spec, objdir):
 
 
 def pack_driver_set_member(manifest_path, manifest, set_paths, objdir):
-    """Link one driver image against its whole set (architecture 5.3).
+    """Return (container_bytes,selected Packed) planned against set_paths load order.
 
-    The set is the load order: every manifest listed by `--set`, this one
-    included.  The packer plans the bank-6 tiers, assigns endpoint numbers,
-    resolves the symbolic dependencies and links this image's segments at
-    their final addresses; the other images in the set are linked by their
-    own invocations, with the same plan."""
+    manifest_path identifies the supplied loaded manifest; set_paths may carry per-
+    member objdir prefixes, otherwise objdir is base. Require nonempty whole set and
+    exactly one absolute-path match for self. Load/mini-link every member, plan shared
+    tiers/numbers, then serialize self. ModError/read errors propagate. Supplied
+    manifest row normalization is already done; fresh Packed table numbers mutate
+    locally. No files published or final linker subprocess used."""
     if not set_paths:
         raise ModError("%s: a driver image is linked against its whole "
                         "set: pass --set with every manifest in load order"
@@ -1475,6 +1644,17 @@ def pack_driver_set_member(manifest_path, manifest, set_paths, objdir):
 
 
 def cmd_pack(args):
+    """Run pack arguments excluding command token; return 0 after write/report.
+
+    Parse manifest/output plus objdir,set,report. ModError rejects syntax/set/schema/
+    link/container failures. Read/plan/validate complete bytes before writing output,
+    then optional JSON report, then print. I/O errors propagate; parent dirs are not
+    created. Non-atomic writes can leave executable without report or partial file.
+    Algorithm:
+        Parse options without mutating caller args, load selected/whole-set metadata,
+        mini-link and validate container. Publish MOD before optional report and
+        success text. No cleanup or rollback of earlier output on later failure."""
+    # Phase 1: Parse paths/options without changing caller argument list.
     if len(args) < 2:
         raise ModError("usage: modpack.py pack <manifest> <out.mod> "
                         "[--objdir DIR] [--set MANIFEST ...] [--report FILE]")
@@ -1497,11 +1677,13 @@ def cmd_pack(args):
         else:
             raise ModError("unknown pack option %r" % flag)
 
+    # Phase 2: Load/mini-link whole set and validate selected final container.
     manifest = load_manifest(manifest_path, objdir)
     container, packed = pack_driver_set_member(
         manifest_path, manifest, set_paths, objdir)
     info = parse_container(container, out_path)
 
+    # Phase 3: Publish MOD first, optional report second; neither write rolls back.
     with open(out_path, "wb") as handle:
         handle.write(container)
     if report_path:
@@ -1515,6 +1697,10 @@ def cmd_pack(args):
 
 
 def cmd_validate(args):
+    """Validate each args path in order, print accepted summaries and return 0.
+
+    Empty args raises ModError; read/parse errors propagate after earlier printed
+    successes. Read-only, no set-wide validation or explicit file context in body."""
     if not args:
         raise ModError("usage: modpack.py validate <container.mod> [...]")
     for path in args:
@@ -1526,6 +1712,9 @@ def cmd_validate(args):
 
 
 def cmd_dump(args):
+    """Read/validate args paths in order, print format reports and return 0.
+
+    Empty args raises ModError; errors propagate after partial stdout. No file writes."""
     if not args:
         raise ModError("usage: modpack.py dump <container.mod> [...]")
     for path in args:
@@ -1536,32 +1725,27 @@ def cmd_dump(args):
 
 
 def align2(value):
+    """Return integer value rounded upward to even, without range checks."""
     return (value + 1) & ~1
 
 
 def align2_down(value):
+    """Return integer value rounded downward to even, without range checks."""
     return value & ~1
 
 
 class DriverTierPlan:
-    """The bank-6 tier allocation the loader performs (architecture 5.2).
+    """Mutable host allocator for logical native-driver domain extents.
 
-    Pass one reserves the driver I/O buffers first: every image's io
-    segment gets a slot inside 8000h-BFFFh, packed contiguously from C000h
-    down, so the whole block [io_low, C000h) is known before any code is
-    placed.  Pass two places the hot segments largest-first: each takes the
-    lowest free run of the hot tier that does not cross the reserved io
-    block (below it when it fits, otherwise just above C000h).  Smaller
-    later images may still use the remaining run below the I/O block. A
-    descending block starts its own size below the cursor, rounded *down*
-    to an even address, so the block below it can never overlap.  The
-    mapped segments bump up from 0100h (bank 6's page zero stays free) and
-    must end at or below 2000h; the boot segments bump up from the end of
-    the mapped run and the bulk data down from 6000h.  The
-    packer runs this policy so a set that packs always places; the loader
-    is the runtime authority."""
+    io_cursor descends from C000h; hot_cursor ascends from 6000h, hot_upper_cursor
+    from C000h. mapped_cursor/boot_cursor start 0100h, bulk_cursor descends from
+    6000h. Reserve all I/O first, then largest hot, then all mapped before boot/bulk.
+    Methods retain only cursors, not allocated physical pages; callers own ordering
+    and overlap checks. Even alignment can consume gaps. Failure leaves prior
+    successful allocations; individual methods advance cursors only after checks."""
 
     def __init__(self):
+        """Initialize fresh logical-tier cursors without allocating pages or resources."""
         self.io_cursor = IO_END
         self.hot_cursor = HOT_TIER_BASE
         self.hot_upper_cursor = IO_END
@@ -1570,6 +1754,10 @@ class DriverTierPlan:
         self.bulk_cursor = BOOT_TIER_END
 
     def reserve_io(self, size):
+        """Return even base below io_cursor for positive size bytes; zero returns None.
+
+        ModError if below 8000h; success moves cursor down. Caller validates nonnegative
+        size and reserves all I/O before placing hot. No files/physical allocation."""
         if size == 0:
             return None
         base = align2_down(self.io_cursor - size)
@@ -1582,6 +1770,11 @@ class DriverTierPlan:
         return base
 
     def place_hot(self, size):
+        """Return even hot base for size bytes; zero returns None.
+
+        Prefer low cursor below reserved I/O, otherwise upper cursor from C000h; move
+        only selected cursor. ModError beyond E000h. Caller supplies nonnegative size
+        and complete prior I/O reservations; no physical allocation."""
         if size == 0:
             return None
         base = align2(self.hot_cursor)
@@ -1598,6 +1791,11 @@ class DriverTierPlan:
         return base
 
     def place_mapped(self, size, align=2):
+        """Return aligned base in 0100h..1FFFh for size; zero returns None.
+
+        align defaults 2 and caller validates power-of-two. ModError beyond 2000h.
+        Success advances mapped and resets boot_cursor to its end; therefore all mapped
+        allocations must precede boot. No physical pages/files."""
         if size == 0:
             return None
         base = (self.mapped_cursor + align - 1) & ~(align - 1)
@@ -1612,6 +1810,10 @@ class DriverTierPlan:
         return base
 
     def place_boot(self, size):
+        """Return even upward boot base below bulk_cursor; zero size returns None.
+
+        ModError on collision; success advances boot_cursor. Caller provides nonnegative
+        size and completes mapped allocations first. No physical allocation."""
         if size == 0:
             return None
         base = align2(self.boot_cursor)
@@ -1624,6 +1826,10 @@ class DriverTierPlan:
         return base
 
     def place_bulk(self, size):
+        """Return even downward bulk base above boot_cursor; zero size returns None.
+
+        ModError on collision; success advances bulk_cursor down. Caller validates size;
+        no physical allocation/file effects."""
         if size == 0:
             return None
         base = align2_down(self.bulk_cursor - size)
@@ -1637,23 +1843,31 @@ class DriverTierPlan:
 
 
 def driver_segments(pack):
+    """Return fresh role->borrowed segment map from pack; later duplicate roles win."""
     return {segment["role"]: segment for segment in pack.segments}
 
 
 def segment_size(segment):
+    """Return borrowed segment image_size+bss_size in bytes."""
     return segment["image_size"] + segment["bss_size"]
 
 
 def plan_driver_set(packs):
-    """Host assembly for one image's driver set (architecture 5.3).
+    """Plan ordered Packed drivers and return (placement_rows,byte_ledger).
 
-    Places every image's segments with the existing tier plan, assigns the
-    host endpoint numbers in load order and table order, and resolves each
-    image's symbolic dependencies to the typed endpoint reference of an
-    earlier (or the image's own) export.  Duplicate-image,
-    duplicate-endpoint, tier-fit and overlap checks all run here.  Returns
-    (rows, ledger); each pack carries its resolved dependency numbers and
-    each endpoint its host number."""
+    packs is borrowed nonempty list, at most 12 unique case-insensitive image names.
+    Mutate each pack's endpoint/dependency/publication numbers; failure can leave
+    prior assignments. ModError rejects duplicate endpoints, tier/overlap/capacity,
+    missing required earlier/self export or publication/namespace limits.
+    Algorithm:
+        Validate image/endpoint uniqueness. Reserve all I/O, place hot largest-first
+        with stable input ties, then mapped in load order and boot/bulk in load order.
+        Check placement extents before assigning endpoint numbers in load/table order.
+        Resolve dependencies and publications only to current/earlier exports, retaining
+        zero optional missing dependencies. Count publication/group rows against
+        namespace limit; return accounting only after acceptance. No topological sort,
+        physical allocation, files or runtime loader execution."""
+    # Phase 1: Check image/export uniqueness before modifying assignments.
     if not packs:
         raise ModError("drivers: no images given")
     if len(packs) > MAX_IMAGES:
@@ -1675,6 +1889,7 @@ def plan_driver_set(packs):
                     % (pack.name, key[0], key[1], seen[key]))
             seen[key] = pack.name
 
+    # Phase 2: Reserve all I/O, then largest hot, then mapped and boot/bulk extents.
     plan = DriverTierPlan()
     rows = [{"name": pack.name} for pack in packs]
     for row, pack in zip(rows, packs):
@@ -1702,6 +1917,7 @@ def plan_driver_set(packs):
 
     check_tier_overlap(rows, packs)
 
+    # Phase 3: Number exports in load/table order only after placement passes.
     # Host-assigned endpoint numbers: load order, endpoint-table order.
     number = 1
     for pack in packs:
@@ -1713,9 +1929,10 @@ def plan_driver_set(packs):
                         % (number - 1,
                            MAX_ENDPOINTS * MAX_IMAGES))
 
+    # Phase 4: Resolve dependencies to earlier/self exports, retaining optional zero.
     # Symbolic dependencies: resolved to the typed endpoint reference of
     # an export by this image or an earlier one in the load order.  An
-    # optional dependency that no image exports resolves to 0; a missing
+    # optional dependency that no earlier/self image exports resolves to 0; a missing
     # required one is a build error (architecture 5.3: no fallback).
     for index, pack in enumerate(packs):
         for dependency in pack.dependencies:
@@ -1735,6 +1952,7 @@ def plan_driver_set(packs):
                     % (pack.name, key[0], key[1]))
             dependency["number"] = resolved
 
+    # Phase 5: Resolve namespace providers and enforce publication/group-row budget.
     # Publications: every image's declared namespace
     # names, with the serving endpoint resolved the same way a dependency
     # is - to an export by this image or an earlier one in the load order.
@@ -1782,16 +2000,26 @@ def plan_driver_set(packs):
 
 
 def _entry_name(entry):
+    """Return entry['name'] for dict, otherwise entry.name; no mutation."""
     return entry["name"] if isinstance(entry, dict) else entry.name
 
 
 def _entry_segments(entry):
+    """Return borrowed entry['segments'] or entry.segments; no copying."""
     return entry["segments"] if isinstance(entry, dict) else entry.segments
 
 
 def check_tier_overlap(rows, entries):
-    """Every placed block must lie inside its tier and no two blocks may
-    overlap (architecture 5.2, fixed driver-bank layout)."""
+    """Return None after per-role and shared boot-tier span checks, else ModError.
+
+    Borrow placement rows and dict/Packed entries; zip pairs only matching prefix
+    length (caller ensures counts). Sizes include BSS, addresses are logical bytes.
+    Algorithm:
+        Validate each role against its TIERS interval, sort spans and reject same-role
+        overlap. Then merge mapped/boot/bulk spans and reject shared-tier overlap.
+        Hot/io cross-role overlap is not checked in this second pass; planner's I/O
+        reservation policy owns that separation. No mutation or file effects."""
+    # Phase 1: Validate bounds and sorted overlap within each declared role.
     for role in ("hot", "io", "boot", "bulk", "mapped"):
         tier_base, tier_end = TIERS[role]
         blocks = []
@@ -1813,6 +2041,7 @@ def check_tier_overlap(rows, entries):
                 raise ModError("%s: %s segment at %04Xh overlaps the "
                                 "previous block" % (name, role, base))
             end = base + size
+    # Phase 2: Merge mapped/boot/bulk because those roles share one logical tier.
     # The boot/bulk tier is shared by three roles: no two of their blocks
     # may overlap either.
     blocks = []
@@ -1831,8 +2060,11 @@ def check_tier_overlap(rows, entries):
 
 
 def driver_ledger(entries, rows):
-    """The architecture-9 `driver hot` and `driver boot/bulk` ledgers:
-    the placed bytes of each tier, taken from the plan rows."""
+    """Return tier byte usage/capacity from zipped borrowed entries/rows.
+
+    rows is iterated for pairing but base values are unused. Count hot/io as hot,
+    all others as boot/bulk, plus mapped subset separately. Exclude alignment gaps;
+    capacity boot/bulk includes reserved low bytes, so figures are not free-span proof."""
     hot_used = 0
     boot_used = 0
     mapped_used = 0
@@ -1856,6 +2088,9 @@ def driver_ledger(entries, rows):
 
 
 def format_driver_row(row):
+    """Return role/base text for borrowed row in hot/io/boot/bulk/mapped order.
+
+    Skip None/missing roles; no mutation or validation."""
     parts = []
     for role in ("hot", "io", "boot", "bulk", "mapped"):
         if row.get(role) is not None:
@@ -1864,12 +2099,24 @@ def format_driver_row(row):
 
 
 def cmd_plan(args):
+    """Validate listed container set and write JSON plan; args begins output path.
+
+    Require at least one input. Read/parse in load order, reject duplicate image/
+    endpoint identities/numbers and mismatched nonzero dependency references. Add
+    current exports before checking its dependencies, allowing self references.
+    Algorithm:
+        Gather rows and global endpoint maps while admitting containers. Enforce
+        image limit and tier overlap, compute ledger, then print rows/ledger/summary
+        before opening output JSON. Does not rerun source-manifest publication
+        resolution/namespace checks. ModError/I/O errors propagate; stdout success
+        text can precede failed/partial plan write. No atomic replace or rollback."""
     if len(args) < 2:
         raise ModError("usage: modpack.py plan <out.plan.json> "
                         "<container.mod> [...]")
     out_path = args[0]
     containers = list(args[1:])
 
+    # Phase 1: Admit containers in order and build endpoint identity/number maps.
     infos = []
     names = []
     rows = []
@@ -1877,7 +2124,8 @@ def cmd_plan(args):
     seen_number = {}
     number_key = {}
     for path in containers:
-        data = open(path, "rb").read()
+        with open(path, "rb") as handle:
+            data = handle.read()
         info = parse_container(data, path)
         if info.get("module_type") != "driver":
             raise ModError("%s: not a driver image" % path)
@@ -1905,7 +2153,7 @@ def cmd_plan(args):
             key = (dependency["class"], dependency["instance"])
             number = dependency["number"]
             if number == 0:
-                # An optional dependency no image exports: the driver's
+                # An optional dependency unresolved to earlier/self exports: the driver's
                 # host-configured fallback (architecture 5.3).
                 continue
             if number not in number_key:
@@ -1926,11 +2174,13 @@ def cmd_plan(args):
         raise ModError("plan: %d images; the loader holds %d"
                         % (len(infos), MAX_IMAGES))
 
+    # Phase 2: Check set-wide tier extents and compute size ledger.
     placed = [{"name": name, "segments": info["segments"]}
               for name, info in zip(names, infos)]
     check_tier_overlap(rows, placed)
     ledger = driver_ledger(placed, rows)
 
+    # Phase 3: Print accepted facts before non-atomic JSON plan publication.
     for row in rows:
         print("modpack: %s" % format_driver_row(row))
     print("modpack: %s" % (pack_image.DRIVER_HOT_LEDGER_LINE % (
@@ -1969,6 +2219,11 @@ def cmd_plan(args):
 
 
 def main(argv):
+    """Dispatch argv including program name to pack/validate/dump/plan; return status.
+
+    No command prints preserved module usage and returns 2. Unknown command or
+    ModError/OSError prints stderr and returns 1; ordinary parse/type/encoding errors
+    can propagate. Helpers retain partial-output semantics; no cleanup or successor."""
     if len(argv) < 2:
         print(__doc__)
         return 2

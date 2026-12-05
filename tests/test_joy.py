@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import unittest
+from tests.required import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -42,9 +43,9 @@ from test_hwtest_sim import HwtestReplay, SHELL_PROMPT_NO_CARD  # noqa: E402
 
 PROTOCOL_H = os.path.join(ROOT, "abi", "kos", "protocol.h")
 OBJECT_H = os.path.join(ROOT, "abi", "kos", "object.h")
-HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80", "public",
+HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80mk2", "public",
                           "hardware.h")
-HARDWARE_INC = os.path.join(ROOT, "platform", "zephyr80", "public",
+HARDWARE_INC = os.path.join(ROOT, "platform", "zephyr80mk2", "public",
                             "hardware.inc")
 JOY_H = os.path.join(ROOT, "user", "sdk", "include", "kos", "joy.h")
 JOY_JSON = os.path.join(ROOT, "drivers", "joy", "joy.json")
@@ -55,12 +56,12 @@ HOST_TOOL = os.path.join(ROOT, "build", "host", "joy_decode")
 SYSTEMS = os.path.join(ROOT, "systems")
 VFS_H = os.path.join(ROOT, "kernel", "vfs", "vfs.h")
 IPC_C = os.path.join(ROOT, "kernel", "ipc", "ipc.c")
-MODULES = os.path.join(ROOT, "build", "modules")
+MODULES = os.path.join(ROOT, "build-mk2", "sys", "modules")
 JOY_MOD = os.path.join(MODULES, "joy.mod")
 JOY_REPORT = os.path.join(MODULES, "joy.report.json")
 PLAN = os.path.join(MODULES, "drivers.plan.json")
-JOY_EXE = os.path.join(ROOT, "build", "user", "joy.exe")
-JOY_MAP = os.path.join(ROOT, "build", "user", "joy", "joy.map")
+JOY_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "joy.exe")
+JOY_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "joy", "joy.map")
 
 FIRMWARE = os.path.normpath(os.path.join(ROOT, "..", "Zephyr-80", "Code",
                                          "MCU", "IOController"))
@@ -263,7 +264,7 @@ class TestJoyDecoders(unittest.TestCase):
         # A held keypad code with the second fire: the key still reads.
         self.assertEqual(chr(self.rows[0x39][1]), "*")
 
-    @unittest.skipUnless(os.path.exists(FIRMWARE_HID),
+    @require(os.path.exists(FIRMWARE_HID),
                          "the Zephyr-80 tree is not beside this one")
     def test_the_tables_are_the_firmwares(self):
         hid = read(FIRMWARE_HID)
@@ -290,7 +291,7 @@ class TestJoyArtifacts(unittest.TestCase):
 
     def setUp(self):
         if not os.path.exists(PLAN) or not os.path.exists(JOY_MOD):
-            self.skipTest("the driver images have not been packed; run make")
+            self.fail("the driver images have not been packed; run make")
 
     def test_the_container(self):
         with open(JOY_MOD, "rb") as handle:
@@ -343,13 +344,13 @@ class CallProbe:
 
     def __call__(self, z):
         if self.open is None:
-            if z.pc == self.entry and (z.latch & 0x18) == 0x10:
-                self.open = (z.rd16(z.sp), z.sp + 2, z.bank_of(z.pc),
+            if z.pc == self.entry and (z.mapper.map_enable and z.mapper.dat_bank == 1):
+                self.open = (z.rd16(z.sp), z.sp + 2, z.mapper.entries[8],
                              z.tstates)
             return
         ret, sp, bank, start = self.open
-        if z.pc == ret and z.sp == sp and (z.latch & 0x18) == 0x10 and \
-                z.bank_of(z.pc) == bank:
+        if z.pc == ret and z.sp == sp and (z.mapper.map_enable and z.mapper.dat_bank == 1) and \
+                z.mapper.entries[8] == bank:
             self.costs.append(z.tstates - start)
             self.open = None
 
@@ -360,7 +361,7 @@ class TestJoyReplay(HwtestReplay):
     def setUp(self):
         self.load_image()
         if not os.path.exists(JOY_EXE):
-            self.skipTest("%s missing; run make" % JOY_EXE)
+            self.fail("%s missing; run make" % JOY_EXE)
 
     def test_the_stage_reads_the_latches(self):
         z = self.start(card=False)
@@ -373,9 +374,8 @@ class TestJoyReplay(HwtestReplay):
         z.hid.hid_queue.extend(b"joy stage\r")
         armed = False
         for index in range(BUDGET):
-            self.skip_delay(z)
             self.feed(z)
-            if z.pc == mark and (z.latch & 0x18) == 0x10:
+            if z.pc == mark and (z.mapper.map_enable and z.mapper.dat_bank == 1):
                 latch.latch[:] = STEPS[z.rd(step) - 1][0]
                 if not armed:
                     armed = True

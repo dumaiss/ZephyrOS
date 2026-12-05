@@ -20,6 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def comparison_sources():
+    """Return newly prepared parrot and gradient/lettering Pillow RGB fixtures.
+
+    Read the fixed parrot PNG under tests/gfx/fixtures; build a 1280x1060 chart
+    with deterministic drawing. Require Pillow; I/O/Pillow errors propagate.
+    No golden/source file is rewritten; caller owns returned images."""
     kimg.require_pillow()
     from PIL import ImageDraw
     parrot = kimg.Image.open(ROOT / 'tests/gfx/fixtures/Parrot_VGA_256_palette.png')
@@ -43,11 +48,20 @@ def comparison_sources():
 
 
 def rgb_pixels(image):
+    """Return a zip iterator over consecutive triples in image.tobytes().
+
+    Caller supplies RGB-mode image. Iterator owns the copied byte stream; an
+    incomplete final triple is silently omitted. No image mutation."""
     data = iter(image.tobytes())
     return zip(data, data, data)
 
 
 def decode_payload(payload):
+    """Return RGB555 pixels decoded from four-byte-group YJK payload.
+
+    payload is borrowed bytes with length divisible by four; no header validation
+    or mutation. Short trailing group raises IndexError. Use signed J/K and
+    kimg.yjk_decode's clamping/floor rules; no file effects."""
     pixels = []
     for offset in range(0, len(payload), 4):
         quad = payload[offset:offset + 4]
@@ -60,6 +74,22 @@ def decode_payload(payload):
 
 
 def compare(source, output, size=(256, 212), resample='box', sharpen=False):
+    """Write comparison artifacts and return fast/optimized measurement facts.
+
+    source is borrowed Pillow image; output is created directory. size defaults
+    256x212, resample box, sharpen false. Save fitted reference/source, then clear
+    both encoder caches before each timed conversion. Compare decoded RGB555
+    against rounded and truncated references, save previews and report hashes/SSE.
+    ValueError refuses unexpected YJK layout; image/I/O errors propagate after
+    partial artifacts may exist. Timing includes conversion I/O, excludes scoring/
+    preview. Source stays unchanged; global encoder caches are reset/populated.
+
+    Algorithm:
+        Fit and save one common reference, then clear both encoder caches before
+        each timed conversion. Validate produced payload geometry before scoring
+        rounded/truncated RGB555 errors and saving previews. Compute reduction
+        last; earlier artifacts remain if a subsequent conversion/report fails."""
+    # Phase 1: Prepare and save a common fitted reference outside measured conversion.
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     prepared = kimg._fit(source.convert('RGB'), size, resample)
@@ -73,6 +103,7 @@ def compare(source, output, size=(256, 212), resample='box', sharpen=False):
     source_path = output / 'source.png'
     source.save(source_path)
     results = {}
+    # Phase 2: Clear caches before timing each read-through-write conversion.
     for quality in ('fast', 'optimized'):
         kimg._yjk_decoded_ramp.cache_clear()
         kimg._yjk_optimized_group.cache_clear()
@@ -85,6 +116,7 @@ def compare(source, output, size=(256, 212), resample='box', sharpen=False):
         payload_size = struct.unpack_from('<I', data, 12)[0]
         if data[7] or payload_size != size[0] * size[1] or len(data) != 16 + payload_size:
             raise ValueError('Unexpected YJK packing')
+        # Phase 3: Score validated native payloads and publish previews after timing.
         decoded = decode_payload(data[16:])
         sse = sum((a - b) ** 2 for p, q in zip(expected, decoded)
                   for a, b in zip(p, q))
@@ -98,12 +130,19 @@ def compare(source, output, size=(256, 212), resample='box', sharpen=False):
             'rgb555_rounded_mse_per_component': sse / (len(expected) * 3),
             'rgb555_truncated_sse': legacy_sse,
             'output_sha256': hashlib.sha256(data).hexdigest()}
+    # Phase 4: Compare the measured errors; zero baseline has defined zero reduction.
     results['sse_reduction_percent'] = (100 * (1 - results['optimized']['rgb555_rounded_sse'] /
         results['fast']['rgb555_rounded_sse'])) if results['fast']['rgb555_rounded_sse'] else 0
     return results
 
 
 def main():
+    """Parse process arguments, compare fixed fixtures and write comparison.json.
+
+    Return None on success. Argparse exits 2; fixture/conversion/I/O errors
+    propagate. Print per-fixture results and write report after all fixtures;
+    earlier images/results remain on failure. This is host quality evidence,
+    not a runtime/hardware or general RGB888 non-regression guarantee."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'build/kimg-quality')
     parser.add_argument('--resample', choices=('nearest', 'box', 'lanczos'), default='box')

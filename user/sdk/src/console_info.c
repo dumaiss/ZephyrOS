@@ -1,13 +1,16 @@
-/* The console's text grid and capabilities (KCONSOLE_OP_INFO).
- *
- * Its own libkos member, so a program that never asks links none of it.
- * The reply's struct kconsole_info (kos/protocol.h) is copied out of the
- * reply frame.
+/**
+ * console_info.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 #include "kos/protocol.h"
 
+/**
+ *  Require nonnull writable out; send INFO through stdout and copy its payload
+ * only after nonnegative result.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_info(struct kconsole_info *out)
 {
 	struct kos_ipc_request req;

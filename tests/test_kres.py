@@ -7,9 +7,11 @@ design's §11 table, the §5.6 commit order with every flush write and
 sync failed in turn (with and without catalog relocation) and torn
 headers, short-read/write and seek/sync fault injection, a 10,000-op
 random mutation oracle checked against verify, the compaction and
-sealed policies, and catalogs from 0 to 1,024 resources with bounded
-lookup reads.  test_scale also runs on the KonaOS XMEM catalog store
-(user/sdk/kres/konaos/kres_cache_xmem.c) over a host XMEM shim.
+sealed policies, catalogs from 0 to 1,024 resources with bounded
+lookup reads, and (test_cache) the catalog cache with no catalog read,
+the stepwise loader and the slot store.  test_scale also runs on the
+KonaOS XMEM catalog store (user/sdk/kres/konaos/kres_cache_xmem.c) and
+test_cache on the XMEM span (kres_xmem.c), over a host XMEM shim.
 
 The fixture and tool tests pin committed containers under
 tests/kres/fixtures/ (one mutable, one sealed): the tool's list, verify
@@ -35,7 +37,7 @@ KRES_SRC = os.path.join(ROOT, "user", "sdk", "kres", "src")
 KRES_INC = os.path.join(ROOT, "user", "sdk", "include")
 KRES_HOST_INC = os.path.join(ROOT, "user", "sdk", "kres", "host")
 ABI_INC = os.path.join(ROOT, "abi")
-TOOL = os.path.join(ROOT, "build", "host", "kres")
+TOOL = os.path.join(ROOT, "build-mk2", "sys", "host", "kres")
 TOOL_SRC = os.path.join(ROOT, "tools", "kres", "main.c")
 FIXTURES = os.path.join(ROOT, "tests", "kres", "fixtures")
 TESTS_KRES = os.path.join(ROOT, "tests", "kres")
@@ -55,12 +57,15 @@ HOST_TESTS = [
     "test_compact_seal",
     "test_random",
     "test_scale",
+    "test_cache",
 ]
 
 # test_scale again, on the KonaOS XMEM catalog store over the shim.
 XMEM_SHIM = os.path.join(TESTS_KRES, "xmem_shim")
 XMEM_STORE = os.path.join(ROOT, "user", "sdk", "kres", "konaos",
                           "kres_cache_xmem.c")
+XMEM_SPAN = os.path.join(ROOT, "user", "sdk", "kres", "konaos",
+                         "kres_xmem.c")
 
 # Pinned fixture facts (regenerate with the tool when the format or
 # the writer changes; the pins below are the contract).
@@ -113,9 +118,13 @@ def build_host_test(name, xmem=False):
     output = os.path.join(ROOT, "build", "host",
                           name + ("_xmem" if xmem else ""))
     os.makedirs(os.path.dirname(output), exist_ok=True)
-    extra_inc = ["-DKRES_TEST_XMEM", "-I" + XMEM_SHIM] if xmem else []
-    extra_src = ([os.path.join(XMEM_SHIM, "xmem_shim.c"), XMEM_STORE]
-                 if xmem else [])
+    # These host cases use the copy span. Native mapped destinations are
+    # exercised by test_kres_native; discard their unused sections here.
+    extra_inc = (["-DKRES_TEST_XMEM", "-I" + XMEM_SHIM,
+                  "-ffunction-sections", "-fdata-sections",
+                  "-Wl,--gc-sections"] if xmem else [])
+    extra_src = ([os.path.join(XMEM_SHIM, "xmem_shim.c"), XMEM_STORE,
+                  XMEM_SPAN] if xmem else [])
     command = (
         ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror"] + extra_inc
         + ["-I" + KRES_HOST_INC, "-I" + ABI_INC, "-I" + KRES_INC,
@@ -175,6 +184,8 @@ class KresHostTests(unittest.TestCase):
                          for name in HOST_TESTS}
         cls._binaries["test_scale_xmem"] = build_host_test("test_scale",
                                                            xmem=True)
+        cls._binaries["test_cache_xmem"] = build_host_test("test_cache",
+                                                           xmem=True)
 
     def run_test_binary(self, name):
         result = subprocess.run(
@@ -206,6 +217,12 @@ class KresHostTests(unittest.TestCase):
 
     def test_scale_on_the_xmem_store(self):
         self.run_test_binary("test_scale_xmem")
+
+    def test_cache(self):
+        self.run_test_binary("test_cache")
+
+    def test_cache_in_xmem(self):
+        self.run_test_binary("test_cache_xmem")
 
 
 class KresFixtures(unittest.TestCase):

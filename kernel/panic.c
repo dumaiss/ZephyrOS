@@ -10,6 +10,14 @@
 
 #include "kernel.h"
 
+/**
+ * Print PANIC and optional message, then DI and halt forever. message is
+ * borrowed and must remain readable under the current mapping; NULL prints
+ * only the prefix and newline. Common-resident code and its own literals
+ * survive DAT crossings, but an arbitrary caller string does not gain that
+ * guarantee. No cleanup, quiesce or return; DI masks IRQs, not NMI, and the
+ * existing writable stack is required.
+ */
 void panic(const char *message)
 {
 	early_console_puts("PANIC: ");

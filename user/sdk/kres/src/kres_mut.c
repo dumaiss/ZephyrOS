@@ -15,15 +15,21 @@
  * file-extension writes use it, so extending never disturbs whatever
  * the caller staged in the shared buffer.  Defined here, in the
  * mutation member, so a read-only program does not link it. */
+/**
+ * Immutable 512-byte zero source for extension/initialization, separate
+ * from shared caller staging.
+ */
 const uint8_t kres_zero_page[KRES_RECORD_SIZE];
 
 /* The growth policy's floor (design §5.3: the `minimum` term). */
 #define KRES_GROW_MIN 4u
 
-/* The mutation-capable install: kres_install plus the catalog store
- * and the read path's mutation-side hooks.  A program that never
- * mutates calls plain kres_install and links none of this member's
- * machinery. */
+/**
+ * Install borrowed adapter/context/cache pointers and mutation hooks
+ * without validating callbacks. Returns zero; tables and context must
+ * outlive all operations, and installation is serialized with every
+ * container/build call.
+ */
 int kres_install_mut(const struct kres_io *io,
 		     const struct kres_cache *cache, void *ctx)
 {
@@ -34,6 +40,11 @@ int kres_install_mut(const struct kres_io *io,
 	return 0;
 }
 
+/**
+ * Serialize container metadata into a zeroed 512-byte header and append its
+ * CRC. Caller supplies output storage and already validated format state;
+ * there is no I/O or ownership transfer.
+ */
 void kres_header_emit(const kres_container *c, uint8_t *header)
 {
 	memset(header, 0, KRES_RECORD_SIZE);
@@ -54,7 +65,11 @@ void kres_header_emit(const kres_container *c, uint8_t *header)
 	kres_put16(header + KRES_HDR_CHECK, kres_header_check(header));
 }
 
-/* Write the header record from `c`'s state and sync: the commit. */
+/**
+ * Serialize state, seek to header zero, require an exact record write and
+ * sync. A negative result can follow a changed on-disk header; adapter
+ * durability/atomic-write semantics are not established by this helper.
+ */
 static int header_commit(void *ctx, const kres_container *c)
 {
 	int result;
@@ -74,8 +89,11 @@ static int header_commit(void *ctx, const kres_container *c)
 	return kres_io->sync(ctx);
 }
 
-/* Write `count` zero records at `record` (creation): one record at a
- * time, from the const zero record. */
+/**
+ * Seek and write const zero pages for count records, refusing any nonexact
+ * transfer as EIO. Earlier file writes remain after failure; caller
+ * validates the record extent.
+ */
 static int zero_records(void *ctx, uint32_t record, uint32_t count)
 {
 	uint32_t i;
@@ -97,8 +115,11 @@ static int zero_records(void *ctx, uint32_t record, uint32_t count)
 	return 0;
 }
 
-/* The container creation: zero catalog areas A and B of
- * `catalog_records` records each, then the header, written last. */
+/**
+ * Validate dual-catalog capacity, truncate storage, zero both catalog areas
+ * and publish the header last. A refusal after truncation can leave an
+ * invalid/partial file; caller owns the already open adapter context.
+ */
 static int create_empty(void *ctx, uint16_t catalog_records)
 {
 	kres_container state;
@@ -125,6 +146,12 @@ static int create_empty(void *ctx, uint16_t catalog_records)
 	return header_commit(ctx, &state);
 }
 
+/**
+ * Open/create a path using installed context, initialize dual catalog areas
+ * and close on every checked outcome. Earlier initialization errors take
+ * precedence over ignored close errors; output may be partially
+ * overwritten.
+ */
 int kres_create_sized(const char *path, uint16_t catalog_records)
 {
 	int result;
@@ -146,6 +173,11 @@ int kres_create_sized(const char *path, uint16_t catalog_records)
 	return result;
 }
 
+/**
+ * Create a mutable container with one record in each catalog area; this
+ * uses the installed mutation-capable adapter and can truncate an existing
+ * path.
+ */
 int kres_create_container(const char *path)
 {
 	return kres_create_sized(path, 1u);
@@ -153,9 +185,12 @@ int kres_create_container(const char *path)
 
 /* --- catalog edits ------------------------------------------------------ */
 
-/* The entry index of `r` now: its position at `r->epoch`, or, after
- * entries moved (create, delete, rename), found again by its start
- * record - live extents never share one. */
+/**
+ * Resolve a stale entry index after an epoch change by matching the
+ * descriptor's start record. Missing relocated/deleted identity reports
+ * ENOENT; the scan updates index/epoch only on success. Multiple live
+ * descriptors are not kept coherent automatically.
+ */
 static int resource_index(kres_resource *r, uint16_t *out)
 {
 	kres_container *c = r->container;
@@ -183,7 +218,11 @@ static int resource_index(kres_resource *r, uint16_t *out)
 	return 0;
 }
 
-/* Rewrite `r`'s catalog entry from its descriptor state. */
+/**
+ * Resolve the descriptor entry, retain its name and rewrite extent/length
+ * fields. Mark dirty before the store put, so a put refusal can leave dirty
+ * state without a completed entry update.
+ */
 static int resource_store(kres_resource *r)
 {
 	uint8_t entry[KRES_ENTRY_SIZE];
@@ -206,11 +245,11 @@ static int resource_store(kres_resource *r)
 
 /* --- allocation --------------------------------------------------------- */
 
-/* The backing file only grows here: `end` bytes are made available by
- * writing zero records at the physical end (design §5.1 — `truncate`
- * never grows a file, the KonaOS provider would extend it with
- * undefined contents).  The callers overwrite the bytes they are about
- * to write. */
+/**
+ * Write explicit zero bytes from tracked file_size to end, updating
+ * file_size only after full success. A failed extension can already change
+ * physical bytes while tracked size remains old.
+ */
 static int extend_file(kres_container *c, uint32_t end)
 {
 	uint32_t at = c->file_size;
@@ -242,7 +281,10 @@ static int extend_file(kres_container *c, uint32_t end)
 	return 0;
 }
 
-/* The policy capacity: max(required, old + ceil(old / 2), minimum). */
+/**
+ * Return max(required, old+ceil(old/2), four records). The caller enforces
+ * record limits after this unsigned arithmetic.
+ */
 static uint32_t grown_capacity(uint32_t old_capacity, uint32_t required)
 {
 	uint32_t grown = old_capacity + (old_capacity + 1u) / 2u;
@@ -254,8 +296,11 @@ static uint32_t grown_capacity(uint32_t old_capacity, uint32_t required)
 	return capacity;
 }
 
-/* Allocate `count` records at `next_record`, advancing the mark.
- * Refuses the 65,535-record limit. */
+/**
+ * Reserve count records at the append mark, refuse the record limit, and
+ * publish mark/dirty immediately. This allocates logical space only; it
+ * neither writes nor zeroes file bytes.
+ */
 static int allocate_records(kres_container *c, uint32_t count,
 			    uint32_t *out)
 {
@@ -268,8 +313,16 @@ static int allocate_records(kres_container *c, uint32_t count,
 	return 0;
 }
 
-/* Move a resource's live bytes from `source` into the new extent at
- * `new_start`, zero-filling the newly exposed tail up to `new_used`. */
+/**
+ * Extend the destination, copy live source bytes through shared staging,
+ * then zero the exposed tail. Seek/nonexact I/O becomes EIO and partial
+ * output persists; remaining lengths narrow before chunk selection.
+ *
+ * Implementation walkthrough:
+ * 1. Extend destination before copying live source bytes.
+ * 2. Copy bounded staged chunks; an error leaves its prefix.
+ * 3. Zero newly exposed tail after all old live bytes are copied.
+ */
 static int copy_extent(kres_container *c, uint32_t source,
 		       uint32_t old_used, uint32_t new_start,
 		       uint32_t new_used)
@@ -277,10 +330,12 @@ static int copy_extent(kres_container *c, uint32_t source,
 	uint32_t at = 0u;
 	int result;
 
+	/* Phase 1 — Extend destination before copying live source bytes. */
 	result = extend_file(c, new_start * KRES_RECORD_SIZE + new_used);
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 2 — Copy bounded staged chunks; an error leaves its prefix. */
 	while (at < old_used) {
 		uint16_t chunk = (uint16_t)(old_used - at);
 
@@ -302,6 +357,7 @@ static int copy_extent(kres_container *c, uint32_t source,
 		at = (uint32_t)(at + chunk);
 	}
 	/* The zero-filled tail. */
+	/* Phase 3 — Zero newly exposed tail after all old live bytes are copied. */
 	while (at < new_used) {
 		uint16_t chunk = (uint16_t)(new_used - at);
 
@@ -320,9 +376,18 @@ static int copy_extent(kres_container *c, uint32_t source,
 	return 0;
 }
 
-/* Relocate a resource into a fresh extent of `new_capacity` records
- * (at least ceil(new_used / 512)); the old extent is abandoned and the
- * in-memory state and the cached entry move. */
+/**
+ * Resolve the old catalog identity before reserving a fresh extent;
+ * copy/zero it before changing the resource descriptor and cached entry.
+ * Failures can leave reserved/physical output; no general rollback restores
+ * the append mark or later catalog-store refusal.
+ *
+ * Implementation walkthrough:
+ * 1. Resolve the old identity before the append mark changes.
+ * 2. Reserve logical space and copy/zero payload; failures retain partial
+ * allocation/output.
+ * 3. Publish descriptor extent then update its working catalog entry.
+ */
 static int relocate(kres_container *c, kres_resource *r,
 		    uint32_t new_capacity, uint32_t new_used)
 {
@@ -331,10 +396,12 @@ static int relocate(kres_container *c, kres_resource *r,
 	int result;
 
 	/* Pin the entry first: it is found by the old start record. */
+	/* Phase 1 — Resolve the old identity before the append mark changes. */
 	result = resource_index(r, &index);
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 2 — Reserve logical space and copy/zero payload; failures retain partial allocation/output. */
 	result = allocate_records(c, new_capacity, &new_start);
 	if (result < 0) {
 		return result;
@@ -344,14 +411,28 @@ static int relocate(kres_container *c, kres_resource *r,
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 3 — Publish descriptor extent then update its working catalog entry. */
 	r->start_record = new_start;
 	r->allocated_records = new_capacity;
 	r->used_bytes = new_used;
 	return resource_store(r);
 }
 
-/* --- resources ---------------------------------------------------------- */
 
+/**
+ * Validate writable mutable state/name/capacity, reserve a logical extent
+ * and insert its sorted entry. On failure reset the append mark and attempt
+ * removal after failed put, ignoring removal status; earlier store shifts
+ * may remain. Optional r receives a borrowed resource only after insertion
+ * succeeds.
+ *
+ * Implementation walkthrough:
+ * 1. Validate mutable state, name and reservation before catalog mutation.
+ * 2. Reserve logical records before sorted insertion.
+ * 3. Insert and emit the entry; failed put attempts removal, ignoring
+ * rollback status.
+ * 4. Publish count/epoch/dirty and optionally fill the caller descriptor.
+ */
 int kres_create(kres_container *c, const char *name,
 		uint16_t capacity_records, kres_resource *r)
 {
@@ -361,6 +442,7 @@ int kres_create(kres_container *c, const char *name,
 	uint32_t start;
 	int result;
 
+	/* Phase 1 — Validate mutable state, name and reservation before catalog mutation. */
 	if (c == (kres_container *)0 || c->opened == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -378,11 +460,13 @@ int kres_create(kres_container *c, const char *name,
 	if (result != 0) {
 		return result > 0 ? -KOS_EEXIST : result;
 	}
+	/* Phase 2 — Reserve logical records before sorted insertion. */
 	result = allocate_records(c, capacity_records, &start);
 	if (result < 0) {
 		return result;
 	}
 	/* The sorted insertion: the later entries shift up one. */
+	/* Phase 3 — Insert and emit the entry; failed put attempts removal, ignoring rollback status. */
 	result = kres_cache->insert(c, pos, c->resource_count);
 	if (result == 0) {
 		kres_entry_emit(entry, (const uint8_t *)name,
@@ -398,6 +482,7 @@ int kres_create(kres_container *c, const char *name,
 		c->next_record = start; /* the allocation is undone */
 		return result;
 	}
+	/* Phase 4 — Publish count/epoch/dirty and optionally fill the caller descriptor. */
 	c->resource_count = (uint16_t)(c->resource_count + 1u);
 	c->epoch = (uint16_t)(c->epoch + 1u);
 	c->dirty = 1u;
@@ -407,9 +492,11 @@ int kres_create(kres_container *c, const char *name,
 	return 0;
 }
 
-/* One write's bounds and capacity: a write at the cursor, which must
- * not sit past the logical end; growth relocates when the bytes leave
- * the allocation. */
+/**
+ * Relocate only when end exceeds allocated capacity, using geometric growth
+ * and end as the relocated logical length. Caller validates resource/write
+ * bounds and retains any effects of a failed relocation.
+ */
 static int write_ensure(kres_resource *r, uint32_t end)
 {
 	kres_container *c = r->container;
@@ -426,6 +513,19 @@ static int write_ensure(kres_resource *r, uint32_t end)
 	return 0;
 }
 
+/**
+ * Require nonempty input and cursor at/before EOF, grow/extend as needed
+ * and write staged chunks. Cursor advances after all payload writes; growth
+ * or partial physical writes can precede an error, and a final
+ * catalog-store error follows descriptor changes.
+ *
+ * Implementation walkthrough:
+ * 1. Validate descriptor/input and cursor before growth.
+ * 2. Reserve/extend destination before writing the payload.
+ * 3. Write staged chunks; errors retain already emitted bytes.
+ * 4. Advance logical cursor after payload completion and store changed
+ * length.
+ */
 int kres_write(kres_resource *r, const void *src, uint16_t len)
 {
 	uint32_t at;
@@ -433,6 +533,7 @@ int kres_write(kres_resource *r, const void *src, uint16_t len)
 	uint16_t done = 0u;
 	int result;
 
+	/* Phase 1 — Validate descriptor/input and cursor before growth. */
 	if (r == (kres_resource *)0 || r->open == 0u ||
 	    r->writable == 0u || src == (const void *)0 || len == 0u) {
 		return -KOS_EINVAL;
@@ -441,6 +542,7 @@ int kres_write(kres_resource *r, const void *src, uint16_t len)
 		return -KOS_EINVAL; /* a write past the logical EOF */
 	}
 	end = (uint32_t)(r->cursor + len);
+	/* Phase 2 — Reserve/extend destination before writing the payload. */
 	if (end > r->used_bytes) {
 		result = write_ensure(r, end);
 		if (result < 0) {
@@ -454,6 +556,7 @@ int kres_write(kres_resource *r, const void *src, uint16_t len)
 		}
 	}
 	at = r->start_record * KRES_RECORD_SIZE + r->cursor;
+	/* Phase 3 — Write staged chunks; errors retain already emitted bytes. */
 	while (done < len) {
 		uint16_t chunk = (uint16_t)(KRES_RECORD_SIZE -
 			 (at & (uint32_t)(KRES_RECORD_SIZE - 1u)));
@@ -477,6 +580,7 @@ int kres_write(kres_resource *r, const void *src, uint16_t len)
 		done = (uint16_t)(done + chunk);
 		at = (uint32_t)(at + chunk);
 	}
+	/* Phase 4 — Advance logical cursor after payload completion and store changed length. */
 	r->cursor = (uint32_t)(r->cursor + len);
 	if (r->cursor > r->used_bytes) {
 		r->used_bytes = r->cursor;
@@ -488,6 +592,12 @@ int kres_write(kres_resource *r, const void *src, uint16_t len)
 	return len;
 }
 
+/**
+ * Write complete resource-relative records, growing and extending as
+ * necessary, then store descriptor metadata. Cursor is unchanged; used
+ * length and earlier output can advance before failure. Target signed
+ * byte-count representation bounds the useful result.
+ */
 int kres_write_records(kres_resource *r, uint16_t first_record,
 		       uint16_t record_count, const void *src)
 {
@@ -547,16 +657,30 @@ int kres_write_records(kres_resource *r, uint16_t first_record,
 	return (int)record_count * KRES_RECORD_SIZE;
 }
 
+/**
+ * Change logical length, relocating when capacity is exceeded or zeroing
+ * the exposed in-place tail when growing. Shrink retains capacity and
+ * clamps cursor. Final entry storage can fail after descriptor/output
+ * changes; no full rollback is implemented.
+ *
+ * Implementation walkthrough:
+ * 1. Validate writable descriptor before selecting growth policy.
+ * 2. Relocate beyond capacity or zero-fill growth within the old
+ * reservation.
+ * 3. Commit length/cursor fields before storing the catalog entry.
+ */
 int kres_resize(kres_resource *r, uint32_t used_bytes)
 {
 	uint32_t capacity_bytes;
 	int result;
 
+	/* Phase 1 — Validate writable descriptor before selecting growth policy. */
 	if (r == (kres_resource *)0 || r->open == 0u ||
 	    r->writable == 0u) {
 		return -KOS_EINVAL;
 	}
 	capacity_bytes = r->allocated_records * KRES_RECORD_SIZE;
+	/* Phase 2 — Relocate beyond capacity or zero-fill growth within the old reservation. */
 	if (used_bytes > capacity_bytes) {
 		uint32_t required = (used_bytes + KRES_RECORD_SIZE - 1u) /
 				    KRES_RECORD_SIZE;
@@ -596,6 +720,7 @@ int kres_resize(kres_resource *r, uint32_t used_bytes)
 			at = (uint32_t)(at + chunk);
 		}
 	}
+	/* Phase 3 — Commit length/cursor fields before storing the catalog entry. */
 	r->used_bytes = used_bytes;
 	if (r->cursor > used_bytes) {
 		r->cursor = used_bytes;
@@ -603,6 +728,12 @@ int kres_resize(kres_resource *r, uint32_t used_bytes)
 	return resource_store(r);
 }
 
+/**
+ * Require an open writable resource, retain capacity on non-growth
+ * requests, otherwise relocate live bytes into exactly the requested
+ * reservation. Cursor is retained; allocation/copy/store errors can have
+ * partial effects.
+ */
 int kres_reserve(kres_resource *r, uint16_t capacity_records)
 {
 	if (r == (kres_resource *)0 || r->open == 0u ||
@@ -615,6 +746,11 @@ int kres_reserve(kres_resource *r, uint16_t capacity_records)
 	return relocate(r->container, r, capacity_records, r->used_bytes);
 }
 
+/**
+ * Remove the named entry from the mutable working catalog and publish
+ * count/epoch/dirty after success. Physical payload is abandoned for later
+ * compaction; existing descriptors are not automatically closed.
+ */
 int kres_delete(kres_container *c, const char *name)
 {
 	uint16_t name_length;
@@ -645,7 +781,21 @@ int kres_delete(kres_container *c, const char *name)
 	return 0;
 }
 
-/* A rename moves the entry to the new name's sorted position. */
+/**
+ * Validate mutable state and both names, find their positions,
+ * remove/insert when ordering changes and put the renamed entry.
+ * Epoch/dirty are published last; store failures can leave partially
+ * shifted working catalog with no rollback.
+ *
+ * Implementation walkthrough:
+ * 1. Validate mutable state and both names before acquiring the source
+ * entry.
+ * 2. Find old and replacement positions; refuse duplicate names before
+ * shifts.
+ * 3. Store the renamed entry after any remove/insert shifts.
+ * 4. Publish epoch/dirty only after the final put; partial shifts have no
+ * rollback.
+ */
 int kres_rename(kres_container *c, const char *old_name,
 		const char *new_name)
 {
@@ -656,6 +806,7 @@ int kres_rename(kres_container *c, const char *old_name,
 	uint16_t pos;
 	int result;
 
+	/* Phase 1 — Validate mutable state and both names before acquiring the source entry. */
 	if (c == (kres_container *)0 || c->opened == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -667,6 +818,7 @@ int kres_rename(kres_container *c, const char *old_name,
 	if (old_length == 0xFFFFu || new_length == 0xFFFFu) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2 — Find old and replacement positions; refuse duplicate names before shifts. */
 	result = kres_search(c, old_name, (uint8_t)old_length, &index);
 	if (result != 1) {
 		return result == 0 ? -KOS_ENOENT : result;
@@ -699,10 +851,12 @@ int kres_rename(kres_container *c, const char *old_name,
 		}
 		index = pos;
 	}
+	/* Phase 3 — Store the renamed entry after any remove/insert shifts. */
 	result = kres_cache->put(c, index, entry);
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 4 — Publish epoch/dirty only after the final put; partial shifts have no rollback. */
 	c->epoch = (uint16_t)(c->epoch + 1u);
 	c->dirty = 1u;
 	return 0;
@@ -710,9 +864,11 @@ int kres_rename(kres_container *c, const char *old_name,
 
 /* --- the commit --------------------------------------------------------- */
 
-/* The capacity of a relocated catalog area: the larger area's
- * capacity doubled until `fill` records fit - or exactly `fill` when
- * the doubled extent would pass the record limit. */
+/**
+ * Double the larger catalog capacity until fill fits, falling back to exact
+ * fill near the record limit. This plans a logical reservation; the caller
+ * checks actual remaining space.
+ */
 static uint16_t catalog_grown(const kres_container *c, uint16_t fill)
 {
 	uint16_t capacity = c->catalog_records[0];
@@ -736,6 +892,21 @@ static uint16_t catalog_grown(const kres_container *c, uint16_t fill)
 	return capacity;
 }
 
+/**
+ * Sync written payload, store/sync the inactive catalog, then write/sync a
+ * header selecting it and publish clean state. c file_size can grow before
+ * success; failed header sync may follow changed disk bytes. Ordered
+ * commits depend on adapter durability and do not make in-place payload
+ * writes transactional.
+ *
+ * Implementation walkthrough:
+ * 1. Validate writable mutable state; a clean container only syncs.
+ * 2. Sync payload before preparing a replacement catalog selection.
+ * 3. Plan inactive-area growth in a copy while physical size tracking may
+ * advance.
+ * 4. Sync stored catalog before header publication.
+ * 5. Write/sync the selecting header before publishing the clean state.
+ */
 int kres_flush(kres_container *c)
 {
 	kres_container next;
@@ -744,6 +915,7 @@ int kres_flush(kres_container *c)
 	uint8_t inactive;
 	int result;
 
+	/* Phase 1 — Validate writable mutable state; a clean container only syncs. */
 	if (c == (kres_container *)0 || c->opened == 0u ||
 	    c->writable == 0u) {
 		return -KOS_EINVAL;
@@ -755,14 +927,16 @@ int kres_flush(kres_container *c)
 		return kres_io->sync(c->io_ctx);
 	}
 	/* Step 1: the payload bytes are written through already. */
+	/* Phase 2 — Sync payload before preparing a replacement catalog selection. */
 	result = kres_io->sync(c->io_ctx);
 	if (result < 0) {
 		return result;
 	}
 	/* Step 2: the whole sorted catalog into the inactive area -
 	 * relocated to the allocation mark when it is too small.  The
-	 * committed state changes only in `next`, so a failed flush
-	 * leaves `c` as it was and a retry repeats the same steps. */
+	 * selecting metadata changes in `next`; file_size in c can still
+	 * advance before success, and physical writes can precede an error. */
+	/* Phase 3 — Plan inactive-area growth in a copy while physical size tracking may advance. */
 	next = *c;
 	inactive = (uint8_t)(1u - c->active_area);
 	fill = kres_catalog_fill(c->resource_count);
@@ -792,12 +966,14 @@ int kres_flush(kres_container *c)
 			c->file_size = catalog_end;
 		}
 	}
+	/* Phase 4 — Sync stored catalog before header publication. */
 	result = kres_io->sync(c->io_ctx);
 	if (result < 0) {
 		return result;
 	}
 	/* Step 3: the header, with the area switched and the generation
 	 * advanced; the single commit point. */
+	/* Phase 5 — Write/sync the selecting header before publishing the clean state. */
 	next.active_area = inactive;
 	next.generation = (uint32_t)(c->generation + 1u);
 	next.file_size = c->file_size;

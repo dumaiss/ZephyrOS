@@ -18,7 +18,7 @@ Coverage:
   private kernel symbol references;
 * sample text of the monitor command surface is present in the image.
 
-Skipped when the packed monitor / images have not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import contextlib
@@ -39,14 +39,15 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import mapcheck  # noqa: E402
 import romfspack  # noqa: E402
 import exepack  # noqa: E402
-from maptools import evaluate, make_map, parse_c_header  # noqa: E402
+from maptools import evaluate, parse_c_header
+from test_validation_cli import NativeCLI  # noqa: E402
 
 DIAG_H = os.path.join(ROOT, "abi", "kos", "diag.h")
 RUNTIME_ASM = os.path.join(ROOT, "user", "sdk", "src", "diaggate.asm")
 CONSOLE_H = os.path.join(ROOT, "user", "sdk", "include", "kos", "console.h")
-MONITOR_JSON = os.path.join(ROOT, "build", "user", "monitor", "monitor.json")
-MONITOR_MAP = os.path.join(ROOT, "build", "user", "monitor", "monitor.map")
-SUBSYS_SYSTEM = os.path.join(ROOT, "systems", "subsystem.json")
+MONITOR_JSON = os.path.join(ROOT, "build-mk2", "sys", "user", "monitor", "monitor.json")
+MONITOR_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "monitor", "monitor.map")
+SUBSYS_SYSTEM = os.path.join(ROOT, "systems", "console-serial.json")
 PROD_SYSTEM = os.path.join(ROOT, "systems", "production.json")
 
 MONITOR_SOURCES = (
@@ -63,7 +64,7 @@ MONITOR_SOURCES = (
 # The complete module set of the linked monitor (proves nothing from the
 # kernel was dragged into the EXE link).
 MONITOR_MODULES = {
-    "kos_crt0", "kos_runtime", "kos_gate", "kos_diaggate",
+    "kos_crt0", "kos_runtime", "kos_gate", "kos_diaggate", "kos_segstart",
     "kos_ipcgate", "nsgate", "args", "console_io", "console_proto",
     "ipc", "monitor", "monitor_exec", "monitor_mem", "monitor_io",
     "hexfmt", "hexdump", "status", "exec",
@@ -171,14 +172,14 @@ class TestMonitorArtifacts(unittest.TestCase):
     def _read(self, rel):
         path = os.path.join(ROOT, rel)
         if not os.path.exists(path):
-            self.skipTest("%s missing; build it first" % rel)
+            self.fail("%s missing; build it first" % rel)
         with open(path, "rb") as fh:
             return path, fh.read()
 
     def test_manifest_declares_ordinary_exe_with_low_scratch(self):
         if not os.path.exists(MONITOR_JSON):
-            self.skipTest("the monitor manifest has not been built")
-        manifest = exepack.load_manifest(MONITOR_JSON)
+            self.fail("the monitor manifest has not been built")
+        manifest = exepack.load_manifest(MONITOR_JSON, board="mk2")
         self.assertEqual(manifest["entry"], "kos_entry")
         # The SDK's low-data area is 93 bytes: the scratch
         # and raw request blocks, the call block and the nsgate blocks.
@@ -187,14 +188,14 @@ class TestMonitorArtifacts(unittest.TestCase):
         self.assertEqual(manifest["scratch"]["size"], 16)
 
     def test_packed_monitor_matches_the_manifest_and_report(self):
-        _p, data = self._read("build/modules/monitor.exe")
+        _p, data = self._read("build-mk2/sys/modules/monitor.exe")
         _p, report_text = self._read(
-            "build/user/monitor/monitor.report.json")
+            "build-mk2/sys/user/monitor/monitor.report.json")
         report = json.loads(report_text)
         if not os.path.exists(MONITOR_JSON):
-            self.skipTest("the monitor manifest has not been built")
-        manifest = exepack.load_manifest(MONITOR_JSON)
-        fields, geo = exepack.validate_image(data)
+            self.fail("the monitor manifest has not been built")
+        manifest = exepack.load_manifest(MONITOR_JSON, board="mk2")
+        fields, geo = exepack.validate_image(data, "mk2")
         self.assertEqual(fields["image_size"], manifest["image_size"])
         self.assertEqual(fields["bss_size"], manifest["bss_size"])
         self.assertEqual(fields["stack_size"], manifest["stack_size"])
@@ -205,7 +206,7 @@ class TestMonitorArtifacts(unittest.TestCase):
         self.assertEqual(report["entry"]["symbol"], "kos_entry")
 
     def test_linked_map_contains_only_monitor_and_runtime_modules(self):
-        _p, raw = self._read("build/user/monitor/monitor.map")
+        _p, raw = self._read("build-mk2/sys/user/monitor/monitor.map")
         text = raw.decode("utf-8", "replace")
         modules = set()
         symbols = {}
@@ -230,10 +231,9 @@ class TestMonitorArtifacts(unittest.TestCase):
             self.assertLess(address, 0x2000)
 
     def test_romfs_images_store_the_same_monitor_bytes(self):
-        _p, packed = self._read("build/modules/monitor.exe")
-        rels = ["build-subsys-selftest/recovery.romfs"]
-        if os.path.exists(os.path.join(ROOT, "build", "recovery.romfs")):
-            rels.append("build/recovery.romfs")
+        _p, packed = self._read("build-mk2/sys/modules/monitor.exe")
+        rels = ["build-console-serial-selftest/sys/recovery.romfs",
+                "build-mk2/sys/recovery.romfs"]
         for rel in rels:
             _p, stream = self._read(rel)
             _h, entries = romfspack.parse_image(stream)
@@ -258,8 +258,7 @@ class TestMonitorArtifacts(unittest.TestCase):
         self.assertIn("sio", production["drivers"])
 
     def test_image_contains_the_monitor_command_surface(self):
-        _p, image = self._read("build-subsys-selftest/"
-                               "konaos-subsys-selftest.bin")
+        _p, image = self._read("build-mk2/konaos-mk2.bin")
         for marker in (b"KonaOS native monitor\r\n",
                        b"system: abi ",
                        b"ERR: ARG\r\n",
@@ -276,7 +275,7 @@ class TestMonitorArtifacts(unittest.TestCase):
                          b" romfs ", b"bank: current ", b" mask ",
                          b"irq: unexpected ", b" unclaimed ", b" last ",
                          b"boot: ", b" failed ", b" exit ",
-                         b"/system/monitor.exe"):
+                         b"/system/shell.exe"):
             self.assertIn(fragment, image,
                           "expected output fragment %r is not in the "
                           "image" % fragment)
@@ -331,31 +330,22 @@ class TestMonitorSourceDependencies(unittest.TestCase):
         self.assertIn("rst\t0x30", body)
 
 
-class TestM7MapcheckRules(unittest.TestCase):
-    def test_synthetic_map_with_m7_symbols_passes(self):
-        mapcheck.check_map(make_map())
+class TestNativeMapcheckRules(NativeCLI):
+    def test_map_with_diagnostic_symbols_passes(self):
+        result = self.run_tool("mapcheck")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_diag_driver_must_be_bank7(self):
-        text = make_map(symbols={"_kos_diag_mem_read": 0xE100})
-        with self.assertRaisesRegex(mapcheck.MapError, "bank-7"):
-            mapcheck.check_map(text)
+    def test_diag_routine_must_be_kernel_code(self):
+        self.symbol("_kos_diag_mem_read", 0xE100)
+        self.rejects("native fixed/cold code", "mapcheck")
 
     def test_diag_prefix_sweep(self):
-        text = make_map(symbols={"_kos_diag_future_driver": 0xE140})
-        with self.assertRaisesRegex(mapcheck.MapError, "bank-7"):
-            mapcheck.check_map(text)
+        self.map += "     0000E140  _kos_diag_future_driver fixture\n"
+        self.rejects("native fixed/cold code", "mapcheck")
 
     def test_missing_diag_symbol_rejected(self):
-        text = make_map(symbols={"_kos_diag_io_out": None})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "map has no diagnostic symbol"):
-            mapcheck.check_map(text)
-
-    def test_production_rejects_m7_acceptance_symbols(self):
-        text = make_map(symbols={"_m7_selftest_result": 0xC600})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "production image"):
-            mapcheck.check_map(text, production=True)
+        self.symbol("_kos_diag_io_out")
+        self.rejects("map has no diagnostic symbol", "mapcheck")
 
 
 class _ScriptedLink:
@@ -395,81 +385,6 @@ class _CapturedOutput:
         pass
 
 
-class TestSubsystemSmokeMode(unittest.TestCase):
-    """--mode subsystem/process/exe2: the boot-log gate, the interactive Q
-    step at the monitor prompt, and the exit-line finish.  The monitor
-    session itself is replayed end to end by tests/test_subsys_sim.py and
-    tests/test_process_sim.py."""
-
-    def transcript(self, mode="subsystem"):
-        import serial_smoke
-        return (
-            serial_smoke.BANNER
-            + serial_smoke.CONSOLE_DRIVER_OK
-            + b"".join(serial_smoke.SUBSYS_GROUPS[mode])
-            + b"KonaOS native monitor\r\n"
-            + serial_smoke.SUBSYS_PROMPT
-            + serial_smoke.SUBSYS_EXIT
-            + b"\r\n"
-        )
-
-    def run_main(self, payload, timeout=0.05, mode="subsystem"):
-        import serial_smoke
-
-        fake = types.ModuleType("serial")
-        fake.EIGHTBITS = 8
-        fake.PARITY_NONE = "N"
-        fake.STOPBITS_ONE = 1
-        fake.SerialException = type("SerialException", (Exception,), {})
-        link = _ScriptedLink(payload)
-        fake.Serial = lambda **kwargs: link
-        previous = sys.modules.get("serial")
-        sys.modules["serial"] = fake
-        out, err = _CapturedOutput(), io.StringIO()
-        try:
-            with contextlib.redirect_stdout(out), \
-                    contextlib.redirect_stderr(err):
-                code = serial_smoke.main(
-                    ["--mode", mode, "--port", "FAKE",
-                     "--timeout", str(timeout)])
-        finally:
-            if previous is None:
-                del sys.modules["serial"]
-            else:
-                sys.modules["serial"] = previous
-        return code, out.text.getvalue(), err.getvalue(), link
-
-    def test_complete_transcript_sends_q_and_passes(self):
-        code, out, err, link = self.run_main(self.transcript())
-        self.assertEqual(code, 0, err)
-        self.assertEqual(b"".join(link.written), b"Q",
-                         "the tool must send exactly one Q at the prompt")
-        self.assertIn("serial_smoke: OK", out)
-
-    def test_each_image_mode_checks_its_own_groups(self):
-        for mode in ("process", "exe2"):
-            code, out, err, _link = self.run_main(self.transcript(mode),
-                                                  mode=mode)
-            self.assertEqual(code, 0, err)
-            self.assertIn("serial_smoke: OK", out)
-        # The exe2 mode wants its v2 outcome line too.
-        code, _out, _err, _link = self.run_main(self.transcript("process"),
-                                                mode="exe2")
-        self.assertEqual(code, 1)
-
-    def test_incomplete_boot_log_fails_without_sending_q(self):
-        import serial_smoke
-
-        payload = (serial_smoke.BANNER
-                   + serial_smoke.CONSOLE_DRIVER_OK)
-        code, _out, err, link = self.run_main(payload)
-        self.assertEqual(code, 1)
-        self.assertEqual(link.written, [],
-                         "no command may be sent before the boot log is "
-                         "complete")
-        self.assertIn("was not observed", err)
-
-
 class TestProductionSmokeMode(unittest.TestCase):
     """--mode normal (make smoke-hardware): the production boot contract.
 
@@ -487,7 +402,7 @@ class TestProductionSmokeMode(unittest.TestCase):
                 + diagnostics
                 + serial_smoke.CONSOLE_DRIVER_OK
                 + serial_smoke.MONITOR_BANNER
-                + serial_smoke.SUBSYS_PROMPT)
+                + serial_smoke.MONITOR_PROMPT)
 
     def run_main(self, payload, timeout=0.05, quiet=0):
         import serial_smoke

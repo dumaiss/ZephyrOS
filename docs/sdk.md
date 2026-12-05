@@ -1,1650 +1,205 @@
-# The KonaOS SDK
+# SDK contracts and native program structure
 
-The only supported way to build a native KonaOS program: the tree's own
-copy in `user/sdk/`, or the packaged standalone SDK (`make sdk`, section
-11), which needs no OS source. A program is C with
-`int main(int argc, char **argv)` and one line in a Makefile: no entry
-assembly, no hand-written manifest, no kernel header, no hosted C library.
+## Building native programs
+
+A native program starts with a C entry point, a list of source files and a stack reservation. The SDK supplies startup, libraries, placement tools and the EXE packer. Start with a permanent program, then declare zones if code or assets need more backing than fits in the working map. The [development guide](development.md#application-development) and [tutorials](tutorials.md) walk through building and running an example.
+
+### The native programming model
+
+A KonaOS application is an independently built executable, not a collection of functions statically linked into the operating system. It has a process identity, a working memory image, a permanent stack and resources that belong to that process. It invokes services through the native ABI, normally using SDK wrappers, and releases its resources when it exits. The shell can launch it synchronously and resume when it terminates.
+
+The SDK exists to make that model practical in C. A simple program should not need to know physical page numbers, the driver-domain layout or how to preserve the map when entering a syscall. It can work with a file handle, request a timer reading or call a graphics operation. The libraries supply the appropriate native crossing or direct device path. When an application grows beyond permanent memory, the same SDK adds explicit placement, segments and mapped data without requiring the application to manage the LS612 entries directly.
+
+There are two useful levels of knowledge for an application developer. The first is the public contract: what a function accepts, what its return value means and which object it owns or borrows. The second is residency: which code, stack and data must remain reachable while a zone changes or a callback runs. The latter is rarely important for a small entirely permanent program, but becomes central when using CODE segments, DATA views or timer-delivered audio. See [memory](memory.md) for the complete explanation of those mechanisms.
+
+## Services available to an application
+
+Applications use typed handles and ordinary files, with optional exclusive graphics/audio/serial paths. Programs can stay permanent or use named CODE/DATA segments and logical zones. Application policy belongs in SDK/application code; the nucleus mediates mapping, process resources and provider calls.
+
+The application's normal route to the system is through typed handles and SDK library calls. Binding a file or a device obtains a process-local object identity. A buffered stream adds convenience above the FILE protocol. The graphics and sound libraries use negotiated direct device paths during exclusive ownership, allowing them to render without a syscall for every pixel or register update. Their policies and buffers remain local to the application rather than enlarging the resident nucleus for every native program.
+
+For a portable application, the meaningful dependency is on the public protocol or library contract. Direct I/O and mode-specific assets have additional dependencies on the negotiated backend. A program should check capabilities and choose an appropriate path rather than assume that a particular set of ports always denotes a particular device.
+
+## Libraries and placement tools
+
+| Component | Purpose |
+|---|---|
+| [Program rule](../mk/kos.mk) | `exe_program`, compiler/link roots, library selection and placement options |
+| [Startup](../user/sdk/src/crt0.asm) | Initialize supported runtime state, split raw tail and call main/exit |
+| libkos / klibc | Syscall/protocol wrappers, buffers, readers and compact C support |
+| libgfx / libsnd | Exclusive device policy and resident/direct hot paths |
+| libtui / widgets | Logical text surface and controls |
+| libkres | Named resources, adapters, caches and staged loads |
+| [SDK packer](../tools/sdkpack.py) | Standalone headers, libraries, tools and rules |
+
+The native placement pipeline links program/library members, derives areas/relocations, classifies permanent/segment closure and emits CODE veneers plus manifests before packing. Explicit pointer-member metadata covers callback tables that ordinary call relocations cannot discover. Module placement is therefore a runtime visibility contract, not just size optimization.
+
+### Build-time placement is part of the application architecture
+
+The build tools have a job beyond compiling C and producing a flat binary. They know the logical addresses at which the program's permanent and segmented code will run. They can derive call and data relationships from object files, select library members, construct the needed CODE veneers and check that each segment fits the zone for which it was linked. The resulting EXE describes the image and its storage requirements to the loader.
+
+```text
+ C / assembly + library members
+                |
+            compile/link
+                |
+    classify permanent closure and segments
+                |
+       generate CODE veneers and layout
+                |
+        validate and pack native EXE
+                |
+      loader creates process and segment objects
+```
+
+This is what makes ordinary C call syntax usable for many calls across CODE segments: the placement pipeline inserts the permanent crossing machinery before producing the final executable. It cannot infer every possible function-pointer relationship from ordinary direct call relocations, which is why callbacks and pointer-member metadata have explicit placement rules. A map report is valuable not merely for fitting code, but for understanding which instructions will be reachable when those calls execute.
+
+The SDK's static archives also allow an application to select the functionality it needs. A command-line utility should not carry graphics rendering or the tracker decoder simply because those libraries exist. Selecting additional capabilities increases the linked code and data closure, and some of that closure must remain permanent when a callback uses it.
+
+### Build a program against an installed SDK
+
+For a source file `hello.c` in the project directory, set `KOS_SDK_ROOT` to the extracted kit and include its application rule in the Makefile.
+
+```make
+include $(KOS_SDK_ROOT)/mk/kos.mk
+$(eval $(call exe_program,hello,.,hello.c,STACK=256))
+```
+
+Run `make hello`. Inspect `build/user/hello.exe` with the kit's `tools/exepack.py dump` command. The map and placement report show which members linked and which must remain permanent. The standalone kit includes the [text UI manual](tui.md) under its package filename alongside the SDK and EXE references.
+
+### What a small application needs
+
+A permanent application can begin with an ordinary entry routine. The SDK startup supplies the C runtime boundary, interprets the argument tail and exits through the native process interface when the routine returns.
 
 ```c
-#include "kos.h"
-
-int main(int argc, char **argv)
+int main(void)
 {
-	printf("Hello, KonaOS!\r\n");
-	return 0;
+    /* Perform application work through SDK libraries. */
+    return 0;
 }
 ```
 
-```make
-$(eval $(call exe_program,hello,user/sdk/examples,hello.c,STACK=256,STAGE=1))
-```
+The useful next step is to include the appropriate SDK header for the work the program actually does. The tutorials provide concrete working examples of console I/O, file operations and packaging; there is no need to begin with a manually marshaled RST call. Use the EXE packer's dump and the linked map to distinguish the code that became part of the program from the facilities offered by the complete SDK.
 
-The ABI is in `docs/abi.md`, the container format in
-`docs/exe-format.md`.
+When the program runs under MAME, it is still the same native EXE consuming the system's public interfaces. Emulator staging and the OS image are development prerequisites, not parts of the application's source or its runtime ABI.
 
-## 1. Layout
+## Public interfaces
 
-```text
-abi/kos/                  the public ABI (one copy for every build)
+Include [kos.h](../user/sdk/include/kos.h) and appropriate public SDK headers. The build puts the ABI include root before wrapper headers so quoted `kos/...` references resolve correctly; clients do not include nucleus-private `abi/` paths.
 
-user/sdk/
-  include/kos.h           the umbrella header a program includes
-  include/kos/            console.h fs.h ipc.h process.h diag.h seg.h
-                          xmem.h timer.h mouse.h sound.h joy.h serial.h
-                          gfx.h
-  include/klibc/          string.h fmt.h stdarg.h
-  src/crt0.asm            startup: the startup block, argv, main, exit
-  src/runtime.asm         the fixed low-data area, the shared scratch, the error mapper
-  src/gate.asm            exit, getinfo and reboot gates
-  src/ipcgate.asm         the call gate
-  src/nsgate.asm          the bind, unbind, list and exec blocks
-  src/diaggate.asm        the diagnostic gates
-  src/xmemgate.asm        extended memory and the aperture helpers
-  src/sdcc_calls.asm      SDCC's indirect-call trampolines
-  src/bcall.asm           ___sdcc_bcall_ehl, the banked-call trampoline
-  src/args.c              startup(), splitargs()
-  src/ipc.c               call, bind, unbind, list, chdir, getcwd
-  src/fs.c                open, read, write, seek, sync, stat, mkdir, ...
-  src/truncate.c          truncate
-  src/exec.c              run()
-  src/xmem.c              xalloc and friends
-  src/seg.c               seginfo, segmap, farcall, farmap, blob
-  src/xload.c             xload()
-  src/console_proto.c     the CONSOLE protocol client
-  src/console_io.c        console_puts, getchar, console_readline
-  src/timer.c             the TIMER protocol client: timer_open, timer_now,
-                          timer_us, timer_wait_us
-  src/mouse.c             the MOUSE protocol client: mouse_open,
-                          mouse_read, mouse_init, mouse_track; the
-                          pointer: pointer_open, pointer_move,
-                          pointer_hide
-  src/key.c               the keyboard key decoder: key_pending,
-                          key_poll, key_reset (key_get.c: key_get)
-  src/joy.c               the JOY protocol client: joy_open, joy_close,
-                          joy_read_call
-  src/joy_read.asm        joy_read, the direct latch read
-  src/joy_decode.c        joy_dirs, joy_key: the two readings of a byte
-  src/serial.c            the SERIAL hold: serial_hold, serial_release
-  src/serial_io.asm       serial_rts, serial_getc_wait, serial_putc,
-                          serial_write: the held port, directly
-  src/klibc/              one archive member per function
-  src/kos_internal.h      SDK-private glue (not for programs)
-  exe.mk                  the in-tree wrapper: sets the in-tree roots, builds
-                          libkos from src/, includes mk/kos.mk
-  tui/                    the TUI SDK: libtui and libtui_widgets (tui.md)
-  widgets/                the widget layer's sources (part of the TUI SDK)
-  gfx/                    the graphics SDK: libgfx (gfx-sdk.md)
-    src/gfx.c             gfx_open, gfx_close, gfx_get_info, the state
-    src/gfx_mode.c        gfx_set_mode, gfx_display_enable, gfx_show_page,
-                          gfx_wait_vblank, gfx_wait
-    src/gfx_palette.c     gfx_set_palette
-    src/gfx_font.c        the 6x8 RAM font, the text pages, text_width
-    src/gfx_font4.c       the 4x6 RAM font, the glyph calls' dispatch
-                          (font + stale marks)
-    src/gfx_atlas.c       gfx_text_atlas: the atlas layout
-    src/gfx_pointer.c     gfx_pointer_shape, the pointer's table install
-    src/backends/v9958/   the V9958 backend: the drawing, in assembly
-      gfx_cmd.asm         gfx_begin/end/flush, gfx_clear, gfx_fill_rect,
-                          gfx_copy_rect, gfx_rect/line/point, the issue
-      gfx_ellipse.asm     gfx_ellipse, gfx_fill_ellipse
-      gfx_text.asm        gfx_text, gfx_text_n, the scanline emit
-      gfx_atlas_draw.asm  transparent text: the atlas builds and copies
-      gfx_upload.asm      gfx_upload_begin/write/end (pixel streaming)
-      gfx_pointer.asm     gfx_pointer_show, gfx_pointer_hide
-      v9958_gfx.c         mode, display, page switch and palette setup
-      v9958_io.asm        the setup's port I/O, the font transposes,
-                          the R#1 and pointer state bytes
-  template/               the copyable minimal program (Makefile, hello.c)
-  examples/               hello, fardemo, fardata, files
-
-mk/kos.mk                 the program build rule (shipped in the SDK)
-user/monitor/             the monitor and its private helpers
-user/shell/               the native shell (main, parse, path, lookup,
-                          builtin, fscmd, banner, logo - the banner's
-                          logo lives in logo.c, generated from
-                          konaos-logo-80x46.lmmc by tools/g6pack.py)
-user/helloworld/          the demo image's Makefile and README
-```
-
-## 2. Include rules
-
-A program compiles with exactly:
-
-```text
-sdcc -mz80 -c --nostdinc --Werror -I abi -I user/sdk/include -I <program dir>
-```
-
-- `#include "kos.h"` is the only header a program needs. It pulls in
-  `kos/console.h`, `kos/fs.h`, `kos/ipc.h`, `kos/process.h`, `kos/seg.h`,
-  `kos/xmem.h`, `klibc/string.h`, `klibc/fmt.h` and `klibc/stdio.h`. The
-  diagnostic wrappers are not included: a program that needs them includes
-  `kos/diag.h` itself, as the monitor does. `kos/stream.h` is the same
-  deal for the stream measurement and planning calls (section 6.10).
-- The SDK's `kos/*.h` headers include the matching `abi/kos/*.h` header,
-  so each ABI declaration exists once. SDCC resolves a quoted include in
-  the including file's directory first, which is how `kos/fs.h` reaches
-  `abi/kos/fs.h` and not itself.
-- A program may include its own headers, and a test program may add a
-  narrow include root with `INCLUDES=`.
-- A program never includes `kernel/`, `drivers/`, `formats/` or
-  `platform/`: no `-I` is given for them, and `tests/test_sdk.py` resolves
-  every quoted include of every program to prove it.
-- There is no hosted C library: `--nostdinc` plus `klibc` (section 5). No
-  `malloc`, no stdio streams, no floating point, no POSIX emulation.
-
-## 3. The build rule: `exe_program`
-
-```make
-include user/sdk/exe.mk          # in the tree; the standalone SDK includes mk/kos.mk
-$(eval $(call exe_program,NAME,DIR,SOURCES[,OPTION=VALUE ...]))
-```
-
-`SOURCES` are relative to `DIR`; `.c` goes through SDCC, `.asm` through
-`sdasz80`. The rule links crt0 and the runtime object, then the program,
-then any `LIBS=` archives in their declared order, then `libkos.lib`;
-derives the manifest from the link map; and packs and validates
-`build/user/NAME.exe`. Intermediates go to `build/user/NAME/`, so programs
-build in parallel. Each declaration also defines a `NAME` target.
-
-| option | default | meaning |
-|---|---|---|
-| `STACK=N` | `256` | the stack reservation |
-| `SCRATCH=SYM:SIZE` | `kos_scratch:16` | the scratch symbol the packer must find in `0100h-1FFFh`; `SCRATCH=` declares none |
-| `ENTRY=SYM` | `kos_entry` | the entry symbol |
-| `NO_CRT0=1` | off | link no crt0; `ENTRY` names the program's own entry |
-| `LOWBASE=ADDR` | `0x0100` | base of the SDK's 93-byte fixed low-data area |
-| `CODEBASE=ADDR` | `0x015D` | base of code, just after the low-data area |
-| `STAGE=1` | off | copy the packed program into the image's module directory so a system file's `store` can name it |
-| `INCLUDES=a:b` | empty | extra include roots, for program-owned headers |
-| `LIBS=a:b` | empty | optional SDK libraries in link order; each resolves to `lib/lib<name>.lib` (or the corresponding in-tree archive) |
-| `TUI_GRID=CxR` | `85x26` | the libtui capacity: `tui` in `LIBS` links `lib/libtui_<C>x<R>.lib` (`128x35`), or `libtui.lib` for `85x26`; any other grid is a build error |
-| `RESIDENT=SRC:SRC` | none | sources that stay resident: event handlers and anything else that must run while a far segment is mapped (architecture 7.2) |
-| `PLACE=MOD=ZONE:…` | none | placement pins, colon separated: a program source (`view.c=far1`) or a library member (`libgfx.lib(gfx_text.rel)=home`) pinned to `resident`, `home` or `farN`. The member form is written as shown, parentheses included, with no shell quotes: the rule quotes each pin. A library built for another grid is named by its archive (`libtui_128x35.lib(tui_mouse.rel)`) |
-| `FAR1=SRC:SRC` … `FAR4=SRC:SRC` | none | hand-declared far-code sources of segment n, linked at `8000h` (section 6.6); such a program is not placed |
-| `DATA1=SRC:SRC` … `DATA4=SRC:SRC` | none | far-data sources of data segment n, linked at `8000h` (section 12) |
-| `BLOBS=a.bin:b.bin` | none | binary payloads bundled as plain data segments (at most 32 KiB each) |
-| `SEGMENTS=FILE` | none | a hand-written JSON segment table, instead of the generated one |
-
-The TUI libraries are optional SDK archives: `LIBS=tui` links the core
-`libtui`, and `LIBS=tui_widgets:tui` links the procedural widget archive
-before its core dependency.  Include `tui.h` for the core and
-`tui_widgets.h` for widgets.  The application guide is
-[tui.md](tui.md); a program that uses neither library pays no TUI code or
-data cost.
-
-The graphics SDK is the same deal: `LIBS=gfx` links `libgfx`, whose
-program includes `kos/gfx.h` and calls `gfx_open` to take `/dev/video`
-exclusively.  The design is [gfx-sdk.md](gfx-sdk.md); a program that
-uses no graphics pays no gfx code or data cost.
-
-The sound SDK follows the same shape: `LIBS=snd` links `libsnd`, whose
-program includes `kos/snd.h` and calls `snd_open` to hold `/dev/sound`
-exclusively.  The design is [snd-sdk.md](snd-sdk.md).  Notes compile
-into per-voice bytecode programs at the call, the assembly tick engine
-steps them through fixed per-voice descriptors (one envelope step per
-logical tick, a 16-tick catch-up cap). Each voice compares and writes its
-own changed registers in voice order; there is no changed-slot queue or
-second flush walk. The costs, in T-states on the emulated 10 MHz CPU
-with interrupts taken out (tests/test_snd.py pins them; the simulator
-charges a conditional branch its taken cost): a tick with 12 waiting
-voices about 207, 12 voices each stepping an attenuation about 9,990
-(about 830 per voice), 12 notes starting about 18,600, one active step
-plus one DIRECT byte about 1,770 over the idle tick, a four-chip
-invalid-shadow rewrite about 4,550 inside its tick, and a ZVG wait tick
-about 230 with about 27 per byte of a write run. The descriptors and the
-level table's copy use 768 bytes of RAM.
-Pre-rendered ZVGC v1/v2 streams (`snd_zvg_*`) play from a borrowed
-reader through a 256-byte ring: `snd_service` prefetches in the
-foreground, the assembly decoder consumes complete commands on the
-tick, and the application times ticks with `snd_timer_period`; a
-program that uses no sound pays no snd code or data cost.
-
-ZTR songs use the same borrowed-reader model through `snd_ztr_*`.
-Call `snd_ztr_open`, then `snd_ztr_prepare` (order 0), then
-`snd_ztr_play`.  Deliver elapsed timer counts to `snd_tick` and call
-`snd_service` only from the foreground.  Two 1,024-byte order buffers
-hold the current and the next order's raw pattern streams (a 64-byte
-table of per-channel cursors, then the streams); `snd_service` refills
-one order per call, and the assembly tick decodes each channel's due
-event through its cursor, so no C decode runs per tick.  A missing due
-order at an order change mutes the song and enters
-`SND_ZTR_UNDERRUN`; foreground service automatically resumes playback
-at that order's first row once its buffer is published.  Pause/resume
-holds and restores musical state, while stop silences the reserved
-voices and releases their mask.  The source is borrowed and must
-remain open until `snd_ztr_close`.
-
-The ZTR tick is assembly from cursor decode through PSG output and
-makes no reader call.  Across the complete 3,000-tick validation
-windows, the medians are 17,139 (Night Market) and 11,133
-(RunawayCircuit) T-states and the worst ticks 59,343 (36% of a
-166,667-T-state 60 Hz frame) and 108,945 (65%).  Both worst ticks
-exceed the 25% reporting threshold; the validation record contains
-their profiles and preserves oracle semantics.  Opening a song
-validates whole 255-byte windows with one reader call per window; it
-is currently dominated by the largest-order scan and exceeds the
-5,000,000-T-state target (see the validation record's profile).
-The resident ZTR state includes bounded orders, instruments/macros, a
-compacted pattern directory, divisor/loudness/channel pages and the
-two order buffers; pattern streams remain in the source.
-
-The shared read-at view is [kos/reader.h](include/kos/reader.h):
-`kos_reader_t` borrows a source and reads it absolutely (`read_at`,
-exact `size`, never closing it), and `kos_reader_read_full` retries
-short reads until a range is complete.  The four adapters are
-`kos_reader_from_handle`, `kos_reader_from_stdio`,
-`kos_reader_from_kres` and `kos_reader_from_memory` (the handle and
-memory constructors take a small caller-owned descriptor).  Each
-adapter is its own archive member: including the header links nothing,
-the memory member needs no other library, the handle member uses the
-native file wrappers, the stdio member uses the buffered streams, and
-the KRES member lives in `libkres` (`LIBS=kres`), so a program pays
-only for the sources it reads.
-
-The drawing pieces hang off the same library, and every routine that
-draws or moves pixels is assembly, from the entry point to the port
-(gfx-sdk.md 2.6).  `gfx_clear`, `gfx_fill_rect` and `gfx_copy_rect`
-are the rectangle primitives (HMMV/HMMM; a copy chooses its direction
-from the rectangles' overlap, and source or destination may sit on the
-off-screen page).  A drawing call validates, builds the V9958's
-register block and issues it as it returns; `gfx_begin`/`gfx_end`/
-`gfx_flush` instead queue the ready blocks (32 of them, flushed in
-order when full), which costs a copy per command and buys only the
-deferral.  `gfx_upload_begin`, `gfx_upload_write` and
-`gfx_upload_end` stream a rectangle's pixels straight to VRAM through
-the data port (any chunk length, one address per row, the exact byte
-count enforced), and `gfx_set_palette` programs the 16-colour mode's
-palette.  `gfx_text` and `gfx_text_n` draw a string with a style: the
-colours, a `font` (the built-in 6x8 CP850, or the 4x6 that fits 128
-columns in the 16-colour mode) and a `flags` word; a zeroed style is
-opaque 6x8.  Opaque text is scanline-major: one VRAM address per
-scanline of the string, then an inner loop streams every glyph's
-bytes - the code indexes the font's row page, whose byte indexes the
-colour pair's expansion table, built when the pair changes - and
-`gfx_text_width` measures a string in the font's pixels (6 or 4 per
-glyph).  `GFX_TEXT_TRANSPARENT` draws only each glyph's foreground:
-`gfx_text_atlas` hands libgfx an off-screen band, a font and a glyph
-range, and each glyph is one LMMM with transparency (TIMP) from an
-atlas of its colour, so colour-0 pixels leave the screen untouched.
-The band must lie whole in one page's spare lines (212-255 or
-468-511) and hold one atlas; an atlas is built on its colour's first
-transparent use (one opaque string per atlas row) and rebuilt least
-recently used when the band is full, and a glyph redefined since the
-atlas was built is redrawn into every atlas at its next use, alone.
-`gfx_font_set_glyph(font, code, rows)` installs a glyph (the low six
-bits of each 6x8 row, the low four of each 4x6 row) into the font's
-RAM copy, `gfx_font_reset_glyph` restores one glyph and
-`gfx_font_reset` restores them all.  The shapes of gfx-sdk.md section
-8.1 take an `enum gfx_op` (COPY or XOR) each: `gfx_rect` is four LINE
-commands with each corner plotted exactly once, `gfx_line` and
-`gfx_point` are one LINE or PSET from the endpoint coordinates,
-`gfx_fill_ellipse` and `gfx_ellipse` walk the midpoint ellipse
-incrementally and draw one span per scanline (COPY an HMMV over its
-whole bytes with an LMMV for an odd 16-colour end dot, XOR an LMMV) -
-the outline ellipse is the fill's boundary, at most two
-non-overlapping pieces per scanline, so an XOR ellipse drawn twice
-restores everything - and `gfx_fill_rect` takes the op, with HMMV for
-an aligned COPY and the per-pixel LMMV otherwise.  In YJK only an
-aligned COPY `gfx_fill_rect` is accepted; the other shapes are
--KOS_ENOTSUP.  `GFX_MODE_256x212_YJK_YAE` mixes a YJK picture with
-16-colour palette pixels (gfx-sdk.md section 6.1): every call takes a
-palette index, and a drawing changes only bits 7-3 of a four-pixel
-group it covers in part (an AND 07h then an OR per COPY command, one
-EOR per XOR), so the picture around it keeps its colour; opaque text
-widens the string to its outer group edges in the background colour,
-transparent text is an AND from a mask atlas then an OR from its
-colour's, and copies and uploads move whole groups.
-
-The costs, on the emulated 10 MHz CPU in T-states of CPU time with the
-command engine's waits taken out (the simulator's V9958 peer
-timestamps every register and status access; tests/test_gfx.py pins
-them, tests/gfxprof.py profiles them), in the 16-colour mode: one
-`gfx_fill_rect` ~1,850, one `gfx_line` ~1,700 (a 128-segment polyline
-~262,000 with its caller's loop), a filled circle of radius 50
-~274,000 and its outline ~315,000; a full 128-glyph 4x6 row ~76,000
-(~590 per glyph) cached or with a fresh colour pair, 8 opaque 6x8
-glyphs ~12,300, a call of 4 transparent glyphs ~8,200 (their LMMMs
-run on the VDP), a 95-glyph atlas build ~73,000 - a once-per-
-colour cost - and the stale redraw of a redefined glyph into seven
-atlases ~46,000.  The 4x6 font's RAM pages are made at its first use
-(~75,000 once).
-
-Drawing is asynchronous: the backend waits for the VDP's command
-engine before it starts each command, not after, so `gfx_end` (and a
-call outside a batch) returns with the VDP still drawing and the CPU
-runs while it finishes; every CPU VRAM path - the upload, the text
-stream, an atlas build, the palette, a mode set, a page switch,
-`gfx_close` - waits for the engine first, so it can never race a
-running command.  `gfx_wait` waits for the last command to finish, for a program that reads VRAM
-or times its frame.  Both drawing modes hold two 256-line pages, and
-`gfx_show_page(0|1)` switches the displayed page at the next vertical
-blank (it waits for the engine and the retrace, then writes R#2 -
-atomic, no tearing; `gfx_get_info` reports the shown page);
-`gfx_wait_vblank` waits for the start of the next retrace, for a
-frame loop or a partial present: draw a band on the hidden page
-(y + 256 for page 1), then `gfx_wait_vblank()` and `gfx_copy_rect`
-it onto the shown page - the ~3.2 ms blank holds about two
-full-width 16-colour rows of copy (measured on the board); small items
-that change often (meters, counters, a scope) are drawn in place on
-the shown page right after `gfx_wait_vblank()` instead.
-Pictures come prepared: the
-KIMG v1 format (`kos/kimg.h`) carries a header, an optional palette and
-the payload in the mode's packing, `tools/kimg.py` converts
-PNG/JPEG to it on the host (with Pillow; `--mode yae` for the YJK+YAE
-mode), or wraps already encoded G6/G7/YJK/YAE
-bytes with `kimg.py pack` (no Pillow), and `pview.exe` (UserSoftware/PView)
-displays a picture file; the design is gfx-sdk.md sections 10-17.
-`convert` optionally selects nearest/box/Lanczos resampling, unsharp masking,
-and an optimized YJK chroma/luminance search. Defaults remain nearest, no
-sharpening and fast YJK; quality options do not change KIMG v1 or `pack`.
-`gfxdemo.exe` (UserSoftware/GfxDemo) is the whole surface in one
-picture - clear, bars, copied fills, text in two colour pairs and an
-application glyph drawn, restored and drawn again (gfx-sdk.md
-section 23).
-The packings are the V9958's own:
-
-- **16-colour (G6):** two palette indices per byte, the left pixel in
-  the high nibble.
-- **256-colour (G7):** one byte per pixel, green in bits 7-5, red in
-  4-2, blue in 1-0.
-- **YJK:** one byte per pixel, the pixel's 5-bit luminance Y in bits
-  7-3.
-  - **Shared colour:** each run of four pixels (x a multiple of 4)
-    shares two signed 6-bit colour differences in bits 2-0: K in the
-    first byte (low bits) and the second (high), J in the third (low)
-    and the fourth (high).
-  - **Display:** the chip shows R = Y + J, G = Y + K and
-    B = (5Y - 2J - K) / 4, clamped to 0-31.
-
-There is no hand-written manifest: `tools/exemanifest.py` computes
-`image_size = s__DATA - 0100h`, `bss_size = l__DATA` and
-`entry_offset = ENTRY - 0100h` from the map, and `tools/exepack.py`
-validates the container against the map's symbols, the scratch window
-included.
-
-**Segment rows.** Without `SEGMENTS=`, the rule generates the table: one
-far-code row per `FARn=` (ids 1..k), then one mappable data row per
-`DATAn=` (ascending), then one plain data row per `BLOBS=` file (in
-order). `FARn=` and `DATAn=` options are numbered from 1 without gaps. With
-`SEGMENTS=`, the file lists every row and the far-code rows must come
-first, because a far segment's id is the number its `__banked` definitions
-name.
-
-**Placement.** A program that fits its bank links as it always has. One
-that does not is placed automatically (architecture 7.2): every program
-object and linked library member gets a zone - resident (`0100h-7FFFh`
-and `C000h-DFFFh`), home (`8000h-BFFFh` of its own bank) or a far
-segment - and every call that crosses zones goes through a generated
-veneer, so the sources stay plain C. The program says only what the
-toolchain cannot know: `RESIDENT=` for its event handlers' sources, and
-optional `PLACE=` pins. Its data and its constants are always resident
-(a pointer may reach them from anywhere); an SDK library places as one
-unit. Code whose address is stored in data is resident: a function
-pointer may be called from any zone. The placer finds the program's own
-(an address in a data or constant table, such as a `const` table of
-handlers) and keeps the pointed-to code resident with the functions it
-calls. An SDK library keeps its own tables in its code, where the placer
-cannot tell them from instructions, so the SDK declares the members
-reached through function pointers (`KOS_POINTER_MEMBERS_<library>` in
-`mk/kos.mk`: libtui's `tui_mouse.rel`; libkres's `kres_mut.rel`,
-`kres_adapter.rel`, `kres_adapter_mut.rel` and `kres_cache_xmem.rel`) and
-every placed program that links the library gets them resident. A `PLACE=`
-pin of such a unit to `home` or a far segment is refused, naming the unit
-and the table that points at it; a pin to `resident` is redundant but
-accepted. The link writes the placement (each module's zone and size, every
-veneer) into `build/user/NAME/place/placement.txt`. A program with
-hand-declared `FARn=`/`DATAn=` segments keeps its own layout and the far
-link rule below.
-
-**The link rule.** In a placed program a reference is direct only when
-its target is resident or in the referrer's own zone; calls elsewhere go
-through veneers, and data or code addresses cross zones only to resident
-targets. The packer checks this from the relocations, naming the module
-and symbol of a violation. A program with hand-declared segments keeps
-its primary image and BSS below `8000h` and its stack base at or above
-`C000h`. Either way the packer refuses a far area over 16 KiB or not
-based at `8000h`.
-
-The rule file is a prerequisite of the archive and of every link script,
-so editing it rebuilds `libkos` from scratch and relinks every program.
-
-## 4. Startup, arguments and exit
-
-The kernel enters the program at `kos_entry` (crt0, linked first) with
-`HL = 0080h`, the startup block (`docs/abi.md` section 5.4):
-
-1. crt0 stores `HL` for `startup()`;
-2. it checks `version == 1` and `tail_length <= 125`; anything else is
-   treated as an empty command line;
-3. it copies the tail into the SDK's own 127-byte buffer and runs
-   `splitargs(tail, argv, KOS_ARGV_MAX)` over the copy, in place, so
-   `argv` points into program data and survives later syscalls;
-4. it calls `main(argc, argv)` with `argc` clamped to `KOS_ARGV_MAX` (16);
-5. it calls `exit` with `main`'s return value, and halts if that returns.
-
-`argv` holds the tail's words only: the kernel passes no program name, so
-`argv[0]` is the first argument and a program run with no arguments sees
-`main(0, argv)`. A program that ignores its arguments may write
-`int main(void)`.
-
-**Splitting rules** (runtime policy, not ABI): words are separated by
-spaces or tabs; a single quote toggles a literal section; a double quote
-toggles a quoted section whose separators are literal and inside which
-`\"` and `\\` are escapes; outside both quotes `\x` is a literal `x`;
-adjacent pieces join (`ab"c d"e` is one word, `abc de`); `''` and `""`
-are empty arguments; an unterminated quote runs to the end.
-
-**The boot launcher's policy follows the image's system file.** A program
-that is the image's boot program and exits normally gets one of two
-treatments, and the launcher's line precedes each:
-
-```text
-boot: /system/shell.exe exit 0        (production: started again)
-boot: /system/hello.exe exit 0        (an acceptance image: the monitor follows)
-```
-
-The line names the boot program and its status; a run that cannot start
-prints `boot: <path> failed <n>` and falls back to the monitor instead. In
-every case an exit returns the process slot, the bank, the handles and the
-CWD before the next program starts.
-
-## 5. `klibc`
-
-One archive member per function, so a program links only what it calls.
-Nothing allocates.
-
-`klibc/string.h`:
-
-```c
-unsigned int strlen(const char *s);
-int  strcmp(const char *a, const char *b);
-int  strncmp(const char *a, const char *b, unsigned int n);
-char *strchr(const char *s, int c);
-char *strrchr(const char *s, int c);
-void *memcpy(void *dst, const void *src, unsigned int n);
-void *memmove(void *dst, const void *src, unsigned int n);
-void *memset(void *dst, int c, unsigned int n);
-int   memcmp(const void *a, const void *b, unsigned int n);
-unsigned int strlcpy(char *dst, const char *src, unsigned int size);
-unsigned int strlcat(char *dst, const char *src, unsigned int size);
-```
-
-`klibc/fmt.h`:
-
-```c
-void utoa(char *dst, unsigned int value, unsigned char base,
-          unsigned char width, char pad);
-void ultoa(char *dst, unsigned long value, unsigned char base,
-           unsigned char width, char pad);
-void itoa(char *dst, int value, unsigned char base,
-          unsigned char width, char pad);
-void ltoa(char *dst, long value, unsigned char base,
-          unsigned char width, char pad);
-int  printf(const char *fmt, ...);
-int  snprintf(char *dst, unsigned int size, const char *fmt, ...);
-```
-
-`printf` supports `%s %c %d %u %x %ld %lu %lx %%` with an optional width
-and a `0` pad flag (`%05d`, `%4s`), and writes through `putchar` - so its
-output is line-buffered with everything else on the console (section
-6.1). `snprintf` uses the same formatter into a bounded buffer that is
-always NUL-terminated. Integer division and modulo helpers (`__divuint`,
-`__moduint`, `__divulong`, ...) are provided in `klibc`, built from shifts
-and subtraction.
-
-`klibc/stdio.h` is the buffered file layer (an ISO C subset; no
-allocation):
-
-```c
-typedef struct kos_stream FILE;            /* four streams, one pool     */
-#define SEEK_SET 0
-#define SEEK_CUR 1
-#define SEEK_END 2
-#define EOF (-1)
-FILE  *fopen(const char *path, const char *mode);   /* "r" "w" "a", 'b' ok */
-int    fclose(FILE *stream);                        /* flush + close       */
-size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
-size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);
-int    fgetc(FILE *stream);   int getc(FILE *stream);
-int    fputc(int c, FILE *stream);   int putc(int c, FILE *stream);
-char  *fgets(char *dst, int size, FILE *stream);
-int    fputs(const char *src, FILE *stream);
-int    fflush(FILE *stream);                        /* NULL: everything    */
-int    feof(FILE *stream);    int ferror(FILE *stream);
-int    fseek(FILE *stream, long offset, int whence);
-long   ftell(FILE *stream);   void rewind(FILE *stream);
-```
-
-`fopen` takes one of the four streams (`NULL` when the pool is full or
-the open failed); each carries its own 512-byte buffer, so a read is one
-card read per 512 bytes and a write leaves when the buffer fills, at
-`fclose`, at `fflush` and at exit. A read or write of a buffer or more
-bypasses the buffer and moves the bytes once, straight into or out of the
-caller's memory. `fseek` flushes pending writes and drops the read
-buffer, so the next read starts where it says; `ftell` is the logical
-position, counting the bytes still buffered either way. `feof`/`ferror`
-report the stream's state, and a call that cannot report an error through
-its ISO result returns the negated native code.
-
-A program that never calls `fopen` links none of these members; one that
-does gets the exit flush for free, because `exit` calls the console
-flush and that calls back into the stream layer when it is linked
-(section 8).
-
-One trap: the runtime provides *division* helpers, not a multiply. SDCC
-turns a variable or 32-bit product into a call to `__mulint`/`__mulong`,
-which no member defines, so such a program does not link. Products of a
-value and a small constant fit only when the low byte matters or the
-constant is a power of two (a shift); otherwise write the shift-and-add
-loop (the stream layer's `stream_plan` does, section 6.10).
-
-## 6. The `libkos` API
-
-Every wrapper keeps its argument block in the low-window scratch and
-returns the result or `-errno`.
-
-### 6.1 Console and process (`kos/console.h`)
-
-```c
-void exit(int status);                                  /* does not return */
-int  reboot(void);       /* does not return; -KOS_EBUSY while the RT interrupt is held */
-int  getinfo(struct kos_info_record *record);
-int  console_write(const char *buf, unsigned int len);  /* CONSOLE WRITE   */
-int  console_render(const void *stream, unsigned int len); /* one render txn */
-int  console_info(struct kconsole_info *out);           /* grid, capabilities */
-int  console_read(char *buf, unsigned int len);         /* READ, no wait   */
-int  console_poll(void);                                /* POLL            */
-int  putchar(int ch);                                   /* buffered; returns ch */
-int  console_flush(void);                               /* write it out now */
-int  getchar(void);                                     /* waits           */
-int  console_puts(const char *text);                    /* no newline added */
-int  console_readline(char *buffer, unsigned int capacity);
-```
-
-The console functions speak the `CONSOLE` protocol through the standard
-handle; a process without one gets `-KOS_EINVAL`. `console_readline` edits
-one line (backspace, DEL, CR/LF, a bell on overflow; `KOS_LINE_MAX` is 80);
-it is the monitor's input loop.
-
-`console_render` is the low-level entry used by `libtui`; its versioned byte
-layout is in `kos/console_render.h`. It flushes buffered console bytes first,
-then submits exactly one descriptor. A backend without the extension returns
-`-KOS_ENOTSUP`. `console_info` returns the console's text grid and
-capabilities (`struct kconsole_info`, also in `kos/console_render.h`):
-columns, rows, the attribute bits a render record may use and whether
-RENDER is served. Render streams contain absolute TEXT spans, in-place INVERT
-spans, cursor/attribute STATE, and a full-width one-row SCROLL region; every
-record is validated against the reported grid before the backend changes it.
-
-Output is line-buffered: `putchar`, `console_puts` and `printf` collect
-into a 128-byte per-program buffer, and it is written out when it fills,
-at a `'\n'`, before every console read (`getchar`, `console_read`,
-`console_poll`, `console_readline`), before `run`, and at exit. So a
-prompt written without a newline still arrives before the input it asks
-for, and a child started by `run` never prints ahead of its parent's
-pending bytes. `console_write` of more than the free space flushes first
-and then sends its bytes directly (one call, not one per buffer). The
-error of a write that a flush made is returned by the call that flushed:
-`console_write` and `console_flush` return it, `putchar` keeps returning
-its byte. A program that faults loses the bytes it has not flushed;
-`console_flush` sends them on demand, and `fflush(NULL)` flushes both the
-console and every open stream (section 6.10).
-
-### 6.2 Files (`kos/fs.h`)
-
-```c
-int  open(const char *path, unsigned char flags);   /* bind + FILE check */
-int  close(unsigned int handle);                    /* sync + unbind     */
-int  read(unsigned int handle, void *buffer, unsigned int length);
-int  write(unsigned int handle, const void *buffer, unsigned int length);
-long seek(unsigned int handle, long offset, unsigned char whence);
-int  sync(unsigned int handle);
-int  truncate(unsigned int handle, unsigned long length);
-int  stat(const char *path, struct kfs_stat *out);
-int  mkdir(const char *path);
-int  rmdir(const char *path);
-int  unlink(const char *path);
-int  rename(const char *oldpath, const char *newpath);
-```
-
-Paths are at most 127 bytes; a longer or empty one is refused locally with
-`-KOS_EINVAL`. `docs/filesystem.md` has the semantics.
-
-### 6.3 Objects and the namespace (`kos/ipc.h`)
-
-```c
-int bind(const char *path, unsigned int flags, unsigned char *type);
-int call(unsigned char handle, struct kos_ipc_request *req);
-int unbind(unsigned char handle);
-int list(const char *path, unsigned int *cookie,
-         struct kos_ns_entry *out, unsigned int max_entries);
-int chdir(const char *path);
-int getcwd(char *buffer, unsigned int length);
-```
-
-```c
-struct kos_ipc_request {
-	struct kos_ipc_frame frame;   /* 32 bytes, abi/kos/ipc.h  */
-	void *buffer;                 /* the call's one buffer    */
-	unsigned int length;          /* 0 = no buffer            */
-	unsigned char direction;      /* KOS_IPC_DESC_IN or _OUT  */
-};
-```
-
-`call` returns the IPC status: the driver's result, or a negated `KOS_E*`
-refusal; a request that never reached the IPC layer is mapped to `-errno`
-too, so a driver error and a malformed request are never confused. The
-buffer may be anywhere in `0100h-DFFFh` or in common memory; the nucleus
-picks the copy path. Standard handles 1 and 2 exist before the first
-`bind`.
-
-### 6.4 Processes (`kos/process.h`)
-
-```c
-#define KOS_ARGV_MAX 16
-struct kos_startup *startup(void);
-int  splitargs(char *tail, char **argv, int max);
-int  run(const char *path, const char *args);
-void idle(void);
-void idle_input(void);
-void idle_input_ready(void);
-```
-
-`run` runs a child synchronously with a raw tail (NULL or empty for none)
-and returns the child's exit status or `-errno`. A path over 127 bytes or a
-tail over 125 is refused locally.
-
-`idle` waits for the next interrupt (`HALT`). A program waiting on input
-calls it between empty polls:
-- **Why:** the program then polls once per interrupt (the timer's tick at
-  least, 156.25 Hz) with the CPU halted in between, instead of spinning
-  through system calls. A spinning loop's bus activity falls in the audio
-  band, and the sound card picks it up.
-- **Events:** they are delivered at the interrupt's return as usual, so
-  music driven by timer events keeps playing.
-- **When it halts:** only where an interrupt is sure to come, that is
-  where the system has the timer (`/dev/timer`, asked once) and
-  interrupts are enabled. Otherwise it returns at once.
-
-`idle_input` paces an input wait further: call it between empty input
-polls, and `idle_input_ready` when input arrives. `getchar` (and with it
-`console_readline`, so the shell's prompt) waits this way:
-- **Idle:** it waits 16 interrupts before the next poll, about 10 polls
-  a second on the tick. The poll itself is bus activity in the audio
-  band; at the per-tick rate (156 a second) it is audible.
-- **Typing:** for about a second after input it waits one interrupt, so
-  keys respond per tick. A first key after a pause is read within about
-  100 ms.
-- **Nothing is lost:** keys wait in the IO controller's queue.
-
-### 6.5 Extended memory (`kos/xmem.h`)
-
-```c
-int xalloc(unsigned int size, unsigned int flags);
-int xfree(unsigned int handle);
-int xread(unsigned int handle, unsigned int offset, void *buffer,
-          unsigned int length);
-int xwrite(unsigned int handle, unsigned int offset,
-           const void *buffer, unsigned int length);
-int xinfo(unsigned int handle, struct kos_xmem_info *out);
-int xmap(unsigned int handle, unsigned int *address);
-unsigned char aperture_open(unsigned char token);   /* returns the previous latch */
-void aperture_close(unsigned char previous);
-```
-
-`aperture_open` and `aperture_close` are register-only: no syscall.
-
-### 6.6 Segments and far code (`kos/seg.h`)
-
-```c
-int  seginfo(unsigned int segment, struct kos_seg_info *out);
-int  segmap(unsigned int segment);
-typedef int (*kos_far_fn)(int, int);
-int  farcall(unsigned int segment, kos_far_fn entry, int a, int b);
-void *farmap(unsigned int n, unsigned char *prev);
-void farunmap(unsigned char prev);
-int  blob(unsigned int n);
-int  xload(const char *path, unsigned int flags);
-#define KOS_RT_EFARMAP 0x30
-```
-
-**Banked calls.** A function defined `__banked` in a `FARn=` source is
-called as plain C:
-
-```c
-extern int far_main(int a, int b) __banked;   /* defined in a FAR1= source */
-result = far_main(a, b);
-```
-
-SDCC emits `ld e,#b_<fn>` / `ld hl,#_<fn>` / `call ___sdcc_bcall_ehl`;
-the SDK's trampoline (`src/bcall.asm`) keeps one token per segment (only
-the first call of a segment costs a `SYS_SEG_MAP`), opens the aperture,
-calls, and restores the caller's latch. Arguments travel on the stack;
-results come back in `A`, `DE` or `DEHL`. Far code may make banked calls of
-its own. A banked call that names no far segment reports `KOS_RT_EFARMAP`
-(an SDK-level code outside the syscall error range) and does not run.
-
-**`farcall`** is the primitive under it: it maps a segment, calls a far
-entry by its linked address and restores the latch. Far code may call
-primary code directly and make syscalls, whose buffers follow the
-buffer-identity rule while the aperture is open.
-
-`farmap`, `farunmap`, `blob` and `xload` are section 12.
-
-### 6.7 Diagnostics (`kos/diag.h`)
-
-`diag_mem_read`, `diag_mem_write`, `diag_io_in`, `diag_io_out`,
-`diag_bank_info` and `diag_system_info`, with their blocks in
-`abi/kos/diag.h`. Recovery tools only; `kos.h` does not include them.
-
-### 6.8 The monotonic clock (`kos/timer.h`)
-
-```c
-int  timer_open(void);                       /* bind /dev/timer          */
-int  timer_now(int handle, uint32_t *now);   /* 25.6 µs counts           */
-uint32_t timer_us(uint32_t counts);          /* counts scaled to µs      */
-int  timer_wait_us(int handle, uint32_t us); /* polling wait, bounded    */
-```
-
-The clock wraps after about 30.5 hours; elapsed times are unsigned
-differences. `timer_us` is exact to the count and valid for elapsed times
-under about 71 minutes (its largest partial product is 32 bits).
-`timer_wait_us` polls `now`, so its resolution is one call. It returns 0
-when the wait was served, the negated error when a reading failed, and
-`-KOS_ETIMEDOUT` when the clock stops: a reading has to move by one tick
-(250 counts) within 100,000 consecutive readings, so a dead or frozen
-clock never hangs the caller. A build without the timer driver answers
-`-KOS_ENOENT` or `-KOS_ENODEV` from `timer_open`.
-
-### 6.9 Device events (`kos/event.h`)
-
-```c
-typedef void (*kos_event_handler_t)(unsigned int count,
-                                    unsigned int missed);
-int notify(int handle, kos_event_handler_t handler);
-int timer_event(int handle, uint32_t period_counts);
-```
-
-`notify` subscribes `handler` to the events of a bound device handle; a
-second call replaces the handler, and `notify(handle, 0)` unsubscribes
-(`docs/abi.md` section 6.7 has the whole contract). `timer_event` arms
-the timer driver's event timer with a period in 25.6 µs counts - 782 is
-20 ms - and 0 stops it. A handle that holds `/dev/video` exclusively
-(`KOS_BIND_EXCLUSIVE`) receives the V9958's frame interrupt instead: the
-program enables it (IE0, R#1 bit 5) and gets one event per frame
-(`docs/devices.md`, section 6). Both return 0 or a negated error; a handle that
-is not bound to an event-serving endpoint is `-KOS_ENOTSUP`, and the
-four subscription slots being taken is `-KOS_ENOSPC`.
-
-The handler runs on the program's own stack, not on an interrupt stack,
-and it runs *instead of* the interrupted code: what it leaves on the
-stack stays there when the interrupted code resumes. It may call the
-SDK - that is what a handler's own console write or clock read is - but
-each call and each delivery is one more frame below the 24-byte delivery
-frame, so the stack reservation (`EXE_STACK` bytes, 384 by default) has
-to carry the program's own depth plus the handler's. It must not return
-through a setjmp-style escape or long-jump out: the nucleus restores the
-state it suspended when the handler returns normally, and a handler that
-never returns leaves the delivery open.
-
-Events coalesce: `count` is how many arrived since the last delivery and
-`missed` how many were dropped (a child was running, or the subscription
-went away), both saturating at `FFFFh`, and both are *since the last
-delivery*: a program that wants a running total adds them up.  Nothing
-queues, so a handler that is slower than its period simply sees a larger
-`count`, and reading the clock in the handler is exact to the count - the
-delivery point is the only delay.
-
-The frame is built below the interrupted stack pointer and the handler
-runs below it, so the program's stack must not lie in the `8000h-BFFFh`
-aperture (the link rule and the SDK's stack reservation already keep it
-out).  The trampoline and `EVENT_RETURN` live in `libkos`, which every
-program links; a program never writes its own.
-
-The trampoline also saves the SDK's fixed low argument-block area
-(`_KOS_SDK_DATA`, 93 bytes, section 7) into a per-program `_DATA` buffer
-before it calls the handler and restores it after.  Every SDK wrapper
-stages its request there and then does `RST 30h`, and that staging is
-exactly what a delivery can land on: without the snapshot a handler that
-calls the SDK would clobber the interrupted call's staged request - or
-the reply it is about to read.  Two 93-byte LDIRs per delivery, about
-1,970 T-states each, or 2% of the CPU at a 50 Hz period.
-
-### 6.10 Streams: measurement, planning and batching (`kos/stream.h`)
-
-A stream never needs the clock. `fmeasure(stream, timer)` opts one in;
-from then on every refill (the read that fills its buffer) is timed with
-the TIMER driver, and `fstats(stream, &stats)` reports the set: how many
-refills, and the fastest, mean and slowest in 25.6 µs counts.
-
-`stream_plan` turns that - or a figure the caller brings, such as a
-card's measured block time - into what a consumer needs to read a file
-without starving:
-
-```c
-struct kos_stream_need {            /* in */
-    unsigned long rate;  /* B, bytes per second the consumer needs */
-    unsigned int period; /* T, the period it must be served within, counts */
-    unsigned int chunk;  /* C, the refill size, bytes (512) */
-    unsigned int mean;   /* t_mean, mean refill time, counts */
-    unsigned int worst;  /* t_worst, worst-case refill time, counts */
-    unsigned int safety; /* factor for the pre-fetch; 0 selects 2 */
-};
-struct kos_stream_plan {            /* out */
-    unsigned long bytes_per_tick_millis;  /* b = B*T, in milli-bytes */
-    unsigned int  ticks_per_refill;       /* n = floor(C / b) */
-    unsigned long prefetch;               /* P = safety*B*t_worst + C */
-    unsigned long startup_ms;             /* P / R, R = C / t_mean */
-    unsigned int  utilisation_pct;        /* U = B / R, in percent */
-    unsigned char feasible;               /* U < 50 % */
-};
-int fmeasure(FILE *stream, int timer);
-int fstats(FILE *stream, struct kos_stream_stats *stats);
-int stream_plan(const struct kos_stream_need *need,
-                struct kos_stream_plan *plan);
-```
-
-Read the plan as: eat `n` ticks' worth of bytes, then refill in one
-`C`-byte read, right after the tick - a refill that runs longer than `T`
-makes the next tick late, never lost. `P` is what has to be in hand
-before the consumer starts, so the *worst* refill never starves it, and
-`startup_ms` is how long getting `P` together takes at the measured mean
-rate. A plan that is not feasible is not an error: it says this medium
-cannot serve this consumer with the safety asked for.
-
-Two fixtures, with the mean taken from the card benchmark this SDK was
-written against (512-byte reads at 18.5 ms mean, 150 ms worst; the TIMER's
-20 ms period is 782 counts, and 100 KiB over 180 s or over 30 s is
-570 B/s or 3 413 B/s):
-
-| consumer | b (milli-B/tick) | n | P | U | start-up |
-|---|---|---|---|---|---|
-| 100 KiB / 180 s | 11 370 | 45 | 1 024 B (2 chunks) | 2 % | 37 ms |
-| 100 KiB / 30 s | 68 325 | 7 | 1 536 B (3 chunks) | 12 % | 55 ms |
-
-The slower consumer is served a refill every 45 ticks and pre-fetches two
-chunks; the faster one needs three chunks in hand and gives the medium 12 %
-of its time. Ask for 20 000 B/s on the same card and the same arithmetic
-answers U = 72 %, `feasible` = 0, with a pre-fetch of 6 656 B - the honest
-answer for a consumer past what the card can do.
-
-**Batch your I/O.** The costs that matter are per *call*, not per byte:
-one console write costs about 15 000 T-states however few bytes it
-carries, and one card read costs about 30 000 plus the block. That is why
-`putchar` and `printf` buffer a line at a time, why a `read` of a block
-is worth much more than a byte loop, and why the buffered streams exist:
-`tests/bench/iobench.c` (run in the filesystem image by
-`tests/test_io_sim.py`'s bench replay, and on a card from the owner's
-copy) measures the patterns on the machine. Measured in the simulator,
-per byte: `putchar` about 1,330 T-states (one console call per 128-byte
-line), a one-byte `read` about 29,000, `getc` on a buffered stream about
-2,600, and 512-byte `read`s about 1,170 - a byte-at-a-time `read` pays
-the call overhead per byte, while `getc` pays it once per 512.
-
-### 6.11 The sound card (`kos/sound.h`)
-
-```c
-int sound_open(unsigned char exclusive);
-int sound_close(int handle);
-int sound_info(int handle, struct ksound_info *info);
-int sound_write(int handle, const struct ksound_write *writes,
-                unsigned int count);
-int sound_reset(int handle);
-void sound_out(unsigned char port, unsigned char value);
-```
-
-`/dev/sound` is the sound driver (`kos/ksound.h` has the protocol). Two
-ways to use it:
-
-- **Batched writes.** Build a sequence of `struct ksound_write`
-  `{target, value}` pairs (target 0-3 a PSG, 4 the DAC; the
-  `KSOUND_TARGET_*` names) and send it with `sound_write`: one call into
-  the driver for the whole sequence, which is the point, since a call
-  costs about 15,500 T-states. A music tick's register writes belong in
-  one call. A sequence longer than one descriptor (4 KiB) is split over
-  several calls; an unknown target is `-KOS_EINVAL` with nothing of that
-  call written. It returns the writes performed.
-- **Direct I/O.** `sound_open(1)` takes the card exclusively (a second
-  exclusive open is `-KOS_EBUSY`) and resets it. `sound_info` reports the
-  ports (`psg_ports[]`, `dac_port`), the PSG clock (`psg_clock_hz`) and
-  the capability flags. `sound_out` writes a port the program chose at
-  run time. `sound_close`, or the program's exit, resets the card.
-
-`sound_reset` silences the card on any handle. Timing is the program's:
-a write happens when it is sent, and the timer's events (6.9) pace music.
-A build without the sound driver answers `-KOS_ENOENT` or `-KOS_ENODEV`
-from `sound_open`.
-
-### 6.12 The mouse (`kos/mouse.h`)
-
-```c
-int  mouse_open(void);                          /* bind /dev/input/mouse */
-int  mouse_read(int handle, struct mouse_report *r);
-void mouse_init(struct mouse *m, int handle, int width, int height);
-int  mouse_track(struct mouse *m);
-```
-
-`/dev/input/mouse` is the HID driver's MOUSE endpoint (`docs/devices.md`
-section 5.2). Every read returns the motion since the previous read and
-the controller clears it, so a report is consumed once.
-
-- `mouse_read` fills `struct mouse_report` `{flags, buttons, pressed, dx,
-  dy, wheel}`: `flags` has `MOUSE_MOUNTED` and `MOUSE_PRESENT` (the
-  reports decode as a mouse; 0 means no mouse), `buttons` the buttons
-  held and `pressed` those that went down since the last read
-  (`MOUSE_LEFT`, `MOUSE_RIGHT`, `MOUSE_MIDDLE`), and dx, dy (+dy is down)
-  and wheel the signed motion. A controller without a mouse, a down link
-  and the driver's backoff after a failed exchange read as an all-zero
-  report.
-- `struct mouse` is the tracked pointer: `mouse_init` puts it at the
-  centre of a `width` x `height` area (both at least 1) with everything
-  clear. Each `mouse_track` is one read: it moves the position by the
-  deltas and clamps x to `0..width-1` and y to `0..height-1`, adds the
-  wheel to `wheel`, ORs the presses into `pressed` (the caller clears it
-  once it has acted, so a click between two frames is never lost), and
-  sets `buttons` and `present`. It returns 1 when any of them changed, 0
-  when none did, or a negative error.
-
-The driver forwards deltas only; the position, the clamp and any scaling
-are this client's. A build without the HID driver answers `-KOS_ENOENT`
-from `mouse_open`.
-
-**The pointer.** A text-console program shows the mouse as an arrow
-sprite the V9958 driver draws (`KVIDEO_OP_POINTER`, `docs/devices.md`
-section 6):
-
-```c
-int pointer_open(void);                          /* bind /dev/video     */
-int pointer_move(int video, int x, int y);       /* show at pixel (x,y) */
-int pointer_hide(int video);
-```
-
-- `pointer_open` is an ordinary (shared) bind of `/dev/video` with the
-  VIDEO type check; `-KOS_EINVAL` when the name is another type.
-- Coordinates are pixels of the 510 x 208 text area (`POINTER_WIDTH`,
-  `POINTER_HEIGHT`), the arrow's hot spot at its top-left pixel; the
-  text cell is `x / 6`, `y / 8`. Track with
-  `mouse_init(&m, handle, POINTER_WIDTH, POINTER_HEIGHT)` and pass
-  `m.x`, `m.y`. Outside the area is `-KOS_EINVAL`.
-- The pointer stays at its screen pixel when the console scrolls and
-  stays visible while the console draws. A display reset (the console
-  reset before each start of the boot program, the end of an exclusive
-  hold on `/dev/video`) hides it; a program hides it before it exits,
-  since the shell runs the next program without a reset.
-- While a program holds `/dev/video` exclusively (libgfx), both calls
-  are `-KOS_EBUSY` and touch no port. A libgfx program shows libgfx's own
-  pointer instead: `gfx_pointer_show(x, y)` with the position tracked over
-  the mode's area (`docs/gfx-sdk.md` section 15.2, the `gfx_mouse`
-  example).
-
-A libtui program gets the mouse and the pointer with one call,
-`tui_mouse_enable()`, and reads clicks and the wheel through its key loop
-in cell coordinates (`docs/tui.md`, Mouse).
-
-### 6.13 The game controllers (`kos/joy.h`)
-
-```c
-int     joy_open(uint8_t pad);                 /* bind /dev/input/joy/<pad> */
-int     joy_close(int joy);
-uint8_t joy_read(int joy);                     /* the latch byte, direct    */
-int     joy_read_call(int joy, uint8_t *raw);  /* the same, via the driver  */
-uint8_t joy_dirs(uint8_t raw);                 /* the joystick reading      */
-int     joy_key(uint8_t raw);                  /* the keypad reading        */
-```
-
-`/dev/input/joy/0` and `/1` are the board's two controller latches
-(`docs/devices.md` section 11). The IO controller decodes each USB pad (a
-Logitech F310 in DirectInput mode) into a ColecoVision controller byte;
-pad 0 is the first pad mounted. A read is that byte exactly as the
-controller set it, active low: D0 up, D1 right, D2 down, D3 left, D6 fire
-(A or B), D5:D4 high, D7 low (`JOY_UP`, `JOY_RIGHT`, `JOY_DOWN`,
-`JOY_LEFT`, `JOY_FIRE`). An idle pad and an absent pad both read
-`JOY_IDLE` (`7Fh`).
-
-- `joy_open` binds the pad's name, checks the type (`-KOS_EINVAL` for
-  another type, `-KOS_ENOENT` for a pad the board does not have) and asks
-  the driver once for the pad's port. A build without the joy driver
-  answers `-KOS_ENOENT` or `-KOS_ENODEV`.
-- `joy_read` is one `IN` from that port, in assembly, with no call into
-  the driver: the every-frame path (about 90 T-states against about
-  9,300 for `joy_read_call`). A handle `joy_open` did not return reads
-  `JOY_IDLE`.
-- `joy_read_call` reads the same byte through the driver
-  (`KJOY_OP_READ`).
-
-**Two readings.** X, Y, Back and Start put a ColecoVision keypad code in
-D3:D0 (`JOY_KEY_1`, `JOY_KEY_2`, `JOY_KEY_STAR`, `JOY_KEY_POUND`), and a
-USB keyboard's digits, `Shift+8` (or keypad `*`) and `Shift+3` put their
-code on pad 0; while a code is held it replaces the directions. The board
-ignores the ColecoVision mode select (`OUT 80h` keypad, `OUT C0h`
-joystick), so the program chooses the reading, as a ColecoVision game
-does:
-
-- `joy_dirs(raw)`: the joystick reading, the `JOY_*` bits set for what is
-  pressed (active high);
-- `joy_key(raw)`: the keypad reading, `'0'-'9'`, `'*'` or `'#'`, or -1
-  for `JOY_KEY_NONE` (`0Fh`) and the codes no key has (`00h`, `04h`,
-  `08h`); `JOY_KEY_FIRE` (D6, low when pressed) is the keypad's second
-  fire.
-
-| key | code | as directions | key | code | as directions |
-|---|---|---|---|---|---|
-| 0 | `0Ah` | up + down | 6 | `0Eh` | up |
-| 1 | `0Dh` | right | 7 | `05h` | right + left |
-| 2 | `07h` | left | 8 | `01h` | right + down + left |
-| 3 | `0Ch` | up + right | 9 | `0Bh` | down |
-| 4 | `02h` | up + down + left | `*` | `09h` | right + down |
-| 5 | `03h` | down + left | `#` | `06h` | up + left |
-
-1, 2, 3, 5, 6, 9, `*` and `#` share their nibble with a direction a pad
-can report, so a program that takes both readings tells them apart by
-context; 0, 4, 7 and 8 are impossible direction combinations. Both
-decoders are pure functions of the byte.
-
-### 6.14 The serial port held for direct I/O (`kos/serial.h`)
-
-```c
-int  serial_hold(void);                     /* bind /dev/serial/0 exclusively */
-int  serial_release(void);
-void serial_rts(unsigned char on);          /* WR5: RTS raised or dropped     */
-int  serial_getc_wait(unsigned int ticks);  /* a byte, or -1 after `ticks`    */
-int  serial_putc(unsigned char ch);         /* 0, or -1                       */
-int  serial_write(const void *buffer, unsigned int length);
-```
-
-`/dev/serial/0` is SIO0/B at 115,200 baud 8N1 (`docs/devices.md`
-section 3). A byte arrives every 868 T-states and the SIO's receive FIFO
-holds three, while a call into the driver costs more than a byte: a
-program that moves a stream holds the port and moves the bytes itself.
-
-- `serial_hold` binds the name exclusively (a second hold anywhere is
-  `-KOS_EBUSY`), checks the type and asks `KSIO_OP_INFO` once for the
-  data and control ports. From then on the driver touches neither port,
-  and the console's serial rescue scan and tee pause. A build without
-  the serial driver answers `-KOS_ENOENT` or `-KOS_ENODEV`.
-- `serial_getc_wait(ticks)` polls RR0 and reads the data port: the byte
-  (0-255), or -1 after `ticks` ticks without one (`SERIAL_TICKS_PER_SECOND`,
-  100: a tick is 10 ms of polling at 10 MHz, longer while interrupts are
-  served). 0 ticks checks once. The waiting byte is the first test, so a
-  stream costs about 120 T-states per byte here, the call included.
-- `serial_putc` and `serial_write` wait for the transmit buffer to empty
-  before each byte (a bounded wait); `serial_write` returns the bytes
-  sent.
-- `serial_rts(on)` writes WR5 with RTS raised or dropped. On this board
-  RTS is the USB-serial bridge's CTS, so a PC on RTS/CTS flow control
-  sends only while it is raised: raise it while the program waits for
-  data, drop it around anything slow - a file call, drawing - and the PC
-  holds its output instead of overrunning the FIFO.
-- `serial_release`, or the program's exit, ends the hold: the driver
-  rewrites the channel's setup, RTS asserted, and drains the receiver.
-
-The byte functions are in assembly and make no OS call; before
-`serial_hold` (or after `serial_release`) they send nothing and receive
-nothing.
-
-### 6.15 The keyboard (`kos/key.h`)
-
-```c
-int        key_pending(void);   /* 1 when a key can be read now */
-key_code_t key_poll(void);      /* the next key, or KEY_NONE */
-key_code_t key_get(void);       /* the next key, waiting (idle_input pacing) */
-void       key_reset(void);     /* drop a partly decoded sequence */
-```
-
-The keyboard reaches a program as console bytes: the HID driver translates
-each keypress to text, with the editing and function keys as VT100
-sequences. `kos/key.h` decodes them back into one key code each: the byte
-(1..255) for an ordinary character, `KEY_UP`/`DOWN`/`LEFT`/`RIGHT`,
-`KEY_HOME`/`END`/`PGUP`/`PGDN`/`INSERT`/`DELETE`, `KEY_F1`..`KEY_F12` and
-`KEY_ESC` for the others. It needs no setup and reads `console_read()` on
-demand, so a graphics program or a game reads keys without libtui; libtui's
-`tui_getkey()` is the same decoder with its mouse events added, and
-`TUI_KEY_*` are these codes.
-- **ESC:** a lone ESC is delivered at once when no continuation byte is
-  already pending (one immediate look-ahead, no timer).
-- **Unknown sequences:** an unknown or malformed sequence comes back as
-  `KEY_ESC` followed by its bytes as characters.
-- **Text, not key states:** there are no key-up events and no held-key
-  state.
-- **Placement:** the two members (`key.rel`, `key_get.rel`) are the libkos
-  members a placed program may move out of the resident zone; the rest of
-  libkos stays resident with the runtime.
-
-### 6.16 The real-time interrupt (`kos/rt.h`, included by `kos.h`)
-
-```c
-int rt_open(const void *handler, unsigned int rate_hz); /* 1000..32000 Hz */
-int rt_gap(unsigned int us);            /* lane gap per tick, 0 = 16 us */
-int rt_close(void);
-int rt_info(struct kos_rt_info *out);   /* region base/size, held 0/1/2 */
-```
-
-One program at a time owns a handler that the IO controller's RT clock
-runs through the NMI at a fixed rate (architecture 4.12). Nothing masked
-anywhere in the system can delay or drop a tick. The handler and the data it
-touches live in the RT region (`KOS_RT_REGION_BASE`, `KOS_RT_REGION_SIZE`:
-`F000h-FCFFh`), common memory every mapping shows: the program copies
-its handler there and points `rt_open` at it.
-
-```c
-memcpy((void *)KOS_RT_REGION_BASE, handler_image, handler_size);
-rt_open((void *)KOS_RT_REGION_BASE, 16000u);
-...
-rt_close();
-```
-
-- **The handler** is position-independent assembly ending in `RETN`. It
-  preserves every register it uses, pushes at most `KOS_RT_STACK_MAX` (2)
-  bytes, makes no syscall, changes no mapping and finishes well inside one
-  period.
-- **The lane gap.** The IO controller stops its serial lanes shortly
-  before each tick and resumes them a gap after it, so the bytes it
-  streams cannot overrun the Z80's three-byte receive FIFO while the
-  handler runs. The gap must cover the handler's whole time on the board,
-  from the NMI to its `RETN`, wait states included; `rt_gap` sets it for
-  the next `rt_open` (default 16 us). A gap that is too short shows as `-KOS_EIO` on reads while the
-  clock runs.
-- **Errors:** `-KOS_EBUSY` (another program holds it, or this one already
-  does), `-KOS_EINVAL` (a handler outside the region, a rate out of
-  range), `-KOS_ENOTSUP` (IO controller firmware without the RT clock).
-- **While it is open,** `/system` and `reboot` answer `-KOS_EBUSY`: both
-  need the ROM mode, which serves no NMI.
-- **Exit closes it:** the registration and the RT clock's hold go with the
-  process, so a program that stops without `rt_close` leaves nothing
-  running.
-- **Example:** libsnd's PCM player (`snd_pcm_*`, snd-sdk.md section 12)
-  plays 16 kHz samples from the card through the Afternoon Blend DAC with a
-  107 T-state handler; `UserSoftware/PCMPlay` is its client.
-
-## 7. Memory layout
-
-```text
-0100h-015Ch     the SDK's fixed low data (_KOS_SDK_DATA, 93 bytes: the
-                scratch, the call, namespace and exec blocks)
-015Dh           crt0 (kos_entry)
-...             the program's code
-0100h+image     BSS: crt0's tail copy and argv, then the program's statics
-...             free memory
-E000h-STACK     the stack, growing down from E000h; a delivered device
-                event suspends the program 24 bytes below SP with the
-                handler running below that
-0100h-1FFFh     the syscall argument window: every gate-visible block is here
-8000h-BFFFh     with the aperture open: a far segment or a mapped object
-```
-
-A placed program (section 3, architecture 7.2) splits the same bank:
-
-```text
-0100h-7FFFh     resident: low data, crt0, the runtime, resident modules
-                and their statics (zeros in the image)
-8000h-BFFFh     home: home modules and their statics; with the aperture
-                open, a far segment or a mapped object instead
-C000h-...       resident statics that did not fit below 8000h (the BSS)
-...-DFFFh       the stack
-```
-
-The runtime object is linked into every program and pins `_KOS_SDK_DATA`
-before `_CODE`, so the gate-visible blocks stay in the argument window
-however large a program's BSS grows. In a placed program nothing that
-runs while a far segment or object is mapped lies in `8000h-BFFFh` (the
-link rule, section 3).
-
-Buffering is part of that BSS: every program that writes to the console
-carries the 128-byte output buffer (`console_proto`), and a program that
-calls `fopen` carries the stream pool - four streams of 512 bytes with
-their state, about 2.2 KiB. The pool is fixed, so a program's stream
-memory does not depend on how many files it opens; the fifth `fopen`
-returns `NULL`.
-
-A program linked with `NO_CRT0=1` still gets the low-data area. The IPC
-acceptance probe sets `LOWBASE=0x0300 CODEBASE=0x0344` to leave
-`0100h-02FFh` as a plain 512-byte buffer.
-
-## 8. What links what
-
-`libkos` is an archive: a member is linked only when a symbol it defines is
-needed.
-
-| a program calls | members linked |
+| API family | Public contract |
 |---|---|
-| anything | `kos_crt0`, `kos_runtime`, `args` |
-| `console_write`, `console_read`, `console_poll`, `putchar`, `console_flush` | `console_proto`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `console_render` | `console_render`, plus the above |
-| `console_info` | `console_info`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `console_puts`, `getchar`, `console_readline` | `console_io`, plus the above |
-| `exit`, `getinfo`, `reboot` | `kos_gate` |
-| `open`, `read`, ... | `fs`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `truncate` | `truncate`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `bind`, `call`, `unbind`, `list`, `chdir`, `getcwd` | `ipc`, `kos_ipcgate`, `nsgate` |
-| `run` | `exec`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `timer_open`, `timer_now`, `timer_us`, `timer_wait_us` | `timer`, `ipc`, `kos_ipcgate`, `nsgate` |
-| `mouse_open`, `mouse_read`, `mouse_init`, `mouse_track` | `mouse`, `ipc`, `kos_ipcgate`, `nsgate`, `memcpy` |
-| `key_pending`, `key_poll`, `key_reset` | `key`, `console_proto` |
-| `key_get` | `key_get`, `key`, `idle_input` |
-| `xalloc` and friends | `xmem`, `kos_xmemgate` |
-| `seginfo`, `segmap`, `farcall`, `farmap`, `blob` | `seg` |
-| `xload` | `xload` |
-| a `__banked` call | `kos_bcall` |
-| an indirect call SDCC cannot bind at link time | `kos_sdcc_calls` |
-| `diag_*` | `kos_diaggate` |
-| `printf` | `printf`, `strlen`, `utoa`, `ultoa`, `itoa`, `ltoa` |
-| `/` or `%` on integers | `sdcc_arith` / `sdcc_arith_signed` and their entry stubs |
-| a product of two variables, or a 32-bit product | nothing: `__mullong`, which no member defines - the link fails (section 5) |
-| `strcmp`, `memset`, ... | that one member |
-| `fopen`, `fclose` | `stdio`, with `fs`, `timer`, `console_proto` and the IPC gates it calls into |
-| `fread`, `fgetc`, `getc`, `fgets` | `fread`, plus the `stdio` group |
-| `fwrite`, `fputc`, `putc`, `fputs` | `fwrite`, plus the `stdio` group (`klibc/strlen` for `fputs`) |
-| `fseek`, `ftell`, `rewind`, `fflush` | `fseek`, plus the `stdio` group |
-| `feof`, `ferror` | `feof` |
-| `fmeasure`, `fstats` | `stream`, plus the `stdio` group |
-| `stream_plan` | `stream` alone |
+| Console, key, mouse, joy | [console](../user/sdk/include/kos/console.h), [key](../user/sdk/include/kos/key.h), [mouse](../user/sdk/include/kos/mouse.h), [joy](../user/sdk/include/kos/joy.h) |
+| Files/objects/processes | [fs](../user/sdk/include/kos/fs.h), [ipc](../user/sdk/include/kos/ipc.h), [process](../user/sdk/include/kos/process.h) |
+| Objects/views/segments | [xmem](../user/sdk/include/kos/xmem.h), [seg](../user/sdk/include/kos/seg.h) |
+| Events/timers/RT/serial | [event](../user/sdk/include/kos/event.h), [timer](../user/sdk/include/kos/timer.h), [rt](../user/sdk/include/kos/rt.h), [serial](../user/sdk/include/kos/serial.h) |
+| Readers/stream planning | [reader](../user/sdk/include/kos/reader.h), [stream](../user/sdk/include/kos/stream.h) |
+| Drawing/audio/resources/TUI | [gfx](../user/sdk/include/kos/gfx.h), [snd](../user/sdk/include/kos/snd.h), [kres](../user/sdk/include/kos/kres.h), [tui](../user/sdk/include/tui.h) |
+| Compact C support | [stdio](../user/sdk/include/klibc/stdio.h), [string](../user/sdk/include/klibc/string.h), [formatting](../user/sdk/include/klibc/fmt.h) |
 
-`libgfx` follows the same member rule. Every graphics program links the
-`hello.exe` set below (`ipc`, `ipcgate`, `nsgate`, `gate`, `console_proto`,
-`args`, `runtime`, `crt0`); the table lists the members beyond it, as the
-link maps of one-call probe programs show them (the archive members are
-the files of `user/sdk/gfx/src/` and `backends/v9958/`):
+The SDK converts native carried errors where specified; provider CALL may return negative signed status with carry clear. C `int`/pointers/counts and arithmetic representation follow the supported SDCC Z80 target, not a host compiler's defaults.
 
-| a program calls | members linked beyond the hello set |
-|---|---|
-| `gfx_open`, `gfx_close`, `gfx_get_info` | `gfx`, `gfx_font`, `gfx_cmd`, `v9958_gfx`, `v9958_io`, `memcpy`, `strlen`, `mul` |
-| `gfx_set_mode`, `gfx_display_enable`, `gfx_show_page`, `gfx_wait_vblank`, `gfx_wait`, `gfx_timing_mark` | `gfx_mode`, plus the `gfx_open` row |
-| `gfx_clear`, `gfx_fill_rect`, `gfx_copy_rect`, `gfx_rect`, `gfx_line`, `gfx_point`, `gfx_begin`, `gfx_end`, `gfx_flush` | `gfx_cmd`, `v9958_io` |
-| `gfx_ellipse`, `gfx_fill_ellipse` | `gfx_ellipse`, `gfx_cmd`, `v9958_io` |
-| `gfx_set_palette` | `gfx_palette`, plus the `gfx_open` row |
-| `gfx_upload_begin`, `gfx_upload_write`, `gfx_upload_end` | `gfx_upload`, `gfx_cmd`, `v9958_io` |
-| `gfx_font_set_glyph`, `gfx_font_reset_glyph`, `gfx_font_reset` | `gfx_font4`, plus the `gfx_open` row |
-| `gfx_text_atlas` | `gfx_atlas`, `sdcc_arith16`, plus the `gfx_open` row |
-| `gfx_text`, `gfx_text_n` | `gfx_text`, `gfx_atlas_draw`, `gfx_atlas`, `gfx_font4`, `sdcc_arith16`, plus the `gfx_open` row |
-| `gfx_text_width` | `gfx_font`, `v9958_io`, `strlen`, `mul` |
-| `gfx_pointer_show`, `gfx_pointer_hide`, `gfx_pointer_shape` | `gfx_pointer` (both members), `gfx_cmd`, `v9958_io`, `memcpy`, `memset` |
+### Reading the public interface families
 
-`hello.exe` links exactly crt0, the runtime, `args`, the console client
-with its gates, `printf` with its formatters and the arithmetic helpers,
-and no filesystem, exec or diagnostic member; `tests/test_sdk.py` checks
-the list.
+An application usually begins with process and console facilities, then chooses a file or device interface. Raw namespace and IPC calls are useful for typed protocols and lower-level services; the file wrapper translates the conventional file operations; compact C support handles ordinary memory, string, formatting and buffered-stream work. Higher-level libraries then build on those facilities rather than requiring new kernel operations for every use case.
 
-## 9. Tests
+The relevant header is the precise reference for the function's parameters, returned counts and supported flags. This chapter describes how to choose the interface, while [filesystem](filesystem.md) explains I/O semantics and the focused [graphics](gfx-sdk.md), [audio](snd-sdk.md), [text UI](tui-sdk.md) and [KRES](kres-sdk.md) manuals explain their application-specific lifecycle.
 
-`tests/test_sdk.py` and `tests/test_source_layout.py`:
+Timing facilities also have different purposes. Polling the monotonic timer lets foreground code measure elapsed time; a subscribed event lets a permanent handler advance bounded work when the system delivers notifications; RT registration and the IOC clock provide the much narrower NMI execution path used by sample playback. A callback is not a concurrent process, and an RT handler is not an unrestricted C interrupt routine. Pick the mechanism that matches the deadline and residency requirements.
 
-- every program's quoted includes resolve inside its directory,
-  `user/sdk/include`, `abi` and its `INCLUDES=`, never into the OS tree,
-  far sources included;
-- the compile flags are exactly the ones in section 2, and far sources get
-  their bank and segment flags;
-- `exepack` refuses a far area that is not at `8000h`, over 16 KiB, or a
-  program that reaches into `8000h-BFFFh`;
-- `libkos` has one member per source and no kernel object;
-- `hello.exe`'s manifest matches its map, the container validates, the
-  scratch is in the window, and the linked members are exactly the
-  expected set;
-- the simulator runs `hello.exe`'s bytes: `splitargs` turns a quoted tail
-  into the documented `argv`.
+## Permanent and segmented storage
 
-`tests/test_bcall.py` checks the banked-call convention on a real SDCC
-build and runs the trampoline in the host Z80. `tests/test_far_data.py`
-checks the far-data rules and runs the far-data program.
-`tests/test_stdio.py` compiles the console client and the stream members
-with the SDK's own flags and runs the linked bytes in the host Z80, with
-the console driver and the file provider stubbed by the probe: the
-console's flush rules (a line at a `'\n'`, a full buffer, a flush before
-every read, a failed flush's error), the stream modes and pool, reading
-and writing through the buffer, and the plan arithmetic on the fixtures
-of section 6.10. `tests/test_io_sim.py` runs the outcome programs in the
-filesystem image from the monitor: `/system/iomix.exe` proves the console
-transcript is the one an unbuffered program produces, and
-`/system/iostream.exe` runs one card-file stream session and reports
-every outcome.
-`tests/test_mouse.py` runs `/system/mouse.exe stage` in the production
-image with the emulated controller scripted: `mouse_track`'s deltas, its
-clamp at both edges, the wheel and the press latch, and the pointer's
-sprite table through moves, scrolls, renders, holds and resets.
-`tests/test_joy.py` compiles `joy_decode.c` for the host and checks
-both readings of every latch byte against the IO controller's tables,
-then runs `/system/joy.exe stage` in the production image with the
-latches scripted: `joy_read` and `joy_read_call` deliver the same raw
-bytes, a keypad code and idle `7Fh` among them.
-`tests/test_serial.py` runs the card program `tests/serial/serial.c` in
-the production image with the console's serial rescue armed: the hold,
-direct I/O through `kos/serial.h` with no driver access to the port
-meanwhile, and the release's restore.
-`tests/test_sdk_package.py` checks the standalone SDK (section 11).
-`tests/test_exerun.py` checks `make run`'s helper without an emulator:
-the 8.3 card names, the refused names and collisions, and that a missing
-image, binary or plugin is named before anything is staged.
+Code/data requiring continuous visibility is permanent: entry/stack, low syscall staging, event handlers and their closure, CODE adapters/returns and asynchronously used tick state. A CODE segment may hide another segment while called; ordinary pointers into its hidden pages are not valid.
 
-## 10. The demo image and the examples
+No initialized writable global data is supported in native EXE/SDK linking. Use zero-initialized storage plus runtime initialization; constants and declared DATA/CODE placement obey packer rules. The compact runtime does not supply every ISO C facility; compiler helper/library availability and format widths remain source constraints.
 
-`user/helloworld/Makefile` builds the examples, and
+Readers copy descriptors but borrow backing resources. FILE/library singleton state is serialized. Saved mapping descriptors are metadata, not permanently displayed pointers.
 
-```sh
-make helloworld-image
-```
+### Permanent storage and logical zones
 
-builds a separate tree (`build-helloworld/`) from `systems/helloworld.json`,
-whose boot program is `/system/hello.exe`. Nothing else differs from
-production. On a board the transcript is the demo's greeting once, the
-launcher's line and then the monitor the image's acceptance policy hands
-the machine to:
+A native process always starts with seven primary pages and common in its working image. Within the ordinary application space the EXE can reserve disjoint CODE and DATA zones. A zone's addresses remain part of the logical layout, but the pages displayed there can change. Permanent code and data must occupy addresses outside those zones.
+
+Imagine a program with a permanent main loop, one CODE zone for several decoders and one DATA zone for a streaming image buffer. The code zone can display a decoder when a veneer calls it, then another decoder when needed, without requiring both to be present in the permanent image. The data zone can display successive portions of an XMEM image object. The permanent stack, current session handles and callback state remain accessible throughout.
 
 ```text
-Hello, KonaOS!
-boot: /system/hello.exe exit 0
-KonaOS native monitor
-Z80>
+  process home image
+  +---------------------------------------+
+  | permanent | CODE zone | DATA zone     |
+  +---------------------------------------+
+                   |            |
+       select decoder A/B       expose a portion of object
+                   |            |
+       return restores prior    close restores prior backing
 ```
 
-because an acceptance image's `after_exit` is `monitor` (section 4), while
-production's `relaunch` starts the shell again.
+The resulting address space is not a flat heap of all process-owned pages. Ownership of an object and its current visibility are separate. Use a handle plus offset to retain a long-lived reference; use a temporary mapped pointer only while its view is active. A pointer returned from a DATA zone cannot be stored and reused after the view closes merely because the object is still allocated.
 
-The examples:
+An ordinary call to a CODE segment uses a generated permanent veneer and an activation. It differs from calling a permanent function because the caller's instructions may disappear while the callee executes. Return must restore the predecessor's mapping before resuming those instructions. This is the reason for the restrictions on function pointers, permanent closure and stack placement, not a convention the programmer can ignore when ordinary tests appear to work.
 
-- **`hello`**: prints a greeting and its arguments.
-- **`fardemo`** (`fardemo.c`, `fardemo_far.c` as `FAR1`): the smallest
-  far-code program. The primary half maps its segment with `segmap` and
-  calls the `__banked` far entry as plain C; the far half prints from a
-  literal inside the aperture, calls back into primary code and returns
-  `(latch << 8) | value`. Booted as the boot program it prints:
+## Startup, execution and standalone builds
 
-  ```text
-  fardemo: begin
-  fardemo: token 50
-  fardemo: hello from the far bank
-  fardemo: far result 502B
-  fardemo: PASS
-  ```
+The nucleus supplies a startup block at `0080h`, entry and permanent stack. Startup initializes BSS/runtime state, splits the counted raw tail and calls `main`. The argument vector contains supplied arguments without a synthetic program-name element. On return, SDK exit attempts buffered output then requests nonreturning teardown; ignored output errors do not change the requested status.
 
-  The token is the aperture latch for the bank the loader chose (bank 5,
-  so P = 2).
-- **`fardata`** (`fardata.c`, `levels.c` as `DATA1`, `fardata_far.c` as
-  `FAR1`): the smallest far-data program. It maps the data segment, reads a
-  4 KiB table and writes a zeroed 2 KiB array, unmaps, and only then makes
-  a banked call with values copied out of the table: the one-window rule in
-  one program.
-- **`files`**: opens, reads and lists files: `files [FILE [DIRECTORY]]`
-  (the defaults are `/system/hello.exe` and `/system`).
-- **`tui_demo`**: core TUI panels, a nested window, styles, frames, a status
-  row and a key loop.
-- **`tui_keys`**: prints the symbolic name of every decoded TUI key.
-- **`tui_dialog`**: menu, list, input, checkbox, buttons and a modal
-  confirmation built on the optional widget archive.
-- **`tui_mouse`**: the same widgets driven by the mouse: a clickable menu
-  bar, checkbox and button, a list the wheel scrolls, a confirm box and a
-  status line showing each event; the keys work alongside.
-- **`gfx_mouse`** (`LIBS=gfx`): libgfx's pointer following the mouse in
-  the 512 x 212 16-colour mode; the left button paints under it, the
-  right button switches to the 256 x 212 256-colour mode and back, a key
-  exits. On a card it runs as an 8.3 name, `GFXMOUSE.EXE`.
+`exec/run` synchronously suspends a parent after the child is fully prepared and source resources close. Child exit restores the parent's exact context. A personality takeover uses a different, one-way lifecycle.
 
-## 11. The standalone SDK
+Standalone build rules use the SDK's prebuilt archives/startup; in-tree wrappers build matching inputs. Packing itself does not require the emulator. `make run` additionally stages 8.3 card names and uses MAME plus an OS image/map/plugin; those external prerequisites do not affect ordinary compilation.
 
-```sh
-make sdk        # build/kos-sdk-<version>/ and its .tar.gz
-```
+### From an argument tail to main
 
-The package holds everything a program needs and nothing from the tree it
-was built in. Repacking unchanged sources reproduces it byte for byte (the
-library is archived with zeroed dates and ids, and the tarball pins its
-order, times and ownership).
+A shell invocation with tail `"FIRST SONG.ZTR" 2` supplies two arguments. The nucleus copies the raw bytes. Startup checks the block version and length, initializes the segment veneer cache where needed and splits a private copy. `argv[0]` is `FIRST SONG.ZTR` and `argv[1]` is `2`. The program name is absent. An empty tail gives argc zero. A returned main status becomes the process exit status.
 
-```text
-kos-sdk-<version>/
-  VERSION          "<version> abi <n>", n = the loader's EXE_ABI_VERSION
-  include/         kos.h, tui.h, tui_widgets.h, kos/*.h, klibc/*.h,
-                   abi/kos/*.h
-  lib/             libkos.lib (the runtime object included), libtui.lib,
-                   libtui_128x35.lib, libtui_widgets.lib, libgfx.lib,
-                   crt0.rel
-  tools/           exepack.py, exemanifest.py, exeplace.py, ihx.py,
-                   exerun.py (Python standard library only), kimg.py
-                   (Pillow for convert and preview; pack and info need only
-                   the standard library), pcmconv.py (KonaOS PCM for
-                   libsnd: FFmpeg for MP3 and resampling);
-                   kres, the KRES container tool (§13), an executable
-                   built for the machine that built the SDK
-  mk/kos.mk        the program rule
-  template/        Makefile and hello.c
-  examples/        hello, fardemo, fardata, files, tui_demo, tui_keys,
-                   tui_dialog, tui_mouse, gfx_mouse
-  docs/            sdk.md, tui.md, exe-format.md
-```
+Spaces and tabs separate unquoted words. Single quotes protect literal text. Double quotes protect separators and support escaped double quotes and backslashes. Adjacent quoted and unquoted pieces form one word. Empty quotes contribute an empty argument. Parsing stops at the buffer end even for an unclosed quote. The SDK admits up to sixteen arguments.
 
-The ABI headers sit under `include/abi/kos/` and the compile line keeps the
-tree's order (`-I include/abi -I include`), so every header resolves the
-paths its includes name.
+### Choosing an I/O interface
 
-From unpacking to running:
+Use a raw FILE handle for a bounded, unbuffered transfer and check its returned byte count. For many small reads, open a buffered stream and let the stream own the handle. For a consumer such as a picture decoder or song player, pass a reader and keep its backing object open. This choice determines who can seek, who must flush, and when the backing storage may be released. Closing a copied reader descriptor cannot close every consumer of a shared cursor.
 
-1. unpack the tarball and `cd` into `template/` (or any directory whose
-   Makefile includes the SDK's `mk/kos.mk` and sets `KOS_SDK_ROOT`);
-2. `make`: the rule builds `build/user/<name>.exe` from `lib/`;
-3. copy the `.exe` to the card (`/fs`), as an 8.3 name;
-4. run it from the monitor with `X /fs/<name>.exe`.
+### Resource ownership across process execution
 
-A new program is a copy of `template/` with its name in the `exe_program`
-line. A program built for another ABI version is refused by the loader.
+A synchronous child is prepared before the parent is suspended. It receives its own process resources and a copy of the CWD, with fresh standard console bindings when available. The parent's file cursors and objects remain its own. On exit the kernel reclaims the child's resources and restores the saved parent continuation. A program using the SDK should not rely on a child having inherited a parent handle simply because the numerical values in the two programs look alike.
 
-### 11.1 Running in the emulator: `make run`
+Within a process, the application should still explicitly close resources in a useful order. A reader borrows its backing file or resource; a view depends on its object; a player may retain a reader and callback closure; an exclusive graphics or sound session controls a shared peripheral. Close dependents before owners and stop asynchronous delivery before retiring its state. Process teardown is a final ownership boundary, not a replacement for checking errors at the point that the application can still report or recover from them.
 
-```sh
-make run KOS_FLASH=/path/to/konaos.bin
-make run KOS_MAME=/path/to/zephyr80-mame
-make run KOS_RUN=player KOS_RUN_ARGS=/fs/NIGHT.ZTR \
-    KOS_ASSETS="songs/night-market.ztr=NIGHT.ZTR" KOS_FLASH=/path/to/konaos.bin
-make run KOS_FLASH=/path/to/konaos.bin KOS_MAME_ARGS=-debug KOS_BREAK=main
-```
+## Placement and callbacks
 
-`make run` builds one program and runs it on the Zephyr-80 emulator (the
-`zephyr80` machine of the Zephyr-80 checkout's MAME,
-`Code/MODERN/Emulator`). `tools/exerun.py` stages the program and its
-assets into the card folder under 8.3 names (the program as
-`<NAME>.EXE`: upper case, characters a FAT short name cannot hold
-dropped, the base cut to eight and the extension to three; `F=N` stages
-`F` as `N`, which must already be a valid 8.3 name; two files under one
-name are refused), starts MAME on the image with that folder as the card
-and the `konaos` plugin loaded, waits for the shell prompt on the screen,
-types `/fs/<NAME>.EXE` and its arguments, and prints the screen lines the
-program left once the prompt returns. The window stays open for use until
-it is closed, unless `KOS_RUN_EXIT=1`.
+### Declaring zones
 
-| Variable | Meaning | Default |
-|---|---|---|
-| `KOS_RUN` | the program | the Makefile's only program |
-| `KOS_RUN_ARGS` | its arguments | none |
-| `KOS_ASSETS` | files staged beside it, `F` or `F=NAME.EXT` | none |
-| `KOS_FLASH` | the KonaOS flash image | required, unless `KOS_MAME` names a bundle |
-| `KOS_OSMAP` | its link map, for symbols | `konaos.map` beside the image |
-| `KOS_MAME` | the MAME binary, or the emulator bundle's directory | `mamepbitz` on `PATH` |
-| `KOS_MAME_PLUGINS` | the directory holding `konaos/` | `plugins/` beside the binary |
-| `KOS_CARD` | the card folder | `build/card` |
-| `KOS_MAME_ARGS` | extra MAME options | none |
-| `KOS_BREAK` | symbols to break at (with `-debug`) | none |
-| `KOS_RUN_EXIT` | `1`: end MAME when the program returns; fail unless it did | unset |
+`ZONES=name=FIRST+COUNT[/code|/data]:...` declares up to four disjoint runs in pages 1–6; ids follow declaration order. Generated `zones.h` names ids/bases/sizes/use and segment ids. [EXE](exe-format.md) owns encoded bytes and entry/stack exclusions.
 
-The emulator bundle (`Code/MODERN/Emulator/docs/bundle.md`) is one archive
-with the binary, the plugin and a KonaOS image: when `KOS_MAME` names its
-extracted directory, that one setting supplies the binary (`mamepbitz`), the
-plugin (`plugins/`), the image (`konaos.bin`) and its map, and `KOS_FLASH`,
-`KOS_OSMAP` and `KOS_MAME_PLUGINS` still override each.
+`OVERLAYS=name@zone:...` declares CODE segments. `DATASEGS=name@zone:...` declares bound data; a data-only CODE-zone segment follows CODE activation rules. `BLOBS=file:...` declares unbound DATA. `PLACE=module=segment` pins members; `PERMANENT=...` retains source closure, and `PRIVATE=...` keeps designated module data/constants with its segment and rejects outside references. `HEADROOM` and `STACK_TOP` affect permanent layout. [The rule](../mk/kos.mk) owns exact accepted syntax; FARn/DATAn/RESIDENT options are refused.
 
-Paths may contain spaces. The card folder is created when missing; staged
-files replace files of the same name and nothing else in it is touched.
-`build/run/` holds the session, `console.txt` (every changed screen with
-its emulated time) and `result.txt`.
+Event/callback closure must stay permanent unless the specific callback metadata proves a shared CODE placement. A handler cannot invoke CODE veneers. View preparation, opening, closing and release are separate. For runtime objects, `xfree` returns `EBUSY` while any view is open; loader segments refuse individual free and release at exit. Keep arithmetic/counts and NUL scans within their public contracts.
 
-The emulator is a tool of its own and nothing else needs it: `make`, the
-program targets and the packing never look for it, and a missing binary,
-image or plugin is an error of `make run` only, naming the variable to
-set. The `konaos` plugin ships with the emulator, in the `plugins/`
-directory beside its binary (or the bundle's); it reads the program's map,
-`place/placement.json`, the EXE manifest and the EXE, so `KOS_BREAK`
-names one of the program's symbols (`main`) or another image's as
-`image:name` (`konaos:<symbol>` for the OS), and the stop happens only in
-the bank the loader put that code in, a far segment and the home zone at
-8000h included. The emulator's documentation in `Code/MODERN/Emulator`
-describes building MAME, the card and the other options
-(`docs/build-and-run.md`) and the plugin's debugger use
-(`docs/zephyr80-debugging.md`).
+### Choosing what to place permanently
 
-`tests/test_sdk_package.py` builds the tarball, unpacks it outside the
-repository, checks the file list, the header closure, the version and the
-archive's metadata, builds `template/`, `examples/` and the TUI fixture
-with the tree's paths absent, runs the result through the production
-image's monitor in the simulator, checks that a copy with a changed
-ABI byte is refused, and that `make run` alone looks for the emulator.
-The emulator runs of `make run` itself are the Zephyr-80 checkout's
-acceptance cases (`Code/MODERN/Emulator/tests`, `sdk-run`).
+Begin by identifying the instructions and data that have to remain visible under every mapping the program uses. The entry and stack are obvious examples. Less obvious are an event handler's call graph, a player's tick tables, the code that opens and closes a view, and the data referenced by a function pointer invoked during a crossing. Treat these as a closure rather than marking only the handler's entry symbol permanent.
 
-## 12. Far data
+Then identify work that runs in bounded, synchronous phases: an infrequently used decoder, import operation or command-specific implementation. Such code is a candidate for a CODE segment provided its call/return and data references obey the placement contract. Large assets can be represented as DATA segments or XMEM objects and accessed through bounded views or copies. The object may outlive any particular view and may be accessed without reserving a logical window for its full size.
 
-Data that does not fit in the program's 56 KiB. Four ways in:
+A useful debugging question is not simply "where did the linker put this function?" but "which map will be active when this function reads that datum or returns to its caller?" A pointer-member table that the placer cannot see may otherwise cause code to look correct in the home image but fail after a segment change. The placement report and the generated zone definitions give concrete evidence of the intended arrangement.
 
-| kind | declared | reached | costs |
-|---|---|---|---|
-| `DATAn=` sources | at build time, in C | `farmap(n)`: the sources' symbols work as plain pointers until `farunmap` | one auxiliary bank per segment, for the program's whole life |
-| `BLOBS=` files | at build time, binary files | `blob(n)` gives the handle; `xread`/`xwrite` copy | slots only; a copy per access |
-| `xalloc` | at run time | `xread`/`xwrite`, or `xmap` + `aperture_open` if mappable | a bank's aperture slice for a mappable object, slots otherwise |
-| `xload(path, flags)` | at run time, a file | its handle, as for `xalloc` | one copy of the file |
+### Callback and stream scheduling
 
-```c
-unsigned char saved;
-const unsigned char *table = farmap(1, &saved);   /* the DATA1 segment */
+An application with a foreground event loop can periodically process input, draw bounded regions and service a streaming player. Timer events can advance the player's permanent resident tick closure; source reads and decoding that might block remain foreground work. This allows music to continue while the application performs ordinary operations, but it is not a guarantee of playback during an arbitrarily long redraw or synchronous child execution.
 
-if (table == (const unsigned char *)0) {
-	return 1;        /* `saved` holds the negated error */
-}
-level = table[level_index];   /* a plain access */
-farunmap(saved);              /* restore the caller's mapping */
-```
+Before introducing callbacks into an existing application, identify its shared scratch and libraries that assume serialization. A callback must not independently reuse an interrupted FILE cursor, TUI model, graphics upload state or request scratch without a contract that makes the operation safe. The event mechanism preserves the native continuation and certain designated SDK state; it does not make every library reentrant. The [audio](snd-sdk.md) chapter provides a concrete producer/consumer example and the [ABI](abi.md) describes the underlying crossing.
 
-- A `DATAn` source holds `const` tables and zeroed objects. The `const`
-  objects form the segment's image at `8000h` (`--constseg DATA<n>`); the
-  zeroed ones its BSS right after (`--dataseg DATA<n>B`), which the loader
-  zeroes. An initialized writable object is refused at build time with its
-  name: initialize it at run time.
-- `xload` loads a whole file: at most 32 KiB, or 16 KiB when mappable. A
-  mappable object is filled by reading straight into the open aperture
-  (one copy); a plain one through a 512-byte buffer. A larger file is
-  streamed with `open`/`read` instead.
+## Reporting failures
 
-**One window.** There is one far window, and far code shares it with
-mapped far data: a `__banked` function and a mapped segment are never
-visible together. Primary code maps data and uses pointers; a `__banked`
-function reaches far data only by copy (`xread`, or values the primary
-copies out first). `farunmap` before a banked call and `farmap` after: each
-mapper restores exactly the latch it saved.
+Failed calls can retain partial buffers/output or local state; see [files](filesystem.md), [graphics](gfx-sdk.md), [KRES](kres-sdk.md), [audio](snd-sdk.md) and [TUI](tui-sdk.md). SDK cleanup often ignores provider/refusal status. Formatting temporary bounds, unbounded string scans, input numeric wrap and narrowed handles/coordinates remain caller constraints on the Z80 target.
 
-**Bank budget.** Each far-code segment and each mappable data segment takes
-one auxiliary bank's aperture slice; the program's own bank never counts.
-With six application banks, at most five such segments fit, and fewer when
-other processes hold banks. A program that asks for more is refused when it
-is run (`run` returns `-KOS_ENOSPC`) and nothing is allocated.
+Unbound segment image+BSS is at most 65535 bytes under packer admission, with nonempty host payload and row/object/page availability constraints. Bound segments also fit their zones. Runtime success does not follow from satisfying only a format maximum.
 
-**Costs.** A banked call costs about 31 µs. Access through an open window
-costs nothing extra. `xread` costs about 21 T-states per byte in the fast
-slots and 287 in the slow ones. Walk a large table by mapping it; read a
-few bytes from many places by copying.
+## Program and stream budgets
 
-## 13. KRES (the resource container)
+Permanent capacity, declared zones, finite page/object/view/activation pools, private stack and library BSS all constrain a program. The placer leaves configured headroom and emits a plan on refusal. No complete application timing or stack maximum follows from library reservations or default stack options.
 
-KRES is a small WAD-style named-resource container in one file
-(`docs/kres-sdk-design.md` is the specification): any number of named
-byte resources (up to 65,535, within the 65,535-record container
-limit), each one contiguous run of 512-byte records, listed in one
-contiguous catalog sorted by name. The catalog's location and capacity
-live in the header; a mutable container's catalog grows by relocating
-to the allocation mark, doubling, at the commit that outgrows it. The
-commit is crash-safe and compaction is an explicit rebuild. Sealed
-containers are built once, their catalog last, and only read.
+Stream planning APIs report configuration/measurements; chosen rates, worst foreground pause and producer slack determine safe buffering. No universal uninterrupted-audio or frame-rate promise applies.
 
-The portable core lives in `user/sdk/kres/src/` with the public header
-`kos/kres.h`. The core reaches storage only through a small adapter,
-`struct kres_io` (open/close/size/read/write/seek/sync/truncate/rename/
-unlink); the host edition ships a stdio adapter, the KonaOS edition the
-SDK file API. A program that does not link libkres pays nothing for it.
+## Implementation locator
 
-The API in one paragraph:
+[Rules](../mk/kos.mk) · [In-tree SDK wrapper](../user/sdk/exe.mk) · [Placer](../tools/exeplace.py) · [EXE packer](../tools/exepack.py) · [SDK packer](../tools/sdkpack.py) · [Emulator runner](../tools/exerun.py) · [Startup](../user/sdk/src/crt0.asm) · [Veneers](../user/sdk/src/mk2/vcall.asm) · [Native ABI](abi.md)
 
-- `kres_install(io, ctx)` installs the adapter and the per-process
-  context once, read-only; `kres_install_mut(io, cache, ctx)` also
-  installs the catalog store and the read path's mutation-side hooks
-  (writable opens, create-on-missing and close-flush).
-- `kres_open(c, path, flags)` binds a container (KRES_OPEN_READ/WRITE/
-  CREATE), `kres_close` flushes and closes, `kres_flush` commits.
-- `kres_get`, `kres_create`, `kres_read`, `kres_write`, `kres_seek`,
-  `kres_resize`, `kres_reserve`, `kres_read_records`,
-  `kres_write_records` work one resource; `kres_rclose` closes a
-  descriptor. Record operations do not touch the cursor; a write past
-  the logical EOF is refused, a write at it extends.
-- `kres_stat`, `kres_delete`, `kres_rename`, `kres_iter_begin`,
-  `kres_iter_next` walk the catalog. Lookups are a binary search over
-  the sorted catalog; the iterator returns names in unsigned byte
-  order.
-- `kres_compact(path, flags)` rebuilds in a temporary file and swaps
-  names: by default preserving reservations, KRES_TIGHT dropping slack,
-  KRES_SEAL producing a sealed container.
-- `kres_extract` copies one resource's bytes into a new file.
-- `kres_verify(path, usage)` is the validation pass: it fails closed on
-  a malformed file, never follows an unchecked offset, and reports the
-  live, catalog and abandoned records in `usage` (may be NULL).
-- `kres_build_begin(path)`, then `kres_build_add/write` for any number
-  of resources, then `kres_build_end` build a sealed container; the
-  count need not be known in advance. An interrupted build is an
-  invalid file (`kres_build_abort` closes it).
+## Further reading
 
-Errors are negated KOS codes; KRES_E_FULL (the 65,535-resource format
-limit), KRES_E_RECLIM (the 65,535-record limit), KRES_E_BAD (not a
-valid KRES file, including a torn header) and KRES_E_GROW are the
-format's own. A writable container whose catalog store cannot grow
-answers KOS_ENOSPC.
-
-The host tool `kres` (`tools/kres` in the SDK; `build/host/kres`, from
-`make kres-host`, in the OS tree) implements create,
-list, show, import, extract, unpack, pack, verify, compact and seal;
-pack takes any number of files and sorts their names, verify prints the
-extent accounting.
-Names are CP850 bytes converted at the host boundary only; payloads are
-byte for byte. Export refuses unsafe paths and case-insensitive
-collisions.
-
-The archive member rule applies: the read path, the mutation and flush
-machinery, the builder and the compactor are separate members, so a
-program that only reads sealed containers links none of the
-catalog-commit or compaction code.
-
-The KonaOS edition ships as `libkres.lib`, linked with `LIBS=kres`
-(like `LIBS=gfx`). Its members:
-
-| member | holds |
-|---|---|
-| `kres_util.rel` | the install, header parse, entry codecs, shared buffer, the record cache and binary search |
-| `kres_read.rel` | open/close/get/read/seek, the read path |
-| `kres_adapter.rel` | the KonaOS adapter's read side |
-| `kres_cache_xmem.rel` | the XMEM catalog store (writable containers, the builder) |
-| `kres_mut.rel` | mutation, flush and the growth machinery |
-| `kres_adapter_mut.rel` | the adapter's write/truncate/rename/unlink |
-| `kres_build.rel` | the sealed builder |
-| `kres_compact.rel` | rebuild compaction |
-| `kres_extract.rel` | one-resource export |
-| `kres_verify.rel` | the validation pass |
-
-A reader links only the first three members (about 7.3 KiB of code,
-1 KiB of static data, no XMEM) and calls
-`kres_install(&kres_io_konaos_read, &ctx)` (from `kos/kres_konaos.h`);
-a mutating program calls
-`kres_install_mut(&kres_io_konaos, &kres_cache_xmem, &ctx)`. The
-adapter keeps two file slots keyed by container and the card serves at
-most two open files system-wide, so a tool flushes and **closes its
-container before `run()`ing the next tool** (design §9.1); compaction
-holds both slots. A read-only open reads the catalog through one
-512-byte record cache: a lookup in an N-entry catalog reads at most
-ceil(log2(N + 1)) catalog records (about 17 ms each on the board), a
-walk one record per eight entries. A writable open loads the catalog
-into the XMEM store: 2 KiB up to 32 entries, growing in 16 KiB chunks
-to at most 4,096 entries, freed at close. A write beyond the
-physical end extends the file with zero records; compaction's
-temporary and recovery files spell with 8.3 names in the container's
-directory. `krestest` (tests/kres) and `tests/test_kres_native.py` are
-the native acceptance program and replays.
+[Application and build guide](development.md) · [Tutorials](tutorials.md) · [Driver guide](driver-development.md) · [Architecture](architecture.md) · [Memory](memory.md) · [EXE](exe-format.md) · [Files](filesystem.md) · [Graphics](gfx-sdk.md) · [Audio](snd-sdk.md) · [TUI](tui-sdk.md) · [Resources](kres-sdk.md)

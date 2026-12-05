@@ -41,6 +41,17 @@
  *   * exit from far context: the last act is a far call whose entry runs
  *     SYS_EXIT with the aperture open; the parent's capacity check and
  *     the launcher's report prove the release.
+ *
+ * Built for Zephyr-80 Mk2 (KOS_BOARD_MK2) the program is the Mk2 model
+ * (architecture 2.7.6): the two far halves are CODE segments 1 and 2 of
+ * the CODE zone `exec` at 8000h, each an object of its own pages with a
+ * handle and the view the loader prepared, and every call into them is a
+ * placer veneer or a `__banked` call - no token, no `farcall`.  No latch
+ * reads back, so the "token" a row compares is the sum of the zone's
+ * first 64 bytes: each segment's from its object (`xread`), the program's
+ * own page zeroed there, so the sum names what the zone shows.  A
+ * permanent `__banked` definition is a plain call, and the old mappable
+ * flag is an unknown flag.
  */
 
 #include "kos.h"
@@ -58,9 +69,45 @@
 #define BK_32_A  0x01020304ul
 #define BK_32_B  0x11121314ul
 
+#if defined(KOS_BOARD_MK2)
+#include "zones.h"
+
+/* What the CODE zone shows: the sum of its first 64 bytes (the far
+ * halves compute the same, tests/xmem/xmem_far_code.c). */
+static unsigned int in_force(unsigned int unused)
+{
+	const volatile unsigned char *p =
+		(const volatile unsigned char *)ZONE_EXEC_BASE;
+	unsigned char sum = 0u;
+	unsigned char i;
+
+	(void)unused;
+	for (i = 0u; i < 64u; ++i) {
+		sum = (unsigned char)(sum + p[i]);
+	}
+	return sum;
+}
+
+/* The same sum over a segment's object: its first 64 bytes. */
+static unsigned int segment_token(unsigned int handle)
+{
+	unsigned char bytes[64];
+	unsigned char sum = 0u;
+	unsigned char i;
+
+	if (xread(handle, 0ul, bytes, 64u) != 64) {
+		return 0x100u;
+	}
+	for (i = 0u; i < 64u; ++i) {
+		sum = (unsigned char)(sum + bytes[i]);
+	}
+	return sum;
+}
+#else
 /* The banking latch (port 00h): mode in D4-D3, bank in D2-D0, page in
  * D7-D5.  Read directly - no SDK call touches it. */
 __sfr __at 0x00 latch_port;
+#endif
 
 /* The far halves: tests/xmem/xmem_far_code.c (linked at 8000h as segment
  * 1) and tests/xmem/xmem_far_code2.c (segment 2).  The plain entries are
@@ -93,7 +140,8 @@ extern unsigned int xmem_bk2(unsigned int seed) __banked;
 
 /* A `__banked` definition in the primary bank: its module emits `b_` = 0,
  * which is not a far segment id, so the trampoline reports
- * KOS_RT_EFARMAP instead of calling it (the caller reads the -code). */
+ * KOS_RT_EFARMAP instead of calling it (the caller reads the -code); on
+ * Mk2 ordinal 0 is permanent code and the call is a plain call. */
 unsigned int xmem_bk_bank0(unsigned int a) __banked;
 unsigned int xmem_bk_bank0(unsigned int a) __banked
 {
@@ -157,10 +205,14 @@ int main(void)
 	struct kos_seg_info info;
 	unsigned int t1 = 0u;
 	unsigned int t2 = 0u;
+#if !defined(KOS_BOARD_MK2)
 	unsigned int tm = 0u;
 	unsigned int address = 0u;
+#endif
 	unsigned int handle;
+#if !defined(KOS_BOARD_MK2)
 	unsigned int mappable;
+#endif
 	unsigned int expected;
 	unsigned char value8;
 	unsigned int value16;
@@ -179,6 +231,32 @@ int main(void)
 	info2.kind = 0u;
 	info2.state = 0u;
 	info2.handle = 0xFFFFu;
+#if defined(KOS_BOARD_MK2)
+	/* Mk2: CODE segments of the zone, each with its object handle and
+	 * the view the loader prepared; the zone shows the program's own
+	 * page, zeroed here, until a call runs a segment. */
+	check("seg-info-1",
+	      seginfo(1u, &info1) == 0 &&
+	      info1.kind == KOS_SEG_KIND_CODE &&
+	      info1.state == KOS_SEG_STATE_LOADED &&
+	      info1.handle != 0u && info1.size > 0u &&
+	      info1.zone == ZONE_EXEC && info1.view != 0u &&
+	      info1.base == ZONE_EXEC_BASE);
+	check("seg-info-2",
+	      seginfo(2u, &info2) == 0 &&
+	      info2.kind == KOS_SEG_KIND_CODE &&
+	      info2.state == KOS_SEG_STATE_LOADED &&
+	      info2.handle != 0u && info2.size > 0u &&
+	      info2.zone == ZONE_EXEC && info2.view != 0u &&
+	      info2.view != info1.view);
+	info.size = 0u;
+	check("seg-info-unknown", seginfo(3u, &info) == -KOS_EINVAL);
+	memset((void *)ZONE_EXEC_BASE, 0, 64u);
+	t1 = segment_token(info1.handle);
+	t2 = segment_token(info2.handle);
+	check("seg-token", t1 != 0u && t1 <= 0xFFu && t2 != 0u &&
+	      t2 <= 0xFFu && in_force(0u) == 0u);
+#else
 	check("seg-info-1",
 	      seginfo(1u, &info1) == 0 &&
 	      info1.kind == KOS_SEG_KIND_FAR_CODE &&
@@ -208,6 +286,7 @@ int main(void)
 	check("seg-map-refused",
 	      segmap(0u) == -KOS_EINVAL &&
 	      segmap(3u) == -KOS_EINVAL);
+#endif
 
 	/* The far call: map, a plain CALL and return.  The far code moves
 	 * primary data and calls primary code; the child it execs checks
@@ -217,23 +296,35 @@ int main(void)
 	if ((int)handle >= 1) {
 		xmem_far_marker = 0u;
 		make_tail(handle);
+#if defined(KOS_BOARD_MK2)
+		result = xmem_far_entry((int)handle, (int)tail);
+#else
 		result = farcall(1u, xmem_far_entry, (int)handle,
 				      (int)tail);
+#endif
 		check("far-call-1",
 		      result == (int)((t1 << 8) |
 				      (unsigned int)CHILD_STATUS));
 		check("far-latch-1", ((unsigned int)result >> 8) == t1);
 		check("far-exec-status",
 		      (result & 0xFF) == CHILD_STATUS);
+#if defined(KOS_BOARD_MK2)
+		result = xmem_far_entry2((int)handle, 0);
+#else
 		result = farcall(2u, xmem_far_entry2, (int)handle, 0);
+#endif
 		check("far-call-2",
 		      result == (int)((t2 << 8) |
 				      ((unsigned int)(handle + 1u) &
 				       0xFFu)));
 		check("far-latch-2", ((unsigned int)result >> 8) == t2);
 		check("far-banks-differ", t2 != t1);
+#if defined(KOS_BOARD_MK2)
+		check("far-aperture-closed", in_force(0u) == 0u);
+#else
 		check("far-aperture-closed",
 		      ((unsigned int)latch_port & 0xE0u) == 0u);
+#endif
 		/* The far entry bumped the primary static once and the
 		 * primary code it called bumped it again, in each call. */
 		check("far-marker", xmem_far_marker == 4u);
@@ -252,6 +343,10 @@ int main(void)
 	 * mappable data: the newly mappable object packs into that bank,
 	 * so it shares the segment's token (same page) and appears at
 	 * A000h in the aperture. */
+#if defined(KOS_BOARD_MK2)
+	/* Mk2 has no mappable object: the bit is an unknown flag. */
+	check("far-mappable-refused", xalloc(8192u, 1u) == -KOS_EINVAL);
+#else
 	mappable = (unsigned int)xalloc(8192u,
 						KOS_XMEM_FLAG_MAPPABLE);
 	check("far-mappable-alloc", (int)mappable >= 1);
@@ -263,6 +358,7 @@ int main(void)
 		      address == APERTURE_BASE + 0x2000u);
 		(void)xfree(mappable);
 	}
+#endif
 	if ((int)handle >= 1) {
 		(void)xfree(handle);
 	}
@@ -322,11 +418,19 @@ int main(void)
 	 * segment: the trampoline reports KOS_RT_EFARMAP (DE = -code)
 	 * instead of calling it. */
 	result = (int)xmem_bk_bank0(BK_16_A);
+#if defined(KOS_BOARD_MK2)
+	check("bk-permanent", result == (int)BK_16_A);
+#else
 	check("bk-invalid-segment", result == -KOS_RT_EFARMAP);
+#endif
 
 	/* Every call above restored this caller's latch. */
+#if defined(KOS_BOARD_MK2)
+	check("bk-aperture-closed", in_force(0u) == 0u);
+#else
 	check("bk-aperture-closed",
 	      ((unsigned int)latch_port & 0xE0u) == 0u);
+#endif
 
 	printf("xmem-far: %u checks, %u failures\r\n", checks, failures);
 	if (failures == 0u) {
@@ -339,7 +443,11 @@ int main(void)
 	 * aperture open onto segment 1.  It does not return; the
 	 * launcher's report and the parent's capacity check prove that
 	 * exit released the segments, the objects and the bank slots. */
+#if defined(KOS_BOARD_MK2)
+	(void)xmem_far_exit((failures == 0u) ? (int)FAR_STATUS : 1, 0);
+#else
 	(void)farcall(1u, xmem_far_exit,
 			   (failures == 0u) ? (int)FAR_STATUS : 1, 0);
+#endif
 	return 1; /* not reached */
 }

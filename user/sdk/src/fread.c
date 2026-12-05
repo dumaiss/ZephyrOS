@@ -1,26 +1,34 @@
-/* KonaOS klibc: the stream reading group.
- *
- * `fread`, `fgetc`/`getc` and `fgets` all come through the stream's
- * 512-byte buffer (kos_stream_refill): a byte loop costs one buffer copy
- * per byte and one file read per 512, not one IPC call per byte.  A read
- * of a buffer or more goes straight into the caller's memory - one copy,
- * not two - after the buffered bytes are consumed; the direct reads are
- * chunked to the one descriptor a call carries (KOS_STREAM_IO_MAX).
+/**
+ * fread.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
 #include "stdio_internal.h"
 
-/* Read one item of `size` bytes into `dst`; returns the bytes read, which
- * fall short of `size` at end of file or after an error (that sets the
- * stream's flag).  One item at a time keeps the loop free of a multiply
- * (docs/sdk.md section 5) and lets fread count whole items only. */
-static int fread_item(struct kos_stream *s, unsigned char *dst,
-		      unsigned int size)
+/**
+ * Consume buffered runs first, direct-read descriptor-sized chunks for
+ * requests>=512, then refill for a smaller tail. Advance logical pos only by
+ * delivered bytes. Return delivered count on EOF/error; set sticky EOF/ERR and
+ * retain partial destination. Caller supplies live readable stream and
+ * writable extent.
+ *
+ * Implementation walkthrough:
+ * 1. Serve unread buffer runs first; logical pos advances only by copied
+ * bytes.
+ * 2. Read larger remaining spans directly in descriptor-sized chunks;
+ * preserve partial output on refusal.
+ * 3. Refill only the small tail; zero/error stops and caller reports
+ * complete-item prefix.
+ */
+static unsigned int fread_span(struct kos_stream *s, unsigned char *dst,
+			       unsigned int size)
 {
 	unsigned int got = 0u;
 
+	/* Phase 1 — Serve unread buffer runs first; logical pos advances
+	 * only by copied bytes. */
 	while (got < size) {
 		unsigned int remaining = size - got;
 
@@ -35,6 +43,8 @@ static int fread_item(struct kos_stream *s, unsigned char *dst,
 			got += take;
 			continue;
 		}
+		/* Phase 2 — Read larger remaining spans directly in
+		 * descriptor-sized chunks; preserve partial output on refusal. */
 		if (remaining >= KOS_STREAM_BUF_SIZE) {
 			unsigned int chunk = remaining > KOS_STREAM_IO_MAX ?
 					     KOS_STREAM_IO_MAX : remaining;
@@ -53,19 +63,34 @@ static int fread_item(struct kos_stream *s, unsigned char *dst,
 			s->pos += (long)result;
 			continue;
 		}
+		/* Phase 3 — Refill only the small tail; zero/error stops and caller
+		 * reports complete-item prefix. */
 		if (kos_stream_refill(s) <= 0) {
 			break;
 		}
 	}
-	return (int)got;
+	return got;
 }
 
+/**
+ *  Return whole items read; size0 or nmemb0 returns0 before validation.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Handle zero and invalid requests before destination writes.
+ * 2. Use byte/single-item/small-product fast paths with identical partial-
+ * item semantics.
+ * 3. Group whole items within16-bit byte count; stop on short span but retain
+ * partial final-item bytes.
+ */
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
 	unsigned char *at = (unsigned char *)ptr;
-	unsigned int items;
+	unsigned int limit, group, bytes, got, items = 0u;
 
+	/* Phase 1 — Handle zero and invalid requests before destination
+	 * writes. */
 	if (size == 0u || nmemb == 0u) {
 		return 0u;
 	}
@@ -76,15 +101,42 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream)
 		}
 		return 0u;
 	}
-	for (items = 0u; items < nmemb; ++items) {
-		if (fread_item(s, at, size) != (int)size) {
+	/* Phase 2 — Use byte/single-item/small-product fast paths with
+	 * identical partial-item semantics. */
+	if (size == 1u) {
+		return (size_t)fread_span(s, at, nmemb);
+	}
+	if (nmemb == 1u) {
+		return fread_span(s, at, size) == size ? 1u : 0u;
+	}
+	if ((size | nmemb) <= 0xFFu) {
+		bytes = nmemb * size;
+		got = fread_span(s, at, bytes);
+		return (size_t)(got == bytes ? nmemb : got / size);
+	}
+	/* Phase 3 — Group whole items within16-bit byte count; stop on short
+	 * span but retain partial final-item bytes. */
+	limit = 0xFFFFu / size;
+	while (nmemb != 0u) {
+		group = nmemb < limit ? nmemb : limit;
+		bytes = group * size;
+		got = fread_span(s, at, bytes);
+		if (got != bytes) {
+			items += got / size;
 			break;
 		}
-		at += size;
+		items += group;
+		at += bytes;
+		nmemb -= group;
 	}
 	return (size_t)items;
 }
 
+/**
+ *  Read one buffered unsigned byte and advance logical pos, refilling when
+ * exhausted.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ */
 int fgetc(FILE *stream)
 {
 	struct kos_stream *s = KOS_STREAM_SLOT(stream);
@@ -102,11 +154,20 @@ int fgetc(FILE *stream)
 	return (int)(unsigned char)s->buf[s->next++];
 }
 
+/**
+ *  Read one buffered unsigned byte and advance logical pos, refilling when
+ * exhausted.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ */
 int getc(FILE *stream)
 {
 	return fgetc(stream);
 }
 
+/**
+ *  Read at most size-1 bytes through fgetc, retaining newline.
+ * @see user/sdk/include/klibc/stdio.h for caller contract.
+ */
 char *fgets(char *dst, int size, FILE *stream)
 {
 	int i = 0;

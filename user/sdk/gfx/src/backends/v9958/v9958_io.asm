@@ -12,7 +12,7 @@
 ;   void f(uint8_t value, uint8_t reg)    A = value, L = reg
 ;   void f(uint8_t value)                 A = value
 ;   void f(void)
-;   void f(uint8_t r14, uint16_t offset)  A = r14, DE = offset
+;   void f(uint8_t r 14, uint16_t offset)  A = r 14, DE = offset
 ;   void f(const uint8_t *src, uint16_t length)  HL = src, DE = length
 ;
 ; The register write and the command wait mirror the proven driver
@@ -87,6 +87,27 @@ _gfx_upload_active::
 ;   One register write under native WAIT: value, register | 80h.  The
 ;   hardware holds the I/O cycle while the engine accepts the byte.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_reg
+; Purpose:
+;   A=value,L=register; write value and selector through command port.
+; AF/C/H change locally; DE/IX/IY and alternate registers are untouched
+; locally.
+; Entry:
+;   A=value,L=VDP register selector; mirrored command port valid.
+; Exit:
+;   Value then register|80h emitted; DE, B, IX, IY and alternate registers
+; untouched locally.
+; Clobbers:
+;   AF, C, H. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. Caller serializes the two-byte
+; register latch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_reg::
 	ld	h,a
 	ld	a,(_gfx_v9958_port_cmd)
@@ -105,6 +126,26 @@ _gfx_v9958_io_reg::
 ;   wait, never across it.  A command that never completes is a
 ;   hardware fault.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_wait_command
+; Purpose:
+;   Poll selected status 2 CE clear and return C=command port. AF/C change;
+; no timeout, DI/EI or software queue execution.
+; Entry:
+;   Exclusive VDP handle; status register 2 selected and mirrored command
+; port valid.
+; Exit:
+;   C=command port, A has the final status/test result; no timeout.
+; Clobbers:
+;   AF, C. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. IRQ/callback code must not change
+; selector/latches.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_wait_command::
 	ld	a,(_gfx_v9958_port_cmd)
 	ld	c,a
@@ -120,6 +161,25 @@ gfx_v9958_wait_loop:
 ;   S#2.VR to clear (leaving any current retrace), then for it to rise.
 ;   A call inside a retrace therefore waits for the following frame.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_wait_vblank
+; Purpose:
+;   Poll selected status 2 VR low then high, C=command port. AF/C change;
+; entry within retrace waits for the next frame, with no timeout.
+; Entry:
+;   Exclusive VDP handle, selected status 2 and mirrored command port.
+; Exit:
+;   C=command port; return after observed VR low then high.
+; Clobbers:
+;   AF, C. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. Interfering selector/latch access is
+; forbidden.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_wait_vblank::
 	ld	a,(_gfx_v9958_port_cmd)
 	ld	c,a
@@ -134,12 +194,32 @@ gfx_v9958_vblank_set:
 	ret
 
 ; ---------------------------------------------------------------------------
-; void gfx_v9958_io_set_vram(uint8_t r14, uint16_t offset);  A=r14, DE=offset
+; void gfx_v9958_io_set_vram(uint8_t r 14, uint16_t offset);  A=r 14, DE=offset
 ;   Wait for the engine, select R#14 = A16..A14, then the two
 ;   command-port address bytes; the data port's following writes land at
-;   the address and auto-increment.  The caller computes r14 and offset
+;   the address and auto-increment.  The caller computes r 14 and offset
 ;   from the pixel row (gfx_upload.c).
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_set_vram
+; Purpose:
+;   A=R14 high address,DE=offset. Save high address across engine wait,
+; program R14 then low/high write address. Source and active code/stack
+; mapping remain stable.
+; Entry:
+;   A=R14 high address,DE=low 14-bit offset.
+; Exit:
+;   CPU VRAM write address programmed; DE and alternate registers unchanged.
+; Clobbers:
+;   AF, C, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   One saved AF word across wait plus nested CALL returns; no SP switch.
+; Interrupts:
+;   IFF unchanged locally and in called wait/register helpers; caller owns
+; latch/address ordering.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_set_vram::
 	push	af			; the R#14 value survives the wait
 	call	_gfx_v9958_io_wait_command
@@ -159,41 +239,107 @@ _gfx_v9958_io_set_vram::
 ; ---------------------------------------------------------------------------
 ; void gfx_v9958_io_stream_vram(const uint8_t *src, uint16_t length);
 ;   HL = src, DE = length.  The upload's byte stream: `length` bytes
-;   through the data port in 256-byte blocks, the hardware WAIT pacing
-;   every OUT.
+;   through the data port, the hardware WAIT pacing every OUT.  The
+;   256-byte blocks and the remainder's whole 16s run as 16 OUTIs and a
+;   JP NZ (B counts the bytes: 16.6 T a byte), the last 0-15 bytes one
+;   at a time.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_stream_vram
+; Purpose:
+;   HL=readable bytes,DE=length; stream 256-byte blocks,16-byte groups then
+; tail bytes under native WAIT. Caller owns the programmed VRAM address.
+; AF/BC/DE/HL change; no local DI/EI.
+; Entry:
+;   HL=readable source,DE=byte length; valid programmed VRAM write address.
+; Exit:
+;   Requested bytes emitted, source advanced; no error/status channel.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only; no CALL or local pushes.
+; Interrupts:
+;   IFF unchanged; no DI/EI. Caller ensures callbacks cannot redirect the
+; VRAM address.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_stream_vram::
-	ex	de,hl			; HL = length, DE = src
 	ld	a,(_gfx_v9958_port_data)
 	ld	c,a
-gfx_v9958_vram_loop:
-	ld	a,h
+	ld	a,e
+	ld	e,d			; E = the 256-byte blocks
+	ld	d,a			; D = the remainder
+gfx_v9958_vram_next:
+	ld	a,e
 	or	a
-	jr	nz,gfx_v9958_vram_256
-	ld	a,l
-	or	a
+	jr	z,gfx_v9958_vram_rest
+	dec	e
+	ld	b,#0x00		; a 256-byte block
+gfx_v9958_vram_16:
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	outi
+	jp	nz,gfx_v9958_vram_16
+	jr	gfx_v9958_vram_next
+gfx_v9958_vram_rest:
+	ld	a,d
+	and	#0xF0
+	jr	z,gfx_v9958_vram_tail
+	ld	b,a			; the remainder's whole 16s
+	xor	d
+	ld	d,a			; D = the last 0-15 bytes
+	jr	gfx_v9958_vram_16
+gfx_v9958_vram_tail:
+	or	d
 	ret	z			; done
-	ld	b,l
-	ld	l,#0x00		; the remainder is this block
-	jr	gfx_v9958_vram_run
-gfx_v9958_vram_256:
-	dec	h
-	ld	b,#0x00		; 256 bytes
-gfx_v9958_vram_run:
-	ex	de,hl			; HL = src, DE = remainder
+	ld	b,a
 gfx_v9958_vram_byte:
 	ld	a,(hl)
 	out	(c),a
 	inc	hl
 	djnz	gfx_v9958_vram_byte
-	ex	de,hl			; HL = remainder, DE = src
-	jr	gfx_v9958_vram_loop
+	ret
 
 ; ---------------------------------------------------------------------------
 ; void gfx_v9958_io_palette_byte(uint8_t value);  A=value
 ;   One palette-port byte; the hardware WAIT paces it, and the palette
 ;   pointer auto-advances after every pair.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_v9958_io_palette_byte
+; Purpose:
+;   A=palette byte; write through mirrored palette port, preserving
+; DE/HL/IX/IY locally. AF/C change and palette pair ordering belongs to
+; caller.
+; Entry:
+;   A=palette byte; mirrored palette port/selector valid.
+; Exit:
+;   One byte emitted; BC high byte,DE,HL,IX,IY and alternate registers
+; untouched locally.
+; Clobbers:
+;   C; AF is restored before OUT and unchanged by it. Alternate registers
+; are untouched by this assembly path. IX/IY have no local assignments; any
+; C callee follows its compiler ABI.
+; Stack:
+;   One saved AF word, restored before output; no SP switch.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. Caller serializes palette pairs.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_v9958_io_palette_byte::
 	push	af
 	ld	a,(_gfx_v9958_port_palette)
@@ -210,6 +356,26 @@ _gfx_v9958_io_palette_byte::
 ;   offset c.  The 6x8's pixels (bits 7..2) are kept as they are (the
 ;   pattern times 4); the 4x6's (bits 7..4) become the pattern times 2.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_font_transpose6
+; Purpose:
+;   A=aligned first destination page,DE=256 glyphs at eight-byte stride.
+; Store all eight rows in page-major order, preserving high-six-bit pixels;
+; caller owns destination pages and input asset.
+; Entry:
+;   A=first aligned RAM row page,DE=readable 256-glyph eight-byte-stride
+; asset.
+; Exit:
+;   Font row pages filled; source/destination extent is caller-owned.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only; no local pushes or CALL.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. Shared RAM font state is nonreentrant.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_font_transpose6::
 	ex	de,hl			; HL = the glyphs
 	ld	c,a			; C = the first row page
@@ -261,6 +427,26 @@ gfx_transpose6_glyph:
 	djnz	gfx_transpose6_glyph
 	ret
 
+; Routine: _gfx_font_transpose4
+; Purpose:
+;   A=aligned first destination page,DE=256 glyphs at eight-byte stride.
+; Store six high-four-bit rows as low-nibble-times-two page bytes, skipping
+; two pads; caller owns source/destination extents.
+; Entry:
+;   A=first aligned RAM row page,DE=readable 256-glyph eight-byte-stride
+; asset.
+; Exit:
+;   Font row pages filled; source/destination extent is caller-owned.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only; no local pushes or CALL.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI. Shared RAM font state is nonreentrant.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_font_transpose4::
 	ex	de,hl
 	ld	c,a

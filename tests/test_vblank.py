@@ -12,6 +12,7 @@ a status-register-0 read and holds /INT while the flag and IE0 are set.
 import os
 import sys
 import unittest
+from tests.required import require
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -20,12 +21,12 @@ from test_hwtest_sim import KEEP_CONTENT, KEEP_NAME, HwtestReplay  # noqa: E402
 from replay import SHELL_PROMPT  # noqa: E402
 from z80sim import Ctc, IocCommandPeer  # noqa: E402
 
-VBLANK_EXE = os.path.join(ROOT, "build", "user", "vblank.exe")
+VBLANK_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "vblank.exe")
 # 60 Hz at 10 MHz.
 FRAME_TSTATES = 166667
 
 
-@unittest.skipUnless(os.path.exists(VBLANK_EXE), "run make")
+@require(os.path.exists(VBLANK_EXE), "run make")
 class TestVblankEvent(HwtestReplay):
 
     def test_a_spinning_program_receives_every_frame(self):

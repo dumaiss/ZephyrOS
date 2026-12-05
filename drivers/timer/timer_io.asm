@@ -29,10 +29,34 @@
 
 	.area _CODE
 
-; ---------------------------------------------------------------------------
-; uint8_t timer_irq_save_enable(void);  A = L = 1 if IFF2 was set.
-; Snapshot the state, then open interrupts for the caller's critical read.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: _timer_irq_save_enable
+; Purpose:
+;   Capture caller IFF2 token and enable maskable interrupts.
+; Entry:
+;   Ordinary CALL on current mapped driver stack; no arguments. Foreground
+;   caller owns token lifetime.
+; Exit:
+;   A=L=1 for sampled enabled state,0 otherwise. IFF is enabled on return.
+; Preserves:
+;   BC, DE, H, IX, IY; alternate register sets untouched.
+; Clobbers:
+;   A, L, flags. Sampled P/V controls branch before INC L changes flags.
+; Stack:
+;   No SP switch; normal CALL/RET frame.
+; Mapping:
+;   No DAT operation; code and caller stack remain mapped.
+; Interrupts:
+;   Retry LD A,I up to three samples before DI/EI. EI precedes LD L so IRQ
+;   may be accepted before final RET; enabled reader explicitly permits
+;   this. Token is a sampled IFF2 state, not an atomic IRQ history.
+;
+; Implementation walkthrough:
+;   1. Sample IFF2 up to three times before deciding saved token.
+;   2. Change IFF only after sample, then materialize token without
+;   altering sampled P/V.
+; ----------------------------------------------------------------------
+	; Phase 1 — Sample IFF2 up to three times before deciding saved token.
 _timer_irq_save_enable::
 	; IFF2 is read up to three times: on the board an interrupt
 	; accepted right after LD A,I makes that read report 0 (the
@@ -43,6 +67,8 @@ _timer_irq_save_enable::
 	ld	a,i
 	jp	pe,timer_io_iff1
 	ld	a,i
+	; Phase 2 — Change IFF only after sample, then materialize token without
+	; altering sampled P/V.
 timer_io_iff1:
 	ei
 	ld	l,#0
@@ -52,10 +78,35 @@ timer_irq_was_off:
 	ld	a,l
 	ret
 
-; ---------------------------------------------------------------------------
-; uint8_t timer_irq_save_disable(void);  A = L = 1 if IFF2 was set.
-; Snapshot the state, then mask interrupts for the caller's critical write.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: _timer_irq_save_disable
+; Purpose:
+;   Capture caller IFF2 token and disable maskable interrupts.
+; Entry:
+;   Ordinary CALL on current mapped driver stack; no arguments. Foreground
+;   caller owns token lifetime.
+; Exit:
+;   A=L=1 for sampled enabled state,0 otherwise. IFF is disabled on
+;   return.
+; Preserves:
+;   BC, DE, H, IX, IY; alternate register sets untouched.
+; Clobbers:
+;   A, L, flags. Sampled P/V controls branch before INC L changes flags.
+; Stack:
+;   No SP switch; normal CALL/RET frame.
+; Mapping:
+;   No DAT operation; code and caller stack remain mapped.
+; Interrupts:
+;   Retry LD A,I up to three samples before DI/EI. EI precedes LD L so IRQ
+;   may be accepted before final RET; enabled reader explicitly permits
+;   this. Token is a sampled IFF2 state, not an atomic IRQ history.
+;
+; Implementation walkthrough:
+;   1. Sample IFF2 up to three times before deciding saved token.
+;   2. Change IFF only after sample, then materialize token without
+;   altering sampled P/V.
+; ----------------------------------------------------------------------
+	; Phase 1 — Sample IFF2 up to three times before deciding saved token.
 _timer_irq_save_disable::
 	; IFF2 is read up to three times: on the board an interrupt
 	; accepted right after LD A,I makes that read report 0 (the
@@ -66,6 +117,8 @@ _timer_irq_save_disable::
 	ld	a,i
 	jp	pe,timer_io_iff2
 	ld	a,i
+	; Phase 2 — Change IFF only after sample, then materialize token without
+	; altering sampled P/V.
 timer_io_iff2:
 	di
 	ld	l,#0
@@ -75,13 +128,39 @@ timer_irq_save_disable_was_off:
 	ld	a,l
 	ret
 
-; ---------------------------------------------------------------------------
-; void timer_irq_restore(uint8_t token);  A = token: 1 re-enables, 0 masks.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: _timer_irq_restore
+; Purpose:
+;   Restore caller interrupt policy from token.
+; Entry:
+;   A=token; ordinary driver CALL frame.
+; Exit:
+;   Any nonzero token enables, zero disables maskable IRQs; no result.
+; Preserves:
+;   BC, DE, HL, IX, IY and alternate registers.
+; Clobbers:
+;   Flags from OR A; A retained.
+; Stack:
+;   Normal CALL/RET, no switch.
+; Mapping:
+;   No DAT change.
+; Interrupts:
+;   Zero path DI/RET; nonzero EI/RET, so EI delay covers RET. No
+;   unchanged-state branch.
+;
+; Implementation walkthrough:
+;   1. Test caller token before selecting unchanged/masked/enabled return.
+;   2. Complete return with EI delay where selected; token restoration
+;   owns no DAT state.
+; ----------------------------------------------------------------------
+	; Phase 1 — Test caller token before selecting unchanged/masked/enabled
+	; return.
 _timer_irq_restore::
 	or	a
 	jp	nz,timer_irq_enable
 	di
+	; Phase 2 — Complete return with EI delay where selected; token
+	; restoration owns no DAT state.
 	ret
 timer_irq_enable:
 	ei

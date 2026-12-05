@@ -16,7 +16,6 @@
     "fs_child.exe",
     "events.exe",
     "far_data.exe",
-    "banks.exe",
     "known.bin",
     "iobench.exe",
     "iomix.exe",

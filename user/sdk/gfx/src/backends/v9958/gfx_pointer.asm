@@ -65,7 +65,38 @@ gfx_pointer_einval:
 	ret
 
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_pointer_show
+; Purpose:
+;   HL=x,DE=y in visible bounds. Validate, convert SAT coordinates, lazily
+; install tables, defer changed SAT while upload owns addressing, then
+; enable sprite bits. DE=0 orEINVAL. Deferred motion requires a later show;
+; no position queue is retained.
+; Entry:
+;   HL=signed x,DE=signed y; both must be in visible bounds.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Validate mode and visible coordinates before touching sprite state.
+; 2. Convert mode coordinate and install tables if needed.
+; 3. Defer SAT changes while upload owns the address, otherwise wait and
+; write.
+; 4. Enable SI/sprites only after the placement path.
 _gfx_pointer_show::
+	; Phase 1 — Validate mode and visible coordinates before touching sprite state.
 	ld	a,(_gfx_draw_ready)
 	or	a
 	jr	z,gfx_pointer_einval
@@ -96,6 +127,7 @@ gfx_pointer_y:
 	jr	z,gfx_pointer_x
 	srl	h
 	rr	l
+	; Phase 2 — Convert mode coordinate and install tables if needed.
 gfx_pointer_x:
 	ld	e,l
 	ld	a,(_gfx_pointer_flags)
@@ -112,6 +144,7 @@ gfx_pointer_place:
 	ld	a,h
 	cp	e
 	jr	z,gfx_pointer_on
+	; Phase 3 — Defer SAT changes while upload owns the address, otherwise wait and write.
 gfx_pointer_write:
 	ld	a,(_gfx_upload_active)
 	or	a
@@ -132,6 +165,7 @@ gfx_pointer_write:
 	ld	c,a
 	out	(c),d
 	out	(c),e
+	; Phase 4 — Enable SI/sprites only after the placement path.
 gfx_pointer_on:
 	ld	a,(_gfx_pointer_flags)
 	bit	GFX_POINTER_SHOWN,a
@@ -151,6 +185,28 @@ gfx_pointer_zero:
 	ret
 
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_pointer_hide
+; Purpose:
+;   Require ready state; disable sprites before clearing SI when shown. DE=0
+; orEINVAL; installed table ownership remains until mode set.
+; Entry:
+;   No register argument; initialized process-local graphics state required.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_pointer_hide::
 	ld	a,(_gfx_draw_ready)
 	or	a

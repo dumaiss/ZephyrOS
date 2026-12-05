@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """KonaOS ROMFS v1 recovery-image packer, validator, and inspector.
 
-ROMFS is the tiny read-only recovery store placed in ROM pages 2-7 by
+ROMFS is the tiny read-only recovery store placed in ROM pages 08h-2Bh by
 tools/pack_image.py (see docs/romfs-format.md).  It is built from a JSON
 manifest:
 
@@ -21,10 +21,9 @@ The on-disk layout is little-endian:
                      logical_offset:u32, size:u32, flags:u16, reserved:u16=0
     payloads         packed in manifest order without alignment gaps
 
-`logical_offset` is measured across the concatenated 0000h-BFFFh windows
-of the configured recovery pages; the reader maps logical byte L to
-(page = first_page + L / window, offset = L % window).  The C000h-FFFFh
-half of each recovery page is never part of the stream.
+`logical_offset` is measured across the concatenated 8 KiB recovery
+pages; the reader maps logical byte L to (page = first_page + L / window,
+offset = L % window).  Each window occupies a whole physical page.
 
 Flags: MOD=1, EXE=2, DATA=3.
 
@@ -34,7 +33,7 @@ Usage:
     romfspack.py validate <recovery.romfs> [--memory-inc PATH]
     romfspack.py dump <recovery.romfs> [--memory-inc PATH]
 
-The default geometry comes from platform/zephyr80/private/memory.inc so the host
+The default geometry comes from platform/zephyr80mk2/private/memory.inc so the host
 tools and the target cannot drift.  Exit status: 0 success, 1 rejected
 image/manifest, 2 usage error.
 """
@@ -61,17 +60,17 @@ TYPE_FLAGS = {"MOD": FLAG_MOD, "EXE": FLAG_EXE, "DATA": FLAG_DATA}
 U32_MAX = 0xFFFFFFFF
 
 DEFAULT_MEMORY_INC = (
-    Path(__file__).resolve().parent.parent / "platform" / "zephyr80" /
+    Path(__file__).resolve().parent.parent / "platform" / "zephyr80mk2" /
     "private" / "memory.inc"
 )
 
 # Geometry defaults; overridden from the platform declarations.  The
-# values are declarative and must match platform/zephyr80/private/memory.h.
+# values are declarative and must match platform/zephyr80mk2/private/memory.h.
 DEFAULT_GEOMETRY = {
-    "page_size": 0x10000,
-    "first_page": 2,
-    "page_count": 6,
-    "window_size": 0xC000,
+    "page_size": 0x2000,
+    "first_page": 8,
+    "page_count": 36,
+    "window_size": 0x2000,
     "capacity": 0x48000,
 }
 
@@ -81,7 +80,13 @@ class RomfsError(Exception):
 
 
 def load_geometry(path=None):
-    """Read the ROMFS page geometry from platform/zephyr80/private/memory.inc."""
+    """Read and validate recovery-page geometry; return a newly owned dict.
+
+    path defaults to the platform memory.inc. Also read its sibling public/
+    hardware.inc for KOS_DAT_PAGE_SIZE. Required values use base-0 integer
+    parsing. Raise RomfsError for missing files/fields, capacity mismatch or a
+    window not fitting its physical page; OSError/ValueError may propagate for
+    reads/integer syntax. No file writes. See docs/romfs-format.md."""
     geom = dict(DEFAULT_GEOMETRY)
     path = Path(path) if path else DEFAULT_MEMORY_INC
     if not path.exists():
@@ -92,8 +97,17 @@ def load_geometry(path=None):
         match = re.match(r"([A-Za-z_]\w*)\s+=\s+(0[xX][0-9a-fA-F]+|\d+)$", line)
         if match:
             values[match.group(1)] = int(match.group(2), 0)
+    hardware = path.parent.parent / "public" / "hardware.inc"
+    if not hardware.exists():
+        raise RomfsError("hardware geometry file not found: %s" % hardware)
+    for line in hardware.read_text().splitlines():
+        match = re.match(r"\s*(KOS_DAT_PAGE_SIZE)\s*=\s*(0[xX][0-9a-fA-F]+|\d+)", line)
+        if match:
+            values[match.group(1)] = int(match.group(2), 0)
+    if "KOS_DAT_PAGE_SIZE" not in values:
+        raise RomfsError("hardware.inc is missing KOS_DAT_PAGE_SIZE: %s" % hardware)
     try:
-        geom["page_size"] = values["KOS_ROM_PAGE_SIZE"]
+        geom["page_size"] = values["KOS_DAT_PAGE_SIZE"]
         geom["first_page"] = values["KOS_ROMFS_FIRST_PAGE"]
         geom["page_count"] = values["KOS_ROMFS_PAGE_COUNT"]
         geom["window_size"] = values["KOS_ROMFS_WINDOW_SIZE"]
@@ -102,13 +116,17 @@ def load_geometry(path=None):
         raise RomfsError("memory.inc is missing %s" % exc)
     if geom["capacity"] != geom["page_count"] * geom["window_size"]:
         raise RomfsError("ROMFS capacity does not match page count x window")
-    if geom["window_size"] >= geom["page_size"]:
-        raise RomfsError("ROMFS window must leave the C000h-FFFFh half unused")
+    if not 0 < geom["window_size"] <= geom["page_size"]:
+        raise RomfsError("ROMFS window must fit within its physical page")
     return geom
 
 
 def logical_to_physical(logical, geom):
-    """Map one logical stream byte to (page, offset-in-window, window-index)."""
+    """Return (physical_page,offset_in_window) for one logical stream byte.
+
+    logical must be 0 <= offset < geom capacity. Borrowed geom supplies first
+    page, window size and page count. Raise RomfsError for capacity/page refusal;
+    trusted geometry must already have a positive window size. No mutation."""
     if logical < 0 or logical >= geom["capacity"]:
         raise RomfsError("logical offset %d outside the ROMFS capacity" % logical)
     window = logical // geom["window_size"]
@@ -119,7 +137,12 @@ def logical_to_physical(logical, geom):
 
 
 def physical_ranges(logical, size, geom):
-    """Yield (page, window_start, length) for a logical range."""
+    """Yield (physical_page,window_offset,byte_count) chunks for a logical span.
+
+    logical is starting stream offset; size is remaining byte count; geom is
+    borrowed validated geometry. Split at each window boundary. Nonpositive
+    size yields nothing without validating logical. A later RomfsError can
+    follow already yielded chunks if the span leaves capacity. No writes."""
     while size > 0:
         page, offset = logical_to_physical(logical, geom)
         chunk = min(size, geom["window_size"] - offset)
@@ -129,14 +152,22 @@ def physical_ranges(logical, size, geom):
 
 
 def format_physical(logical, size, geom):
-    """Human-readable physical ROM placement of a logical range."""
+    """Return inclusive physical-page range text for logical,size under geom.
+
+    Uses physical_ranges and propagates its errors. Nonpositive size gives
+    '(empty)'; inputs remain unchanged and no files are accessed."""
     parts = []
     for page, offset, chunk in physical_ranges(logical, size, geom):
-        parts.append("page %d %04Xh-%04Xh" % (page, offset, offset + chunk - 1))
+        parts.append("page %02Xh %04Xh-%04Xh" % (page, offset, offset + chunk - 1))
     return ", ".join(parts) if parts else "(empty)"
 
 
 def _load_manifest(manifest_path):
+    """Read manifest_path and return (Path,parsed files list).
+
+    Require a JSON object containing a nonempty files list; other keys are
+    allowed and rows are checked later. Raise RomfsError for read/JSON/shape
+    errors. Returned containers are new; no output is written."""
     path = Path(manifest_path)
     try:
         manifest = json.loads(path.read_text())
@@ -153,6 +184,10 @@ def _load_manifest(manifest_path):
 
 
 def _resolve_input(raw, manifest_path, objdir):
+    """Return raw absolute Path or objdir/manifest-parent relative Path.
+
+    manifest_path is a Path; false objdir uses its parent without resolving it.
+    No existence, sandbox or traversal check is performed."""
     candidate = Path(raw)
     if candidate.is_absolute():
         return candidate
@@ -161,6 +196,10 @@ def _resolve_input(raw, manifest_path, objdir):
 
 
 def _validate_name(name, where):
+    """Return ASCII bytes for a nonempty printable flat name of at most 23 bytes.
+
+    name is text; where supplies diagnostic context. Slash/control/non-ASCII
+    or excessive length raises RomfsError. No case normalization or mutation."""
     if not isinstance(name, str) or not name:
         raise RomfsError("%s: file name must be a non-empty string" % where)
     try:
@@ -179,7 +218,21 @@ def _validate_name(name, where):
 
 
 def build_image(files, geom):
-    """files: list of (name_bytes, flags, payload_bytes).  Returns the stream."""
+    """Return canonical ROMFS bytes from (name_bytes,flags,payload_bytes) rows.
+
+    files is borrowed and retained in declaration order; geom supplies capacity
+    and physical mapping. Names/types are caller-validated. Emit a 16-byte header
+    and 36-byte little-endian entries followed by contiguous payloads, with zero
+    name padding/reserved fields and no alignment. Raise RomfsError for directory
+    u16/capacity/offset/mapping or final-length refusal; invalid wire integers
+    may raise OverflowError. No file writes or input mutation.
+
+    Algorithm:
+        Bound directory bytes before payload offsets. Assign contiguous payloads
+        in manifest order and check capacity/mapping, then serialize header and
+        zero-padded entries. Append payloads only after all extents pass; verify
+        final length and return local immutable bytes."""
+    # Phase 1: Bound directory geometry before assigning payload extents.
     count = len(files)
     directory_size = count * ENTRY_SIZE
     if directory_size > 0xFFFF:
@@ -190,6 +243,7 @@ def build_image(files, geom):
         raise RomfsError("directory of %d entries exceeds the ROMFS capacity"
                          % count)
 
+    # Phase 2: Assign contiguous declaration-order offsets with capacity checks.
     entries = []
     cursor = payload_start
     for name, flags, payload in files:
@@ -202,13 +256,14 @@ def build_image(files, geom):
             raise RomfsError(
                 "file %s ends at %d, past the %d-byte ROMFS capacity"
                 % (name.decode("ascii"), end, geom["capacity"]))
-        # Capacity bounds already guarantee every logical byte maps into a
-        # 0000h-BFFFh window; re-check through the mapper defensively.
+        # Re-check the final logical byte through the geometry mapper; its
+        # within-window offset is below window_size (2000h on this platform).
         if payload:
             logical_to_physical(end - 1, geom)
         entries.append((name, offset, len(payload), flags))
         cursor = end
 
+    # Phase 3: Serialize fixed header/entries, append payloads and verify length.
     image_size = cursor
     header = bytearray()
     header += MAGIC
@@ -236,7 +291,21 @@ def build_image(files, geom):
 
 
 def pack(manifest_path, out_path, objdir=None, geom=None):
-    """Pack a manifest into a recovery image; returns (stream, report)."""
+    """Read a manifest/payloads, write out_path and return (stream,report_text).
+
+    objdir optionally overrides input base; false geom loads platform geometry.
+    Validate names, case-insensitive uniqueness, MOD/EXE/DATA type and input
+    paths before build_image. Raise RomfsError for manifest/content admission;
+    payload/output I/O errors propagate. Create output parents and truncate/write
+    the stream before parse_image/readback report construction. This validates
+    in-memory bytes after publication, not disk readback; later failure leaves
+    the written output. No staging/rollback or payload-format validation.
+
+    Algorithm:
+        Admit every name/type/path and read payloads before constructing stream.
+        Write complete in-memory stream, then validate that same stream and build
+        placement/hash report. No disk readback or filesystem rollback."""
+    # Phase 1: Admit geometry/manifest/name/type/path and read every payload.
     geom = geom or load_geometry()
     manifest_path, files_json = _load_manifest(manifest_path)
     files = []
@@ -267,12 +336,14 @@ def pack(manifest_path, out_path, objdir=None, geom=None):
         payload = source.read_bytes()
         files.append((name_bytes, TYPE_FLAGS[media_type], payload))
 
+    # Phase 2: Construct accepted bytes before non-atomic output publication.
     stream = build_image(files, geom)
     out = Path(out_path)
     if out.parent and not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(stream)
 
+    # Phase 3: Validate in-memory stream after write, then build placement report.
     header, entries = parse_image(stream, geom)
     report = ["romfspack: %s (%d bytes of %d capacity)"
               % (out, len(stream), geom["capacity"])]
@@ -281,20 +352,40 @@ def pack(manifest_path, out_path, objdir=None, geom=None):
 
 
 def parse_u16(data, at):
+    """Return a little-endian u16 from borrowed data at byte index at.
+
+    Caller provides two available bytes; IndexError propagates otherwise."""
     return data[at] | (data[at + 1] << 8)
 
 
 def parse_u32(data, at):
+    """Return a little-endian u32 from borrowed data at byte index at.
+
+    Caller provides four available bytes; IndexError propagates otherwise."""
     return (data[at] | (data[at + 1] << 8) | (data[at + 2] << 16)
             | (data[at + 3] << 24))
 
 
 def parse_image(data, geom=None):
-    """Validate a recovery image; returns (header, entries).
+    """Validate borrowed ROMFS bytes and return (header_dict,entry_dicts).
 
-    Entries are dicts: name, flags, offset, size, payload bytes.
-    Raises RomfsError for any malformed or out-of-range field.
-    """
+    Args:
+        data: Complete container byte sequence, unchanged by validation.
+        geom: Optional validated capacity/mapping dict; None reads platform geometry.
+    Returns:
+        tuple: New header and declaration-order entries with name,flags,offset,
+            size,payload slices. Payload slice type follows data's slice semantics.
+    Raises:
+        RomfsError: Bad identity/layout/reserved/name/type/extent/overlap field.
+        OSError/ValueError: Default geometry read/integer parsing can fail.
+    Algorithm:
+        Check complete header, exact file/directory lengths and capacity before
+        indexing rows. For each row validate NUL padding/printable flat names,
+        case-folded uniqueness, flags/reserved and logical payload bounds.
+        Finally sort a separate entry view by offset to refuse overlaps. Gaps,
+        trailing unreferenced bytes and zero files are not prohibited. No input
+        mutation or external output occurs; failures discard local metadata."""
+    # Phase 1: Establish geometry and validate complete header/directory bounds.
     if geom is None:
         geom = load_geometry()
     if len(data) < HEADER_SIZE:
@@ -326,6 +417,7 @@ def parse_image(data, geom=None):
         raise RomfsError("image_size %d exceeds the ROMFS capacity %d"
                          % (image_size, geom["capacity"]))
 
+    # Phase 2: Admit each directory row before retaining its payload slice.
     entries = []
     names = set()
     for index in range(file_count):
@@ -355,6 +447,7 @@ def parse_image(data, geom=None):
         if entry_reserved != 0:
             raise RomfsError("entry %d: reserved field is %d, expected 0"
                              % (index, entry_reserved))
+        # Validate logical extents only after name/type/reserved fields pass.
         offset = parse_u32(data, at + 24)
         size = parse_u32(data, at + 28)
         if offset < payload_start:
@@ -374,6 +467,7 @@ def parse_image(data, geom=None):
             "payload": data[offset:end],
         })
 
+    # Phase 3: Check offset-ordered overlaps without changing directory order.
     ordered = sorted(entries, key=lambda entry: entry["offset"])
     cursor = payload_start
     for entry in ordered:
@@ -388,6 +482,11 @@ def parse_image(data, geom=None):
 
 
 def header_text(header, entries, data, geom):
+    """Return header/entry placement and payload-hash report text.
+
+    header and entries are borrowed validated parse results; geom supplies
+    physical mapping. data is accepted but not read. Entries retain input order;
+    format_physical errors propagate. No file read/write or input mutation."""
     lines = [
         "  header: version %d, entry_size %d, file_count %d, "
         "directory_size %d, reserved %d, image_size %d"
@@ -412,6 +511,10 @@ def header_text(header, entries, data, geom):
 
 
 def dump(path, geom=None):
+    """Read path, validate bytes and return human-readable recovery report text.
+
+    A false geom loads default geometry. RomfsError/OSError/ValueError propagate;
+    no output is printed or written here."""
     geom = geom or load_geometry()
     data = Path(path).read_bytes()
     header, entries = parse_image(data, geom)
@@ -422,6 +525,11 @@ def dump(path, geom=None):
 
 
 def main(argv):
+    """Run pack/validate/dump with argv excluding program name; return 0 or 1.
+
+    Load selected geometry before dispatch. RomfsError prints stderr and returns
+    1; argparse exits 2 and uncaught filesystem/integer errors propagate. Pack
+    publishes output as documented; validate/dump read only and print results."""
     parser = argparse.ArgumentParser(
         prog="romfspack.py", description="KonaOS ROMFS v1 packer/validator")
     parser.add_argument("--memory-inc", default=None,

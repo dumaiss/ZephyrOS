@@ -11,6 +11,11 @@
 #include "kos/gfx.h"
 #include "gfx_internal.h"
 
+/**
+ * Require a palette-capable active mode, accept count zero without checking
+ * colors/first, otherwise validate the 16-entry range and synchronously
+ * write converted RGB values.
+ */
 int gfx_set_palette(uint8_t first, uint8_t count,
 		    const struct gfx_rgb *colors)
 {

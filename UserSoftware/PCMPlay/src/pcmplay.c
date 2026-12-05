@@ -45,7 +45,7 @@ static void usage(void)
 		     "Usage: pcmplay [-i] [-l] [-g US] FILE.PCM\r\n"
 		     "  -i     print the header only\r\n"
 		     "  -l     loop until a key is pressed\r\n"
-		     "  -g US  the RT clock's lane gap, 1-255 us (default 20)\r\n"
+		     "  -g US  the RT clock's lane gap, 1-255 us (default 28)\r\n"
 		     "Press any key to stop playback.\r\n");
 }
 

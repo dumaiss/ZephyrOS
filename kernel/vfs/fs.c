@@ -1,4 +1,6 @@
-/* KonaOS VFS part: /fs, the forwarding provider. */
+/*
+ * KonaOS VFS part: /fs, the forwarding provider.
+ */
 
 #include "kernel/vfs/vfs.h"
 #include "kernel/lib/name.h"
@@ -12,16 +14,19 @@
 
 #include "kos/protocol.h"
 
-/* The filesystem driver's endpoint, from the host-built `/fs` publication
- * (0 when the build selected no filesystem driver). */
+/**
+ * Boot publication-selected filesystem driver endpoint;0 means unavailable.
+ * Distinct from synthetic VFS_NS_FS_ENDPOINT handle marker.
+ */
 uint8_t vfs_ns_fs_endpoint;
 
 /* --- the FS provider: /fs routing to the filesystem driver -------------- */
 
-/* Payload words 0..1 name the path: the driver window maps the bank-7
- * VFS workspace (the same handover the frame and the boot bundle use),
- * never the kernel image, so every spelling staged here must be a
- * workspace copy. */
+/**
+ * Encode borrowed stable path address little-endian into writable
+ * payload[0..1]. No copy or validation: path must remain visible in fixed
+ * workspace while driver runs.
+ */
 void vfs_fs_put_path(uint8_t *payload, const char *path)
 {
 	uint16_t address = (uint16_t)path;
@@ -30,9 +35,10 @@ void vfs_fs_put_path(uint8_t *payload, const char *path)
 	payload[1] = (uint8_t)(address >> 8);
 }
 
-/* The provider-root spelling, staged in the path view's spare slot: the
- * root is the one path with no workspace copy of its own, and the
- * literal "/" in the image is not readable through the driver window. */
+/**
+ * Write slash and NUL to shared path-view spare slot and return it. Caller
+ * owns path workspace lifetime; next reuse overwrites pointer contents.
+ */
 static const char *ns_fs_root_path(void)
 {
 	VFS_WS_IN_B[0] = '/';
@@ -40,17 +46,21 @@ static const char *ns_fs_root_path(void)
 	return VFS_WS_IN_B;
 }
 
-/* The driver-relative spelling of the normalized `/fs` path `norm`: the
- * driver's own convention is a leading slash (the same spelling a FILE
- * bind passes), and the root itself is "/".  "/fs/KOSTEST" therefore
- * stages as "/KOSTEST" and "/fs" as "/". */
+/**
+ * Return borrowed norm+3 remainder for normalized /fs child, or slash in spare
+ * workspace slot for /fs root. Caller holds PATH view and supplies valid /fs
+ * spelling; next workspace reuse invalidates result.
+ */
 const char *vfs_fs_rel(const char *norm)
 {
 	return (norm[3] == '\0') ? ns_fs_root_path() : (norm + 3);
 }
 
-/* Allocate one bound `/fs` object: the provider marker is its endpoint,
- * the driver's instance identity its object (0 for the namespace root). */
+/**
+ * Reserve pid handle for filesystem marker/type/object/flags. Return number or
+ * EMFILE; no provider call. Caller owns object rollback on refusal; low 8 flag
+ * bits are stored.
+ */
 int vfs_fs_alloc(uint8_t pid, uint8_t type, uint8_t object,
 		       uint16_t flags)
 {
@@ -67,7 +77,11 @@ int vfs_fs_alloc(uint8_t pid, uint8_t type, uint8_t object,
 	return (int)entry->number;
 }
 
-/* KFS_OP_CLOSE: release one driver instance. */
+/**
+ * Attempt KFS_OP_CLOSE for object through current filesystem endpoint; ignore
+ * returned status. Logical handle cleanup proceeds even without provider
+ * acknowledgment.
+ */
 static void ns_fs_close(uint8_t object)
 {
 	struct kos_ipc_frame frame;
@@ -81,9 +95,17 @@ static void ns_fs_close(uint8_t object)
 	(void)ipc_nucleus_call(vfs_ns_fs_endpoint, &frame);
 }
 
-/* KFS_OP_OPEN: bind one `/fs` path as a FILE instance.  `rel` is the
- * provider-relative remainder (it begins with '/', or is empty for the
- * provider root) in the fixed-core workspace the driver reads. */
+/**
+ * Open borrowed stable workspace rel through filesystem driver then reserve
+ * pid FILE row. Reject undefined flags with EINVAL; propagate provider status
+ * or EMFILE. On allocation failure attempt CLOSE ignoring its result. Write
+ * nonnull type only after binding; path storage survives provider mapping.
+ *
+ * Implementation walkthrough:
+ * 1. Open controller object before reserving local binding.
+ * 2. Acquire handle row; failure attempts CLOSE with ignored cleanup result.
+ * 3. Publish FILE type after both lifetimes established.
+ */
 int vfs_fs_bind_file(uint8_t pid, const char *rel, uint16_t flags,
 			   uint8_t *type)
 {
@@ -96,6 +118,9 @@ int vfs_fs_bind_file(uint8_t pid, const char *rel, uint16_t flags,
 					    KFS_O_TRUNC))) != 0u) {
 		return -KOS_EINVAL;
 	}
+	/*
+	 * Phase 1 — Open controller object before reserving local binding.
+	 */
 	frame.op = KFS_OP_OPEN;
 	frame.flags = 0u;
 	frame.desc = KOS_IPC_DESC_NONE;
@@ -109,19 +134,28 @@ int vfs_fs_bind_file(uint8_t pid, const char *rel, uint16_t flags,
 		return result;
 	}
 	object = frame.payload[0];
+	/*
+	 * Phase 2 — Acquire handle row; failure attempts CLOSE with ignored cleanup
+	 * result.
+	 */
 	result = vfs_fs_alloc(pid, KOS_TYPE_FILE, object, flags);
 	if (result < 0) {
 		ns_fs_close(object);
 		return result;
 	}
+	/*
+	 * Phase 3 — Publish FILE type after both lifetimes established.
+	 */
 	*type = KOS_TYPE_FILE;
 	return result;
 }
 
-/* Copy the namespace operation's caller path (1..127 caller-bank bytes;
- * RENAME packs "from\0to") into the workspace's copy-in slot.  The
- * buffer's bank follows the buffer-identity rule.  Returns 0 or a
- * negative KOS_E* value. */
+/**
+ * Copy 1..127 caller-map bytes named by args to shared IN_A and append NUL;
+ * embedded NUL is retained for rename splitting. Return 0, EINVAL invalid
+ * length/window, or EFAULT from copy helper; partial scratch remains on
+ * refusal. Caller holds path view and serialized staging.
+ */
 int vfs_fs_read_path(const struct kos_ipc_call_args *args)
 {
 	uint16_t length = args->length;
@@ -151,9 +185,24 @@ int vfs_fs_read_path(const struct kos_ipc_call_args *args)
 	return 0;
 }
 
-/* SYS_CALL on a bound `/fs` object: run the object's protocol at the
- * outermost call level (the syscall body calls this before the IPC layer),
- * so the driver it forwards to runs on the driver stack. */
+/**
+ * Require handle bound to synthetic FS marker or EINVAL. Route FILE ops using
+ * object payload into in-place IPC, or acquire path workspace for namespace
+ * operations, split RENAME, normalize each path and stage helper frame.
+ * Release workspace on every namespace exit. Return signed result; early
+ * refusals need not update frame.status/args.status, successful namespace
+ * attempt copies both reply and args.status. Caller provides prevalidated
+ * page-zero args and serialized outermost context.
+ *
+ * Implementation walkthrough:
+ * 1. Validate bound marker before routing FILE operations to IPC.
+ * 2. Separate namespace operation validation and acquire path workspace.
+ * 3. Split packed rename paths before normalizing each against CWD.
+ * 4. Stage namespace frame, forward normalized paths and copy both reply
+ * fields.
+ * 5. Release path view on success or failure; early refusals need not update
+ * status fields.
+ */
 int16_t vfs_ns_fs_call(uint8_t handle, uint8_t object,
 		       struct kos_ipc_call_args *args)
 {
@@ -161,22 +210,32 @@ int16_t vfs_ns_fs_call(uint8_t handle, uint8_t object,
 		vfs_handle_find(vfs_owner_current(), handle);
 	int result;
 
+	/*
+	 * Phase 1 — Validate bound marker before routing FILE operations to IPC.
+	 */
 	if (entry == (struct vfs_handle_entry *)0 ||
 	    entry->endpoint != VFS_NS_FS_ENDPOINT) {
 		return -KOS_EINVAL;
 	}
+	/*
+	 * Phase 2 — Separate namespace operation validation and acquire path
+	 * workspace.
+	 */
 	if (args->op <= KFILE_OP_SYNC || args->op == KFILE_OP_TRUNCATE
 #if KOS_IOC_PHASES
-	    /* The measurement build's read-only fetch of the provider's
-	     * read-path phase table: forwarded like the other FILE
-	     * operations, and refused by the driver (KOS_EINVAL, or
-	     * KOS_ENODEV without media) unless the provider itself was
-	     * built with the instrument.  A shipped kernel does not
-	     * forward it at all, so no shipped image changes. */
+	    /*
+	     * The measurement build's read-only fetch of the provider's read-path
+	     * phase table: forwarded like the other FILE operations, and refused by
+	     * the driver (KOS_EINVAL, or KOS_ENODEV without media) unless the
+	     * provider itself was built with the instrument. A shipped kernel does
+	     * not forward it at all, so no shipped image changes.
+	     */
 	    || args->op == KFILE_OP_PHASES
 #endif
 	) {
-		/* FILE protocol: the driver acts on the bound instance. */
+		/*
+		 * FILE protocol: the driver acts on the bound instance.
+		 */
 		if (entry->type != KOS_TYPE_FILE || vfs_ns_fs_endpoint == 0u) {
 			return -KOS_EINVAL;
 		}
@@ -193,8 +252,13 @@ int16_t vfs_ns_fs_call(uint8_t handle, uint8_t object,
 	if (result == 0) {
 		uint8_t has_b = 0u;
 
+		/*
+		 * Phase 3 — Split packed rename paths before normalizing each against CWD.
+		 */
 		if (args->op == KFS_OP_RENAME) {
-			/* Split "from\0to" into the two copy-in slots. */
+			/*
+			 * Split "from\0to" into the two copy-in slots.
+			 */
 			uint16_t i = 0u;
 
 			while (VFS_WS_IN_A[i] != '\0' && i < args->length) {
@@ -225,13 +289,17 @@ int16_t vfs_ns_fs_call(uint8_t handle, uint8_t object,
 				vfs_cwd_for(process_current_pid()),
 				VFS_WS_IN_B, VFS_WS_NORM_B, KOS_PATH_MAX);
 		}
+		/*
+		 * Phase 4 — Stage namespace frame, forward normalized paths and copy both
+		 * reply fields.
+		 */
 		if (result == 0) {
-			/* The frame must cross to the bank-6 driver in fixed
-			 * core: `args` lives in the caller's own bank, which
-			 * the driver's window cannot see, so the call runs on
-			 * a staged copy (the same convention
-			 * ipc_syscall_call_object() applies to FILE ops) and
-			 * both halves of the reply travel back. */
+			/*
+			 * Namespace helpers use ipc_nucleus_call's fixed staging. The caller
+			 * page-zero block remains visible; FILE IPC instead passes its embedded
+			 * frame in place. Copy the namespace reply and separate argument status
+			 * back.
+			 */
 			struct kos_ipc_frame frame = args->frame;
 
 			result = vfs_fs_namespace_op(
@@ -243,10 +311,19 @@ int16_t vfs_ns_fs_call(uint8_t handle, uint8_t object,
 			args->status = (int16_t)result;
 		}
 	}
+	/*
+	 * Phase 5 — Release path view on success or failure; early refusals need not
+	 * update status fields.
+	 */
 	vfs_ws_leave(VFS_WS_VIEW_PATH);
 	return (int16_t)result;
 }
 
+/**
+ * For FILE type/nonzero object and available filesystem endpoint, attempt
+ * CLOSE ignoring status. Other cases no-op. Local handle release proceeds
+ * independently; no provider acknowledgment or mapping lifetime is retained.
+ */
 void vfs_ns_fs_release(uint8_t type, uint8_t object)
 {
 	if (type == KOS_TYPE_FILE && object != 0u &&
@@ -255,8 +332,12 @@ void vfs_ns_fs_release(uint8_t type, uint8_t object)
 	}
 }
 
-/* `ns_enum` below `/fs`: forward to the driver, whose entries land in the
- * caller's buffer through the descriptor copy gate. */
+/**
+ * Forward borrowed stable rel and in/out cookie to filesystem driver using
+ * captured OUT buffer. Return 0 and update cookie/count only on nonnegative
+ * provider result; otherwise return status with possible partial caller
+ * output. Caller holds path workspace and validates output extent.
+ */
 int vfs_enum_fs(const char *rel, uint16_t *cookie, uint16_t out,
 		      uint16_t out_size, uint16_t *count)
 {

@@ -29,6 +29,12 @@
 /* KCONSOLE_OP_INFO's (and KVIDEO_OP_INFO's) reply payload, the first
  * KCONSOLE_INFO_SIZE bytes of the frame payload. */
 #define KCONSOLE_INFO_SIZE 8u
+/**
+ * Eight-byte INFO reply copy: column/row grid, allowed attribute bits,
+ * capability flags and four zero reserved bytes. Caller owns mutable snapshot;
+ * no renderer state ownership. Native SDCC layout is packed without inserted
+ * field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kconsole_info {
 	uint8_t cols;        /* text columns                             */
 	uint8_t rows;        /* text rows                                */
@@ -46,12 +52,26 @@ _Static_assert(sizeof(struct kconsole_info) == KCONSOLE_INFO_SIZE,
 #define KCONSOLE_RENDER_STATE_SIZE  6u
 #define KCONSOLE_RENDER_SCROLL_SIZE 6u
 
+/**
+ * Four-byte stream prefix: version1, flags0 and total_length equal to
+ * descriptor stream extent. Caller owns immutable bytes during render; records
+ * follow without pointers. Native SDCC layout is packed without inserted field
+ * padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kconsole_render_header {
 	uint8_t version;
 	uint8_t flags;
 	uint16_t total_length;
 };
 
+/**
+ * Six-byte TEXT/INVERT prefix followed by count text bytes; record_length
+ * includes prefix+text. x/y are zero-based grid cells and attr uses allowed
+ * bits. INVERT retains fallback text; range/record validation precedes backend
+ * output. Native SDCC layout is packed without inserted field padding;
+ * multibyte fields are little-endian. Existing size/offset assertions remain
+ * unchanged. This record owns no allocation.
+ */
 struct kconsole_render_span {
 	uint8_t op;
 	uint8_t record_length;
@@ -61,6 +81,13 @@ struct kconsole_render_span {
 	uint8_t count;
 };
 
+/**
+ * Six-byte STATE record: cursor x/y, attribute and visibility. record_length
+ * is6; caller owns stream, renderer owns resulting cursor state. Native SDCC
+ * layout is packed without inserted field padding; multibyte fields are
+ * little-endian. Size/offset assertions pin the layout where present. This
+ * record owns no allocation.
+ */
 struct kconsole_render_state {
 	uint8_t op;
 	uint8_t record_length;
@@ -70,9 +97,12 @@ struct kconsole_render_state {
 	uint8_t visible;
 };
 
-/* Scroll one full-width logical row region by one cell. The renderer blanks
- * the exposed row with attr. A bitmap backend may implement this by moving its
- * circular display origin and restoring the rows outside the region. */
+/**
+ * Six-byte SCROLL record: full-width top/height region, UP/DOWN by one row,
+ * attr for exposed blank row. Caller owns immutable stream; validation checks
+ * grid region before backend effects. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kconsole_render_scroll {
 	uint8_t op;
 	uint8_t record_length;

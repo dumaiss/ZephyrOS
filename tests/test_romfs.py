@@ -8,6 +8,7 @@ artifact-level contracts.  Run with: make test / make romfs-test
 """
 
 import json
+from pathlib import Path
 import os
 import re
 import sys
@@ -22,12 +23,12 @@ sys.path.insert(0, HERE)
 import mapcheck  # noqa: E402
 import romfspack  # noqa: E402
 from z80sim import read_symbols  # noqa: E402
-from maptools import evaluate, make_map, parse_c_header, parse_asm_inc  # noqa: E402
+from maptools import evaluate, parse_c_header, parse_asm_inc  # noqa: E402
 
 ROMFS_H = os.path.join(ROOT, "formats", "include", "romfs.h")
 ERRNO_H = os.path.join(ROOT, "abi", "kos", "errno.h")
-MEMORY_H = os.path.join(ROOT, "platform", "zephyr80", "private", "memory.h")
-MEMORY_INC = os.path.join(ROOT, "platform", "zephyr80", "private", "memory.inc")
+MEMORY_H = os.path.join(ROOT, "platform", "zephyr80mk2", "private", "memory.h")
+MEMORY_INC = os.path.join(ROOT, "platform", "zephyr80mk2", "private", "memory.inc")
 ROM_ACCESS_ASM = os.path.join(ROOT, "kernel", "romfs", "rom_access.asm")
 ROMFS_SELFTEST_H = os.path.join(ROOT, "tests", "target", "include",
                                 "romfs_selftest.h")
@@ -70,16 +71,14 @@ class TestRomfsConstants(unittest.TestCase):
 
     def test_platform_geometry(self):
         layout = mapcheck.parse_memory_inc(MEMORY_INC)
-        self.assertEqual(layout["KOS_ROM_PAGE_SIZE"], 0x10000)
-        self.assertEqual(layout["KOS_ROM_PAGE_COUNT"], 8)
-        self.assertEqual(layout["KOS_ROM_IMAGE_SIZE"], 0x80000)
-        self.assertEqual(layout["KOS_ROMFS_FIRST_PAGE"], 2)
-        self.assertEqual(layout["KOS_ROMFS_PAGE_COUNT"], 6)
-        self.assertEqual(layout["KOS_ROMFS_WINDOW_SIZE"], 0xC000)
+        hardware = parse_asm_inc(str(Path(MEMORY_INC).parent.parent / "public/hardware.inc"))
+        self.assertEqual(evaluate("KOS_DAT_PAGE_SIZE", hardware), 0x2000)
+        self.assertEqual(layout["KOS_ROM_IMAGE_SIZE"], 64 * 0x2000)
+        self.assertEqual(layout["KOS_ROMFS_FIRST_PAGE"], 8)
+        self.assertEqual(layout["KOS_ROMFS_PAGE_COUNT"], 36)
+        self.assertEqual(layout["KOS_ROMFS_WINDOW_SIZE"], 0x2000)
         self.assertEqual(layout["KOS_ROMFS_CAPACITY"], 0x48000)
         self.assertEqual(layout["KOS_ROMFS_STAGING_SIZE"], ROMFS_STAGING)
-        self.assertEqual(layout["KOS_ROM_ACCESS_BASE"], ROM_ACCESS_BASE)
-        self.assertEqual(layout["KOS_ROM_ACCESS_SIZE"], ROM_ACCESS_SIZE)
 
     def test_staging_size_is_single_sourced(self):
         self.assertEqual(evaluate("KOS_ROMFS_STAGING_SIZE", self.memory_c),
@@ -87,17 +86,6 @@ class TestRomfsConstants(unittest.TestCase):
         self.assertEqual(evaluate("KOS_ROMFS_STAGING_SIZE",
                                   self.memory_asm), ROMFS_STAGING)
 
-    def test_rom_access_error_codes_match_errno(self):
-        """The assembly primitive returns positive KOS_* codes; the local
-        equates must match abi/kos/errno.h."""
-        text = open(ROM_ACCESS_ASM).read()
-        for name, errno_name in (("RAX_EINVAL", "KOS_EINVAL"),
-                                 ("RAX_EBUSY", "KOS_EBUSY")):
-            match = re.search(r"^%s\s*=\s*(0[xX][0-9A-Fa-f]+)" % name,
-                              text, re.M)
-            self.assertIsNotNone(match, "rom_access.asm is missing %s" % name)
-            self.assertEqual(int(match.group(1), 16),
-                             evaluate(errno_name, self.errno))
 
 
 class TestRomfspack(unittest.TestCase):
@@ -156,18 +144,18 @@ class TestRomfspack(unittest.TestCase):
             self.assertEqual(
                 romfspack.format_physical(entries[0]["offset"],
                                           entries[0]["size"], geom),
-                "page 2 0034h-BFFFh, page 3 0000h-0073h")
-            self.assertIn("page 2", report)
-            self.assertIn("page 3", report)
+                "page 08h 0034h-1FFFh, page 09h 0000h-0073h")
+            self.assertIn("page 08h", report)
+            self.assertIn("page 09h", report)
 
     def test_logical_to_physical_mapping(self):
         geom = romfspack.load_geometry()
-        self.assertEqual(romfspack.logical_to_physical(0, geom), (2, 0))
-        self.assertEqual(romfspack.logical_to_physical(0xBFFF, geom),
-                         (2, 0xBFFF))
-        self.assertEqual(romfspack.logical_to_physical(0xC000, geom), (3, 0))
+        self.assertEqual(romfspack.logical_to_physical(0, geom), (8, 0))
+        self.assertEqual(romfspack.logical_to_physical(0x1FFF, geom),
+                         (8, 0x1FFF))
+        self.assertEqual(romfspack.logical_to_physical(0x2000, geom), (9, 0))
         self.assertEqual(romfspack.logical_to_physical(0x48000 - 1, geom),
-                         (7, 0xBFFF))
+                         (0x2B, 0x1FFF))
         with self.assertRaises(romfspack.RomfsError):
             romfspack.logical_to_physical(0x48000, geom)
 
@@ -322,221 +310,92 @@ class TestRomfspack(unittest.TestCase):
 
 
 class TestRomfsMapcheck(unittest.TestCase):
+    def setUp(self):
+        self.text = (Path(ROOT) / "build-mk2/konaos-mk2.map").read_text()
+        self.residency = mapcheck.load_mk2_residency(str(Path(ROOT) / "config/residency-mk2.json"))
+
+    def check_symbol(self, name, value, error):
+        text, count = re.subn(r"(?m)^\s*[0-9A-Fa-f]{8}(\s+" + re.escape(name) + r"\s+.*)$",
+                              lambda m: "%08X%s" % (value, m.group(1)), self.text)
+        self.assertEqual(count, 1)
+        with self.assertRaisesRegex(mapcheck.MapError, error):
+            mapcheck.check_mk2(text, self.residency, ROOT)
+
     def test_romfs_reader_in_common_rejected(self):
-        text = make_map(symbols={"_romfs_read": 0xE200})
-        with self.assertRaisesRegex(mapcheck.MapError, "_romfs_read"):
-            mapcheck.check_map(text)
+        self.check_symbol("_romfs_read", 0xE200, "_romfs_read.*fixed region")
 
-    def test_rom_access_primitive_in_bank7_rejected(self):
-        text = make_map(symbols={"_rom_access_copy": 0x3000})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "_rom_access_copy"):
-            mapcheck.check_map(text)
+    def test_rom_access_primitive_in_common_rejected(self):
+        self.check_symbol("_rom_access_copy", 0xE200, "_rom_access_copy.*fixed region")
 
-    def test_rom_access_staging_in_bank7_rejected(self):
-        text = make_map(symbols={"_rom_access_staging": 0xC400,
-                                 "rom_access_saved_latch": 0xC480})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "_rom_access_staging"):
-            mapcheck.check_map(text)
+    def test_rom_access_staging_in_common_rejected(self):
+        self.check_symbol("_rom_access_staging", 0xE200, "_rom_access_staging.*fixed region")
 
-    def test_rom_access_staging_size_mismatch_rejected(self):
-        text = make_map(symbols={"rom_access_saved_latch": 0xE241})
-        with self.assertRaisesRegex(mapcheck.MapError, "staging buffer"):
-            mapcheck.check_map(text)
-
-    def test_rom_access_sync_extent_mismatch_rejected(self):
-        text = make_map(symbols={"rom_access_sync_end": 0xEF09})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "rom_access_sync_end"):
-            mapcheck.check_map(text)
-
-    def test_rom_access_trampoline_placement_mismatch_rejected(self):
-        text = make_map(symbols={"rom_access_trampoline": 0xEF00})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "rom_access_trampoline"):
-            mapcheck.check_map(text)
-
-    def test_rom_access_stub_area_size_mismatch_rejected(self):
-        text = make_map(areas={"_ROM_ACCESS_STUB0": (0x0000, 0x0B)})
-        with self.assertRaisesRegex(mapcheck.MapError,
-                                    "_ROM_ACCESS_STUB"):
-            mapcheck.check_map(text)
+    def test_rom_access_staging_extent_leaves_data_rejected(self):
+        syms = read_symbols(str(Path(ROOT) / "build-mk2/konaos-mk2.map"))
+        self.check_symbol("_rom_access_staging", syms["s__DATA"] + syms["l__DATA"] - 127,
+                          "staging buffer leaves fixed data")
 
     def test_production_rejects_embedded_catalog_symbols(self):
         for symbol in ("_z4_module_boot", "_mod_catalog"):
-            text = make_map(symbols={symbol: 0x2600})
-            with self.assertRaisesRegex(mapcheck.MapError,
-                                        "production image"):
-                mapcheck.check_map(text, production=True)
+            with self.subTest(symbol=symbol), self.assertRaisesRegex(mapcheck.MapError, "embedded catalog"):
+                mapcheck.check_mk2(self.text + "\n00002600 " + symbol + "\n", self.residency, ROOT)
 
 
 class TestBuiltArtifacts(unittest.TestCase):
-    def _read(self, rel):
-        path = os.path.join(ROOT, rel)
-        if not os.path.exists(path):
-            self.skipTest("%s missing; build it first" % rel)
-        return path, open(path, "rb").read()
+    def setUp(self):
+        self.build = Path(ROOT) / "build-mk2"
+        self.stream = (self.build / "sys/recovery.romfs").read_bytes()
+        self.image = (self.build / "konaos-mk2.bin").read_bytes()
 
     def test_production_recovery_matches_packed_sio(self):
-        _p, stream = self._read("build/recovery.romfs")
-        _p, mod = self._read("build/modules/sio.mod")
-        header, entries = romfspack.parse_image(stream)
-        names = {entry["name"]: entry for entry in entries}
-        self.assertIn("sio.mod", names)
-        self.assertEqual(names["sio.mod"]["flags"], romfspack.FLAG_MOD)
-        self.assertEqual(names["sio.mod"]["payload"], mod,
-                         "ROMFS sio.mod payload differs from the packed "
-                         "container (byte identity violated)")
+        entries = {e["name"]: e for e in romfspack.parse_image(self.stream)[1]}
+        self.assertEqual(entries["sio.mod"]["flags"], romfspack.FLAG_MOD)
+        self.assertEqual(entries["sio.mod"]["payload"], (self.build / "sys/modules/sio.mod").read_bytes())
 
-    def test_production_image_places_recovery_stream_only_in_pages_2_7(self):
-        _p, image = self._read("build/konaos.bin")
-        _p, stream = self._read("build/recovery.romfs")
-        self.assertEqual(len(image), 8 * 0x10000)
-        geom = romfspack.load_geometry()
-        for i in range(len(stream)):
-            page, offset = romfspack.logical_to_physical(i, geom)
-            self.assertEqual(image[page * 0x10000 + offset], stream[i],
-                             "logical byte %d not placed at page %d %04X"
-                             % (i, page, offset))
-        # Unused stream capacity stays FF, and the C000h-FFFFh half of
-        # every recovery page stays FF except the fixed ROM-access stub
-        # mirror, which must equal the copy linked in common (page 0).
-        layout = mapcheck.parse_memory_inc(MEMORY_INC)
-        base = layout["KOS_ROM_ACCESS_BASE"]
-        size = layout["KOS_ROM_ACCESS_SIZE"]
-        common_stub = image[base:base + size]
-        self.assertNotEqual(common_stub, b"\xFF" * size,
-                            "ROM-access stub is unlinked in page 0")
-        self.assertEqual(image[base - 2:base], b"\xD3\x00",
-                         "trampoline OUT (00h),A missing before the stub")
-        for page in range(2, 8):
-            page_base = page * 0x10000
-            tail = image[page_base + 0xC000:page_base + 0x10000]
-            expected = bytearray(b"\xFF" * 0x4000)
-            expected[base - 0xC000:base - 0xC000 + size] = common_stub
-            self.assertEqual(bytes(tail), bytes(expected),
-                             "page %d C000h-FFFFh is not FF plus the "
-                             "ROM-access stub mirror" % page)
-            self.assertEqual(image[page_base + base:page_base + base + size],
-                             common_stub,
-                             "page %d ROM-access stub mirror differs "
-                             "from the common copy" % page)
-        first_free = len(stream)
-        for i in range(first_free, min(geom["capacity"], first_free + 64)):
-            page, offset = romfspack.logical_to_physical(i, geom)
-            self.assertEqual(image[page * 0x10000 + offset], 0xFF)
-        # Boot pages keep the reset vector.
-        self.assertNotEqual(image[0], 0xFF)
-
-    def test_manifest_records_pages_and_romfs_placement(self):
-        _p, text = self._read("build/konaos.manifest.json")
-        manifest = json.loads(text)
-        self.assertEqual(len(manifest["pages"]), 8)
-        self.assertTrue(manifest["romfs"]["present"])
-        placement = manifest["romfs"]["placement"]
-        self.assertGreater(len(placement), 0)
-        self.assertEqual(placement[0]["page"], 2)
-        self.assertEqual(placement[0]["logical_offset"], 0)
-        _p, image = self._read("build/konaos.bin")
-        for page in manifest["pages"]:
-            data = image[page["index"] * 0x10000:(page["index"] + 1) * 0x10000]
-            import hashlib
-            self.assertEqual(page["sha256"],
-                             hashlib.sha256(data).hexdigest(),
-                             "manifest page %d hash mismatch" % page["index"])
+    def test_production_image_places_recovery_stream_only_in_pages_08_2b(self):
+        geom = romfspack.load_geometry(MEMORY_INC)
+        for logical, byte in enumerate(self.stream):
+            page, offset = romfspack.logical_to_physical(logical, geom)
+            self.assertEqual(self.image[page * 0x2000 + offset], byte)
+        self.assertEqual(self.image[0x10000 + len(self.stream):0x58000],
+                         b"\xFF" * (0x48000 - len(self.stream)))
+        self.assertEqual(self.image[0], 0xF3)
 
     def test_acceptance_manifest_matches_constants(self):
-        _p, stream = self._read("build-subsys-selftest/recovery.romfs")
-        _header, entries = romfspack.parse_image(stream)
-        names = {entry["name"]: entry for entry in entries}
-        # The store belongs to the image's own build: its driver set
-        # (SIO + the serial console) is what the packer links each
-        # container against, so the canonical build's bytes differ.
-        _p, mod = self._read("build-subsys-selftest/modules/sio.mod")
-        self.assertEqual(names["sio.mod"]["payload"], mod)
-        cross = names["crosspage.bin"]
+        from tests.subsys.gen_crosspage import pattern
+        asset = pattern()
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest, objdir = make_manifest(tmp, [("sio.mod", "MOD", "sio.mod",
+                (self.build / "sys/modules/sio.mod").read_bytes()),
+                ("crosspage.bin", "DATA", "cross.bin", asset)])
+            stream, _ = romfspack.pack(manifest, os.path.join(tmp, "store"), objdir=objdir)
+        entries = {e["name"]: e for e in romfspack.parse_image(stream)[1]}
+        cross = entries["crosspage.bin"]
         self.assertEqual(cross["size"], 0xC040)
-        for i in range(cross["size"]):
-            self.assertEqual(cross["payload"][i],
-                             ((i & 0xFF) ^ ((i >> 8) & 0xFF)) & 0xFF,
-                             "pattern byte %d differs" % i)
-        # The asset must span the 48-KiB window boundary.
-        self.assertLess(cross["offset"], 0xC000)
-        self.assertGreater(cross["offset"] + cross["size"], 0xC000)
-        # romfs_selftest.h mirrors the acceptance-manifest geometry.  The
-        # payload-offset constant is target-owned (tests/target/include/);
-        # the target uses it to place its boundary reads, so only the
-        # size, window and asset name are pinned here.
-        env = parse_c_header(ROMFS_SELFTEST_H)
-        self.assertEqual(evaluate("KOS_RFST_CROSSPAGE_SIZE", env),
-                         cross["size"])
-        self.assertEqual(evaluate("KOS_RFST_WINDOW", env), 0xC000)
-        self.assertIn('"crosspage.bin"', open(ROMFS_SELFTEST_H).read())
-        # The acceptance store is a test artifact: the production image's
-        # description must not carry the pattern asset.
-        production = json.loads(
-            open(os.path.join(ROOT, "systems", "production.json")).read())
-        self.assertNotIn("crosspage.bin", production["store"])
-        self.assertNotIn("crosspage.bin", production["drivers"])
+        self.assertEqual(cross["payload"], asset)
+        for i, byte in enumerate(asset):
+            self.assertEqual(byte, (i & 255) ^ ((i >> 8) & 255))
+        self.assertLess(cross["offset"], 0x2000)
+        self.assertGreater(cross["offset"] + cross["size"], 0x2000)
+        self.assertNotIn("crosspage.bin", {e["name"] for e in romfspack.parse_image(self.stream)[1]})
 
     def test_image_markers_and_no_embedded_catalog(self):
-        _p, image = self._read("build-subsys-selftest/"
-                               "konaos-subsys-selftest.bin")
-        for marker in (b"romfs selftest: OK\r\n",
-                       b"console: driver OK\r\n",
-                       b"romfs: corrupt recovery image"):
-            self.assertIn(marker, image)
-        syms = read_symbols(os.path.join(ROOT, "build-subsys-selftest",
-                                         "konaos.map"))
-        self.assertNotIn("_z4_module_boot", syms)
-        self.assertNotIn("_mod_catalog", syms)
+        self.assertIn(b"romfs: corrupt recovery image", self.image)
+        syms = read_symbols(str(self.build / "konaos-mk2.map"))
+        for name in ("_z4_module_boot", "_mod_catalog", "_romfs_selftest_result"):
+            self.assertNotIn(name, syms)
 
     def test_corrupt_image_differs_only_in_corrupted_metadata(self):
-        # The corrupt build packs the production manifest and then patches
-        # the header reserved field, so the clean counterpart is the
-        # production recovery stream (not the subsystem acceptance store).
-        _p, clean = self._read("build/recovery.romfs")
-        _p, corrupt = self._read("build-romfs-corrupt/recovery.romfs")
-        self.assertEqual(len(clean), len(corrupt))
-        diff = [i for i in range(len(clean)) if clean[i] != corrupt[i]]
-        self.assertEqual(diff, [10],
-                         "corrupt stream must differ exactly in the header "
-                         "reserved field")
-        self.assertEqual(corrupt[10], 1)
-        # The kernel must reject the corrupt stream; the tool would too.
+        from tests.replay import splice_store
+        corrupt = bytearray(self.stream)
+        corrupt[10] ^= 1
         with self.assertRaises(romfspack.RomfsError):
             romfspack.parse_image(corrupt)
-
-    def test_corrupt_image_carries_panic_marker(self):
-        _p, image = self._read("build-romfs-corrupt/"
-                               "konaos-romfs-corrupt.bin")
-        self.assertIn(b"PANIC: ", image)
-        self.assertIn(b"romfs: corrupt recovery image", image)
-        syms = read_symbols(os.path.join(ROOT, "build-romfs-corrupt",
-                                         "konaos.map"))
-        self.assertNotIn("_romfs_selftest_result", syms)
+        image = splice_store(self.image, bytes(corrupt), board="mk2")
+        self.assertEqual([i for i, (a, b) in enumerate(zip(self.image, image)) if a != b], [0x1000A])
 
     def test_smoke_constants_match_the_images(self):
-        """serial_smoke's ROMFS expectations must exist verbatim in the
-        subsystem image (and the corrupt-store image must not contain the
-        success marker)."""
         import serial_smoke
-        _p, success = self._read("build-subsys-selftest/"
-                                 "konaos-subsys-selftest.bin")
-        _p, corrupt = self._read("build-romfs-corrupt/"
-                                 "konaos-romfs-corrupt.bin")
-        for const in (serial_smoke.CONSOLE_DRIVER_OK,
-                      serial_smoke.SUBSYS_ROMFS_OK):
-            self.assertIn(const, success)
-        # panic() writes "PANIC: " and the message as separate literals;
-        # the serial transcript concatenates them.  The corrupt image still
-        # carries the unreached success literal in kernel_main's code (the
-        # runtime transcript is what proves it is not executed).
-        self.assertIn(b"PANIC: ", corrupt)
-        self.assertIn(b"romfs: corrupt recovery image", corrupt)
-        self.assertNotIn(serial_smoke.SUBSYS_ROMFS_OK, corrupt)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertIn(serial_smoke.CONSOLE_DRIVER_OK, self.image)
+        self.assertIn(b"PANIC: ", self.image)
+        self.assertIn(b"romfs: corrupt recovery image", self.image)

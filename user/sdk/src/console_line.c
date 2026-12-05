@@ -1,9 +1,6 @@
-/* KonaOS libkos: console reads and bounded line editing.
- *
- * getchar flushes the console's output buffer (console_proto.c) so a
- * prompt shows before input is read, then waits with idle_input's
- * pacing (idle_input.c); console_readline edits a line through it.
- * See kos/console.h.
+/**
+ * console_line.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -14,9 +11,22 @@
 #define KOS_LF  0x0A
 #define KOS_BEL 0x07
 
+/**
+ * Immutable process-lifetime echo bytes used by line editor; console calls
+ * borrow them synchronously, no writable ownership.
+ */
 static const char kos_erase_echo[] = "\b \b";
+/**
+ * Immutable process-lifetime echo bytes used by line editor; console calls
+ * borrow them synchronously, no writable ownership.
+ */
 static const char kos_line_end[] = "\r\n";
 
+/**
+ *  Attempt console_flush and ignore its error, then retry single-byte
+ * console_read on0 or -KOS_EAGAIN with idle_input pacing.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int getchar(void)
 {
 	char ch;
@@ -32,8 +42,7 @@ int getchar(void)
 			return (int)(unsigned char)ch;
 		}
 		if (result == 0 || result == -KOS_EAGAIN) {
-			/* Nothing pending yet: wait, paced (a key is in the
-			 * controller's queue, never lost), then poll again. */
+
 			idle_input();
 			continue;
 		}
@@ -43,14 +52,35 @@ int getchar(void)
 	}
 }
 
+/**
+ *  Require writable nonnull buffer of capacity bytes; capacity0 returns
+ * -KOS_EINVAL.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Validate capacity before input; caller establishes nonnull writable
+ * buffer.
+ * 2. Attempt prompt flush and enter input loop; a negative read returns
+ * partial unterminated bytes.
+ * 3. Suppress prior CRLF continuation, then decide line termination before
+ * editing.
+ * 4. Apply deletion/control filtering before capacity guard; ignored echo
+ * errors do not alter edit state.
+ * 5. Commit NUL only after successful line termination, then attempt trailing
+ * echo.
+ */
 int console_readline(char *buffer, unsigned int capacity)
 {
 	static unsigned char cr_pending; /* CR consumed: drop a CRLF's LF */
 	unsigned int length = 0;
 
+	/* Phase 1 — Validate capacity before input; caller establishes
+	 * nonnull writable buffer. */
 	if (capacity == 0) {
 		return -KOS_EINVAL;
 	}
+	/* Phase 2 — Attempt prompt flush and enter input loop; a negative
+	 * read returns partial unterminated bytes. */
 	(void)console_flush();
 	for (;;) {
 		int ch = getchar();
@@ -61,6 +91,8 @@ int console_readline(char *buffer, unsigned int capacity)
 		}
 		byte = (unsigned char)ch;
 
+		/* Phase 3 — Suppress prior CRLF continuation, then decide
+		 * line termination before editing. */
 		if (byte == KOS_LF && cr_pending != 0 && length == 0) {
 			cr_pending = 0; /* second half of the previous CRLF */
 			continue;
@@ -73,6 +105,8 @@ int console_readline(char *buffer, unsigned int capacity)
 		if (byte == KOS_LF) {
 			break;
 		}
+		/* Phase 4 — Apply deletion/control filtering before capacity
+		 * guard; ignored echo errors do not alter edit state. */
 		if (byte == KOS_BS || byte == KOS_DEL) {
 			if (length != 0) {
 				--length;
@@ -92,6 +126,8 @@ int console_readline(char *buffer, unsigned int capacity)
 		++length;
 		putchar((int)byte);
 	}
+	/* Phase 5 — Commit NUL only after successful line termination, then
+	 * attempt trailing echo. */
 	buffer[length] = '\0';
 	console_write(kos_line_end,
 			  (unsigned int)(sizeof(kos_line_end) - 1u));

@@ -13,7 +13,7 @@ each backend and compare it with the same logical model:
   bytes, everything outside the right and bottom edges, nested transactions,
   an explicit flush inside a transaction, cursor visibility and formatting.
 
-Skipped when the program or an image has not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import json
@@ -29,21 +29,23 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import exepack  # noqa: E402
 import pack_image  # noqa: E402
 import romfspack  # noqa: E402
+from replay import splice_store  # noqa: E402
 from replay import (ConsoleReplay, SHELL_PROMPT, STEP_LIMIT,  # noqa: E402
-                    v9958_screen)
+                    v9958_screen, in_driver)
 from z80sim import IocCommandPeer, read_symbols  # noqa: E402
 
-TUI_TEST_EXE = os.path.join(ROOT, "build", "user", "tui_test.exe")
-TUI_DEMO_EXE = os.path.join(ROOT, "build", "user", "tui_demo.exe")
-TUI_KEYS_EXE = os.path.join(ROOT, "build", "user", "tui_keys.exe")
-TUI_DIALOG_EXE = os.path.join(ROOT, "build", "user", "tui_dialog.exe")
-TUI_WIDE_EXE = os.path.join(ROOT, "build", "user", "tui_wide.exe")
-TUI_PUTWIDE_EXE = os.path.join(ROOT, "build", "user", "tui_putwide.exe")
-TUI_MPROBE_EXE = os.path.join(ROOT, "build", "user", "tui_mprobe.exe")
-TUI_MOUSE_EXE = os.path.join(ROOT, "build", "user", "tui_mouse.exe")
-PRODUCTION = ("build", "konaos.bin")
+TUI_TEST_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_test.exe")
+TUI_DEMO_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_demo.exe")
+TUI_KEYS_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_keys.exe")
+TUI_DIALOG_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_dialog.exe")
+TUI_WIDE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_wide.exe")
+TUI_PUTWIDE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_putwide.exe")
+TUI_MPROBE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_mprobe.exe")
+TUI_MOUSE_EXE = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_mouse.exe")
+PRODUCTION = ("build-mk2", "konaos-mk2.bin")
 SERIAL = ("build-console-serial-selftest",
           "konaos-console-serial-selftest.bin")
 
@@ -400,23 +402,6 @@ def decode_v9958_screen(z):
     return v9958_screen(z.vdp.vram, z.vdp.regs[23])
 
 
-def _splice_store(image, stream):
-    data = bytearray(image)
-    window = pack_image.ROMFS_WINDOW_SIZE
-    for page in range(pack_image.ROMFS_FIRST_PAGE,
-                      pack_image.ROMFS_FIRST_PAGE +
-                      pack_image.ROMFS_PAGE_COUNT):
-        base = page * pack_image.PAGE_SIZE
-        data[base:base + window] = bytes([pack_image.FILL]) * window
-    logical = 0
-    while logical < len(stream):
-        page = pack_image.ROMFS_FIRST_PAGE + logical // window
-        offset = logical % window
-        chunk = min(window - offset, len(stream) - logical)
-        base = page * pack_image.PAGE_SIZE + offset
-        data[base:base + chunk] = stream[logical:logical + chunk]
-        logical += chunk
-    return bytes(data)
 
 
 class _Replay(ConsoleReplay):
@@ -425,7 +410,7 @@ class _Replay(ConsoleReplay):
         self.subdir = subdir
         self.image_name = "tui-replay.bin"
         self.image = image
-        self.syms = read_symbols(os.path.join(ROOT, subdir, "konaos.map"))
+        self.syms = read_symbols(os.path.join(ROOT, subdir, "konaos-mk2.map" if subdir == "build-mk2" else "konaos.map"))
 
 
 class TuiSimBase(unittest.TestCase):
@@ -445,20 +430,20 @@ class TuiSimBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not os.path.isfile(TUI_TEST_EXE):
-            raise unittest.SkipTest(
+            raise AssertionError(
                 "build/user/tui_test.exe has not been built")
         cls.image_path = os.path.join(ROOT, cls.SUBDIR, cls.IMAGE_NAME)
         for path in (cls.image_path,
-                     os.path.join(ROOT, cls.SUBDIR, "konaos.map"),
-                     os.path.join(ROOT, cls.SUBDIR, "store.json"),
-                     os.path.join(ROOT, cls.SUBDIR, "modules",
+                     os.path.join(ROOT, cls.SUBDIR, "konaos-mk2.map" if cls.SUBDIR == "build-mk2" else "konaos.map"),
+                     os.path.join(ROOT, cls.SUBDIR, "sys", "store.json"),
+                     os.path.join(ROOT, cls.SUBDIR, "sys", "modules",
                                   "drivers.plan.json")):
             if not os.path.isfile(path):
-                raise unittest.SkipTest("%s has not been built" % path)
+                raise AssertionError("%s has not been built" % path)
         cls.tmp = tempfile.mkdtemp(prefix="tui-replay-")
         cls.stream = cls._pack_store()
         cls.dispatch = cls._console_dispatch()
-        cls.image = _splice_store(Path(cls.image_path).read_bytes(),
+        cls.image = splice_store(Path(cls.image_path).read_bytes(),
                                   cls.stream)
 
     @classmethod
@@ -475,7 +460,7 @@ class TuiSimBase(unittest.TestCase):
 
     @classmethod
     def _pack_store(cls):
-        manifest_path = os.path.join(ROOT, cls.SUBDIR, "store.json")
+        manifest_path = os.path.join(ROOT, cls.SUBDIR, "sys", "store.json")
         manifest = json.loads(Path(manifest_path).read_text())
         manifest["files"] = [entry for entry in manifest["files"]
                              if entry["type"] == "MOD" or
@@ -490,12 +475,12 @@ class TuiSimBase(unittest.TestCase):
         Path(out_json).write_text(json.dumps(manifest))
         stream, _report = romfspack.pack(
             out_json, os.path.join(cls.tmp, "store.romfs"),
-            objdir=os.path.join(ROOT, cls.SUBDIR, "modules"))
+            objdir=os.path.join(ROOT, cls.SUBDIR, "sys", "modules"))
         return stream
 
     @classmethod
     def _console_dispatch(cls):
-        path = os.path.join(ROOT, cls.SUBDIR, "modules",
+        path = os.path.join(ROOT, cls.SUBDIR, "sys", "modules",
                             "drivers.plan.json")
         plan = json.loads(Path(path).read_text())
         for driver in plan["drivers"]:
@@ -506,7 +491,7 @@ class TuiSimBase(unittest.TestCase):
     @classmethod
     def _dispatches(cls):
         """(console, video) endpoint dispatch addresses."""
-        path = os.path.join(ROOT, cls.SUBDIR, "modules",
+        path = os.path.join(ROOT, cls.SUBDIR, "sys", "modules",
                             "drivers.plan.json")
         plan = json.loads(Path(path).read_text())
         console = video = None
@@ -532,11 +517,10 @@ class TuiSimBase(unittest.TestCase):
             status = len(z.vdp.status_reads)
             registers = len(z.vdp.reg_writes)
             vram = len(z.vdp.vram_writes)
-            replay.skip_delay(z)
             z.step()
             if z.pc == console:
                 try:
-                    if z.bank_of(z.pc) != 6 or z.rd(z.hl) != 6:
+                    if not in_driver(z, self.kernel_symbols, z.pc) or z.rd(z.hl) != 6:
                         continue
                 except SystemExit:
                     continue
@@ -573,7 +557,7 @@ class TuiSimBase(unittest.TestCase):
         if z.pc != self.dispatch:
             return None
         try:
-            if z.bank_of(z.pc) != 6:
+            if not in_driver(z, self.kernel_symbols, z.pc):
                 return None
         except SystemExit:
             return None
@@ -586,7 +570,7 @@ class TuiSimBase(unittest.TestCase):
         if z.pc != self.dispatch:
             return None
         try:
-            if z.bank_of(z.pc) != 6:
+            if not in_driver(z, self.kernel_symbols, z.pc):
                 return None
         except SystemExit:
             return None
@@ -596,6 +580,7 @@ class TuiSimBase(unittest.TestCase):
 
     def _boot(self):
         replay = _Replay(self.image, self.SUBDIR)
+        self.kernel_symbols = replay.syms
         z = replay.make_cpu()
         if self.SERIAL:
             z.hid = z.ioc_peer = IocCommandPeer()
@@ -622,7 +607,7 @@ class TuiSimBase(unittest.TestCase):
             if z.pc != self.dispatch:
                 return
             try:
-                if z.bank_of(z.pc) != 6 or z.rd(z.hl) != 7:
+                if not in_driver(z, self.kernel_symbols, z.pc) or z.rd(z.hl) != 7:
                     return
             except SystemExit:
                 return
@@ -636,11 +621,11 @@ class TuiSimBase(unittest.TestCase):
     def _stream_entry(program):
         """The program's `console_render` entry and the code bytes there
         (an address alone could be another bank's code)."""
-        name = os.path.join(ROOT, "build", "user", program)
+        name = os.path.join(ROOT, "build-mk2", "sys", "user", program)
         entry = read_symbols(os.path.join(name, program + ".map"))[
             "_console_render"]
         image = Path(name + ".exe").read_bytes()
-        offset = 36 + entry - 0x0100
+        offset = exepack.MK2_HEADER_SIZE + entry - 0x0100
         return entry, image[offset:offset + 16]
 
     def _run(self, mode, keys=b"", late_keys=b"", late_marker=None,
@@ -852,7 +837,7 @@ class TuiModeChecks:
 
     def _require_example(self, path):
         if not os.path.isfile(path):
-            self.skipTest("%s has not been built" % path)
+            self.fail("%s has not been built" % path)
 
     def test_demo_example_runs(self):
         self._require_example(TUI_DEMO_EXE)
@@ -1097,7 +1082,6 @@ class TuiModeChecks:
         z.hid.hid_queue.extend(b"/system/tui_test.exe rendersync\r")
         events = self._render_interval(replay, z, console, video, 2)
         for _step in range(STEP_LIMIT):
-            replay.skip_delay(z)
             z.step()
             if _step % 0x1FFF == 0:
                 replay.pump(z)
@@ -1144,7 +1128,6 @@ class TuiModeChecks:
                 write_length = self._write_length(z)
                 if write_length is not None and write_length > 0:
                     writes.append(write_length)
-                replay.skip_delay(z)
                 z.step()
                 if _step % 0x1FFF == 0:
                     replay.pump(z)
@@ -1187,7 +1170,6 @@ class TuiModeChecks:
             write_length = self._write_length(z)
             if write_length is not None and write_length > 0:
                 writes.append(write_length)
-            replay.skip_delay(z)
             z.step()
             if _step % 0x1FFF == 0:
                 replay.pump(z)
@@ -1324,13 +1306,13 @@ class TestTuiV9958Screen(TuiModeChecks, TuiSimBase):
         is in the program's bank (the console IPC and the driver are
         excluded).  Returns [(name, tstates)] in call order."""
         replay, z = self._boot()
-        name = os.path.join(ROOT, "build", "user", "tui_test")
+        name = os.path.join(ROOT, "build-mk2", "sys", "user", "tui_test")
         symbols = read_symbols(os.path.join(name, "tui_test.map"))
         image = Path(name + ".exe").read_bytes()
         entries = {}
         for symbol in self.TIMED:
             address = symbols[symbol]
-            offset = 36 + address - 0x0100
+            offset = exepack.MK2_HEADER_SIZE + address - 0x0100
             entries[address] = (symbol, image[offset:offset + 8])
         z.hid.hid_queue.extend(
             ("/system/tui_test.exe %s\r" % mode).encode("ascii"))
@@ -1338,32 +1320,39 @@ class TestTuiV9958Screen(TuiModeChecks, TuiSimBase):
         glyph_start = len(z.glyphs)
         calls = []
         active = None
-        app_bank = None
+        owner = None
+        excluded = []
+
+        def app_here(pc):
+            return (owner is not None and z.mapper.map_enable and
+                    z.mapper.dat_bank == 1 and pc < 0xE000 and
+                    z.mapper.physical(pc) ==
+                    (owner[pc >> 13] << 13) + (pc & 0x1FFF))
+
         for step in range(STEP_LIMIT):
             pc = z.pc
-            if active is None and pc in entries:
+            if (active is None and pc in entries and z.mapper.map_enable and
+                    z.mapper.dat_bank == 1):
                 symbol, signature = entries[pc]
                 if bytes(z.rd((pc + i) & 0xFFFF)
                          for i in range(len(signature))) == signature:
-                    app_bank = z.bank_of(pc)
-                    active = [symbol, z.rd16(z.sp), z.sp, 0]
+                    owner = tuple(z.mapper.entries[8:16])
+                    active = [symbol, z.rd16(z.sp), z.sp, 0, 0]
             elif (active is not None and pc == active[1] and
-                  z.sp > active[2]):
+                  z.sp > active[2] and app_here(pc)):
                 calls.append((active[0], active[3]))
+                excluded.append((active[0], active[4]))
                 active = None
+            charge = active is not None and app_here(pc)
             before = z.tstates
-            replay.skip_delay(z)
             z.step()
             if active is not None:
-                try:
-                    if z.bank_of(pc) == app_bank:
-                        active[3] += z.tstates - before
-                except SystemExit:
-                    pass
+                active[3 if charge else 4] += z.tstates - before
             if step % 0x1FFF == 0:
                 replay.pump(z)
                 text = "".join(z.glyphs[glyph_start:])
                 if expected in text:
+                    self.timing_excluded = excluded
                     return calls
                 if "FAIL" in text:
                     self.fail("tui_test %s: %r" % (mode, text[-200:]))
@@ -1375,6 +1364,8 @@ class TestTuiV9958Screen(TuiModeChecks, TuiSimBase):
         and with one cell pending, the 24-row scroll's model work and a
         one-row scroll's."""
         calls = self._timed_calls("timing")
+        print("tui timing calls: %r; excluded system/common: %r"
+              % (calls, self.timing_excluded))
         puts = [t for name, t in calls if name == "_tui_put_text"]
         scroll = [index for index, (name, _t) in enumerate(calls)
                   if name == "_tui_scroll_rows"]
@@ -1519,12 +1510,12 @@ class _PollProbe:
 
     def __call__(self, z):
         if self.open is None:
-            if z.pc == self.entry and (z.latch & 0x18) == 0x10:
+            if z.pc == self.entry and (z.mapper.map_enable and z.mapper.dat_bank == 1):
                 self.open = (z.rd16(z.sp), z.sp + 2, z.tstates,
                              z.ioc_peer.mouse_commands)
             return
         ret, sp, start, commands = self.open
-        if z.pc == ret and z.sp == sp and (z.latch & 0x18) == 0x10:
+        if z.pc == ret and z.sp == sp and (z.mapper.map_enable and z.mapper.dat_bank == 1):
             self.calls.append((z.tstates - start,
                                z.ioc_peer.mouse_commands - commands))
             self.open = None
@@ -1620,10 +1611,10 @@ class TestTuiMouse(TuiSimBase):
 
     def test_events_runners_and_pacing(self):
         if not os.path.isfile(TUI_MPROBE_EXE):
-            self.skipTest("%s has not been built" % TUI_MPROBE_EXE)
+            self.fail("%s has not been built" % TUI_MPROBE_EXE)
         first = MPROBE_QUEUED + MPROBE_EVENTS + MPROBE_MOTION + MPROBE_MENU1
         symbols = read_symbols(os.path.join(
-            ROOT, "build", "user", "tui_mprobe", "tui_mprobe.map"))
+            ROOT, "build-mk2", "sys", "user", "tui_mprobe", "tui_mprobe.map"))
 
         def start(z):
             z.ioc_peer.mouse_reports.extend(first)
@@ -1690,7 +1681,7 @@ class TestTuiMouse(TuiSimBase):
 
     def test_the_example_answers_clicks_and_the_wheel(self):
         if not os.path.isfile(TUI_MOUSE_EXE):
-            self.skipTest("%s has not been built" % TUI_MOUSE_EXE)
+            self.fail("%s has not been built" % TUI_MOUSE_EXE)
         # From the centre (255, 104): the checkbox at cell 3,3, the
         # button at 4,5, the wheel over the list (cells 30..53, 3..14),
         # then the bar, "Quit" (cells 10..13 of row 0) and YES.
@@ -1736,7 +1727,7 @@ class TestTuiMouseSerial(TuiSimBase):
 
     def test_enable_fails_cleanly(self):
         if not os.path.isfile(TUI_MPROBE_EXE):
-            self.skipTest("%s has not been built" % TUI_MPROBE_EXE)
+            self.fail("%s has not been built" % TUI_MPROBE_EXE)
         run = self._run("", b"x", program="tui_mprobe",
                         expected=b"mprobe: enable -7 get -2 key 0078")
         self.assertIn(b"mprobe: enable -7 get -2 key 0078", run["lane"])

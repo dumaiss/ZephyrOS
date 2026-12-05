@@ -88,7 +88,7 @@ int ke_history_init(struct ke_history *history)
 	history->clipboard_length = 0ul;
 	for (i = 0u; i < 2u; ++i) {
 		handle = ke_xmem_alloc(KE_CLIPBOARD_OBJECT_SIZE,
-				       KE_XMEM_MAPPABLE);
+				       KE_XMEM_NONE);
 		if (handle < 0) goto fail;
 		history->clipboard_handle[i] = (uint16_t)handle;
 	}

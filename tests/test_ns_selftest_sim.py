@@ -30,7 +30,7 @@ recorded transcript:
 * the client's own verdict line reports every check, and the monitor
   reports a zero exit status.
 
-Skipped when the image has not been built.
+The named native build artifacts are required prerequisites.
 """
 
 import os
@@ -58,7 +58,7 @@ PANIC = "PANIC"
 # and the DEVICE table's bounds hand out 3 and up in call order.
 TRANSCRIPT = [
     "KonaOS 0.0\r\n",
-    "platform: Zephyr-80\r\n",
+    "platform: Zephyr-80 Mk2\r\n",
     "kernel entry: OK\r\n",
     "serial: OK\r\n",
     "console: driver OK\r\n",
@@ -121,7 +121,6 @@ class NsSelftestReplay(Replay, unittest.TestCase):
         z = self.make_cpu()
         self.start_kernel(z)
         for _ in range(limit):
-            self.skip_delay(z)
             self.feed(z)
             z.step()
             if z.halted:
@@ -160,9 +159,9 @@ class NsSelftestReplay(Replay, unittest.TestCase):
     def test_boot_manifest_matches_the_read(self):
         """The client read /system/drivers.man; compare what it saw with
         the packed image: the name, the size and the first record."""
-        romfs = os.path.join(ROOT, IMAGE_SUBDIR, "recovery.romfs")
+        romfs = os.path.join(ROOT, IMAGE_SUBDIR, "sys", "recovery.romfs")
         if not os.path.exists(romfs):
-            self.skipTest("%s missing; build the image first" % romfs)
+            self.fail("%s missing; build the image first" % romfs)
         with open(romfs, "rb") as handle:
             _header, entries = romfspack.parse_image(handle.read())
         manifest = next(e for e in entries if e["name"] == "drivers.man")
@@ -180,8 +179,8 @@ class NsSelftestReplay(Replay, unittest.TestCase):
         self.assertIn("_kos_object_dispatch", self.syms)
         self.assertIn("_ipc_syscall_call_object", self.syms)
         # Cold half, the placement production will use.
-        self.assertGreaterEqual(self.syms["_vfs_ns_bind"], 0x6000)
-        self.assertLess(self.syms["_vfs_ns_bind"], 0xE000)
+        self.assertGreaterEqual(self.syms["_vfs_ns_bind"] & 0xFFFF, 0x6000)
+        self.assertLess(self.syms["_vfs_ns_bind"] & 0xFFFF, 0xA000)
 
 
 if __name__ == "__main__":

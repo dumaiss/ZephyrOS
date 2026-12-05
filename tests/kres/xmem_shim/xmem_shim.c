@@ -70,7 +70,7 @@ int xfree(unsigned int handle)
 	return 0;
 }
 
-int xread(unsigned int handle, unsigned int offset, void *buffer,
+int xread(unsigned int handle, unsigned long offset, void *buffer,
 	  unsigned int length)
 {
 	int index = lookup(handle);
@@ -82,7 +82,7 @@ int xread(unsigned int handle, unsigned int offset, void *buffer,
 	return (int)length;
 }
 
-int xwrite(unsigned int handle, unsigned int offset, const void *buffer,
+int xwrite(unsigned int handle, unsigned long offset, const void *buffer,
 	   unsigned int length)
 {
 	int index = lookup(handle);

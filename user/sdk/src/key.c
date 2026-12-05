@@ -1,14 +1,6 @@
-/* KonaOS SDK: the keyboard key decoder (kos/key.h).
- *
- * The console hands the process VT100 bytes.  This member turns the
- * controller's vocabulary into key codes, keeps a bounded eight-byte
- * sequence buffer and an eight-byte replay queue for unknown or malformed
- * sequences, and reads input only through console_read().
- *
- * A standalone ESC is returned after one immediate non-blocking
- * look-ahead: if no continuation byte is already pending, ESC is delivered
- * at once and the parser is NORMAL.  There is no timer, sleep or
- * configurable timeout.
+/**
+ * key.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -21,15 +13,60 @@
 
 #define KEY_SEQUENCE_MAX 8u
 
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_state;
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_sequence[KEY_SEQUENCE_MAX];
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_length;
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_replay_buffer[KEY_SEQUENCE_MAX];
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_replay_length;
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_replay_at;
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static key_code_t key_ready;
+/**
+ * Per-program nonreentrant key decoder state:bounded8-byte sequence/replay and
+ * one staged key. Lengths delimit valid bytes; reset clears lengths/state, not
+ * hardware queue. Replayed bytes reenter decoder, so NUL/ESC are interpreted.
+ */
 static uint8_t key_ready_valid;
 
+/**
+ * Read one byte from local replay queue before console_read. Require writable
+ * out; advance replay index only for replay, return1/0/negative console
+ * result. Parser state is shared.
+ */
 static int key_read(uint8_t *out)
 {
 	if (key_replay_at < key_replay_length) {
@@ -40,6 +77,11 @@ static int key_read(uint8_t *out)
 	return console_read((char *)out, 1u);
 }
 
+/**
+ * Replace replay queue with length bytes and reset index; caller supplies
+ * readable bytes and length<=8. No append/overflow validation; replay is
+ * decoded again, not literal delivery.
+ */
 static void key_replay(const uint8_t *bytes, uint8_t length)
 {
 	uint8_t i;
@@ -51,8 +93,11 @@ static void key_replay(const uint8_t *bytes, uint8_t length)
 	}
 }
 
-/* The buffers' bytes beyond their lengths are never read: zeroing the
- * lengths and the state is the whole reset. */
+/**
+ *  Reset only local parser, sequence/replay lengths and ready key; retained
+ * array bytes are outside lengths.
+ * @see user/sdk/include/kos/key.h for caller contract.
+ */
 void key_reset(void)
 {
 	key_state = KEY_STATE_NORMAL;
@@ -63,6 +108,11 @@ void key_reset(void)
 	key_ready_valid = 0u;
 }
 
+/**
+ * Publish KEY_ESC, reset parser and copy accumulated sequence into replay
+ * queue before clearing its length. Replayed NUL is ignored and embedded ESC
+ * is parsed again; no lossless literal replay guarantee.
+ */
 static void key_reject(void)
 {
 	key_state = KEY_STATE_NORMAL;
@@ -72,6 +122,10 @@ static void key_reject(void)
 	key_length = 0u;
 }
 
+/**
+ * Publish one ready key and reset parser/sequence length; replay queue
+ * remains. Caller owns the shared decoder transition.
+ */
 static void key_deliver(key_code_t key)
 {
 	key_state = KEY_STATE_NORMAL;
@@ -80,8 +134,19 @@ static void key_deliver(key_code_t key)
 	key_ready_valid = 1u;
 }
 
+/**
+ * Translate CSI A/B/C/D/H/F to navigation keys; all other final bytes return
+ * KEY_NONE. Pure lookup, no state mutation.
+ *
+ * Implementation walkthrough:
+ * 1. Select supported final navigation letter without changing decoder state.
+ * 2. Reject every other final letter with KEY_NONE; outer state machine owns
+ * replay.
+ */
 static key_code_t key_csi_letter(uint8_t ch)
 {
+	/* Phase 1 — Select supported final navigation letter without changing
+	 * decoder state. */
 	switch (ch) {
 	case 'A':
 		return KEY_UP;
@@ -95,13 +160,26 @@ static key_code_t key_csi_letter(uint8_t ch)
 		return KEY_HOME;
 	case 'F':
 		return KEY_END;
+	/* Phase 2 — Reject every other final letter with KEY_NONE; outer
+	 * state machine owns replay. */
 	default:
 		return KEY_NONE;
 	}
 }
 
+/**
+ * Translate supported numeric CSI tilde values to Insert/Delete/Page/F5..F12;
+ * unlisted values return KEY_NONE. Pure lookup, no parser ownership.
+ *
+ * Implementation walkthrough:
+ * 1. Select supported Insert/Delete/Page/function tilde parameter.
+ * 2. Reject unknown numeric value without consuming or modifying parser
+ * storage.
+ */
 static key_code_t key_csi_number(uint16_t value)
 {
+	/* Phase 1 — Select supported Insert/Delete/Page/function tilde
+	 * parameter. */
 	switch (value) {
 	case 2u:
 		return KEY_INSERT;
@@ -127,11 +205,17 @@ static key_code_t key_csi_number(uint16_t value)
 		return KEY_F11;
 	case 24u:
 		return KEY_F12;
+	/* Phase 2 — Reject unknown numeric value without consuming or
+	 * modifying parser storage. */
 	default:
 		return KEY_NONE;
 	}
 }
 
+/**
+ * Translate SS3 P/Q/R/S to F1..F4; return KEY_NONE otherwise. No parser state
+ * changes.
+ */
 static key_code_t key_ss3_letter(uint8_t ch)
 {
 	switch (ch) {
@@ -148,6 +232,12 @@ static key_code_t key_ss3_letter(uint8_t ch)
 	}
 }
 
+/**
+ * Accumulate digits between leading[ and final~ in shared sequence, rejecting
+ * nondigits. Unsigned16 accumulation wraps without overflow checking, so
+ * overlong values can alias a supported key. Delegate numeric mapping; caller
+ * maintains sequence bounds.
+ */
 static key_code_t key_csi_number_complete(void)
 {
 	uint16_t value = 0u;
@@ -165,8 +255,23 @@ static key_code_t key_csi_number_complete(void)
 	return key_csi_number(value);
 }
 
-/* Decode until one key is ready, input is exhausted (0), or the console
- * reports an error (negative). */
+/**
+ * Consume replay/console until ready key, no input or negative error. NORMAL
+ * ignores NUL; ESC uses immediate lookahead; CSI/SS3 retain partial state
+ * across no-input/error. Negative ESC lookahead can lose the consumed ESC.
+ * Unknown sequences publish ESC then replay through decoder. Singleton parser
+ * and ready slot require serialized use.
+ *
+ * Implementation walkthrough:
+ * 1. First preserve an already staged key, else consume replay before console
+ * input.
+ * 2. Handle ordinary byte/NUL or immediate ESC lookahead; lookahead error can
+ * drop ESC.
+ * 3. Append bounded CSI bytes, map short letters or accumulate tilde digits;
+ * partial state survives empty/error.
+ * 4. Resolve SS3 function letter or publish ESC and replay unknown bytes
+ * through normal decoding.
+ */
 static int key_decode(void)
 {
 	uint8_t ch;
@@ -174,6 +279,8 @@ static int key_decode(void)
 	key_code_t key;
 	int result;
 
+	/* Phase 1 — First preserve an already staged key, else consume replay
+	 * before console input. */
 	for (;;) {
 		if (key_ready_valid != 0u) {
 			return 1;
@@ -183,6 +290,8 @@ static int key_decode(void)
 			return result;
 		}
 		switch (key_state) {
+		/* Phase 2 — Handle ordinary byte/NUL or immediate ESC
+		 * lookahead; lookahead error can drop ESC. */
 		case KEY_STATE_NORMAL:
 			if (ch == 0u) {
 				continue;
@@ -219,6 +328,9 @@ static int key_decode(void)
 			key_ready_valid = 1u;
 			return 1;
 
+		/* Phase 3 — Append bounded CSI bytes, map short letters or
+		 * accumulate tilde digits; partial state survives
+		 * empty/error. */
 		case KEY_STATE_CSI:
 			if (key_length >= KEY_SEQUENCE_MAX) {
 				key_reject();
@@ -256,6 +368,8 @@ static int key_decode(void)
 			key_reject();
 			return 1;
 
+		/* Phase 4 — Resolve SS3 function letter or publish ESC and
+		 * replay unknown bytes through normal decoding. */
 		default: /* KEY_STATE_SS3 */
 			if (key_length >= KEY_SEQUENCE_MAX) {
 				key_reject();
@@ -276,6 +390,11 @@ static int key_decode(void)
 	}
 }
 
+/**
+ *  Drive shared decoder and return1 if key staged,0 if no complete key, or
+ * negative console error.
+ * @see user/sdk/include/kos/key.h for caller contract.
+ */
 int key_pending(void)
 {
 	int result = key_decode();
@@ -283,6 +402,11 @@ int key_pending(void)
 	return result > 0 ? 1 : result;
 }
 
+/**
+ *  Drive shared decoder, return and consume ready key; map no-input and ALL
+ * input errors to KEY_NONE.
+ * @see user/sdk/include/kos/key.h for caller contract.
+ */
 key_code_t key_poll(void)
 {
 	key_code_t key;

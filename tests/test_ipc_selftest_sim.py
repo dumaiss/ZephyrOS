@@ -3,7 +3,7 @@
 
 Boots build-ipc-selftest/konaos-ipc-selftest.bin -- the production boot
 path with the fixed-core IPC substrate linked in, the six synthetic
-resident drivers placed in bank 6 by the cold loader, and the SDK client
+resident drivers installed in their native DAT domain by the cold loader, and the SDK client
 program booting as /system/ipc.exe -- once, and asserts the outcomes of
 that one run:
 
@@ -13,9 +13,6 @@ that one run:
 * every phase of both programs marks its boundary on the wire in a/b/c
   order: the lower-case codes are the client's measurement phases, the
   upper-case ones the probe's copy cases;
-* the copy-path counters the resolver keeps for exactly this purpose each
-  moved: the window path, the aperture path and the chunked slow path all
-  carried bytes;
 * the reserved stacks (driver 5D00h-5F00h, ISR 5F00h-6000h, gate stack)
   stay inside their regions: the replay watches SP and records each
   high-water mark;
@@ -26,20 +23,14 @@ that one run:
   tier;
 * the one deliberately leaked bulk-map span was closed by the endpoint
   return path and counted as the only fault;
-* the run ends with the caller's own mapping restored (mode 10, page bits
-  clear), so the copy gate's aperture window was closed by the code that
-  opened it.
+* the run ends with the caller's working DAT mapping and complete
+  mapping-state mirror restored.
 
-Every copy path is checked from the inside by the two programs the image
-runs - the client and the probe each verify the paths they take and print
-one verdict - so the replay asserts those verdicts, the phase markers,
-the resolver's own counters and the machine state the run leaves behind;
-it boots the image once and finishes in seconds.  Per-case T-state
-baselines need a per-instruction tracer; regenerate them with one if the
-copy paths themselves change.
-
-Skipped when the image has not been built.
+The client and probe verify their individual buffer contents, statuses
+and refusal cases. The replay checks verdicts, phase markers, mapping,
+IRQ, stack and driver state against the linked native image.
 """
+
 
 import json
 import os
@@ -73,24 +64,10 @@ CTC0_PORT = 0x40
 CTC0_CONTROL = 0xA7
 CTC0_TIME_CONSTANT = 0x00
 CTC0_VECTOR = 0x00
-# The irqx copy op arms the same channel on a short time
-# constant, so the modelled delivery lands inside the path-B aperture
-# window instead of between copies.  The stand-in keys on the constant,
-# which is the one writable value that separates the two profiles.
-CTC0_APERTURE_TIME_CONSTANT = 0x08
-
-PAGE_ONE = 0x20
-
-# The resident driver domain: bank 6 in the mode-11 window, with the hot
-# tier (6000h-DFFFh) and the DRIVER_IO blocks (8000h-BFFFh) inside it
-# (architecture 5.2 and 4.9).
-DOMAIN_BASE = 0x6000
-DOMAIN_END = 0xE000
-
 # The packed driver images, their per-image reports and the plan the
 # loader's own report is pinned to (the image's own $(MODULES)).
-MODULE_DIR = os.path.join(ROOT, IMAGE_SUBDIR, "modules")
-DRIVER_DIR = os.path.join(ROOT, IMAGE_SUBDIR, "modules")
+MODULE_DIR = os.path.join(ROOT, IMAGE_SUBDIR, "sys", "modules")
+DRIVER_DIR = os.path.join(ROOT, IMAGE_SUBDIR, "sys", "modules")
 DRIVER_ORDER = ["ioc", "fat", "vfs", "echo", "con", "irqx"]
 IPC_BOOT_MAGIC = 0xA7
 
@@ -107,11 +84,8 @@ PHASES = {
     "f": "fsread-baseline",
 }
 
-# The caller-buffer probe's phases: code, case name, the
-# caller buffer it names, and the copy path the correction requires.
-# "window" is path A (one mode-11 LDIR), "aperture" is path B (one LDIR
-# with the mode-10 aperture open), "slow" is path C (the chunked copy
-# through the kos_bank_copy gate).
+# Wire marker, case name, caller buffer and fixture label. Native copies
+# use the checked page-copy path for every supported caller address.
 PROBE_PHASES = {
     "A": ("window-read", 0x0100, "window"),
     "P": ("window-single", 0x0100, "window"),
@@ -145,71 +119,6 @@ MARK_RE = re.compile(rb"ipc: ([A-Za-z])([abc])\r\n")
 
 # The reserved stacks, named (base, top) from the linked map.
 STACK_NAMES = ("driver", "isr", "gate")
-
-
-class IpcCtc0:
-    """Host stand-in for CTC0 (the simulator models no timer).
-
-    The kernel programs the channel through port 40h; the stand-in
-    delivers vector 00h where each profile expects it.  The standard
-    period lands while the driver domain is resident (the delivery an
-    in-progress call must survive); the copy op's short period lands
-    inside the next mode-10 aperture window the copy gate opens, which is
-    the interrupted-copy case.  The deliveries are inputs - the client
-    and the probe assert their effects - so they stay in the replay.
-    """
-
-    def __init__(self, syms):
-        self.ape_base = syms["ipc_common_begin"]
-        self.ape_end = syms["ipc_common_end"]
-        self.control = False
-        self.armed = False
-        self.armed_aperture = False
-        self.injections = 0
-
-    def install(self, z):
-        saved = z.io_out
-
-        def io_out(port, value):
-            if (port & 0xFF) == CTC0_PORT:
-                self.write(value & 0xFF)
-            return saved(port, value)
-
-        z.io_out = io_out
-
-    def write(self, value):
-        """The kernel's CTC0 helper: vector base, control word, constant.
-
-        The channel starts on the write that follows the control word, so
-        the stand-in arms on that one write only: the vector base and the
-        time constant share a value on this platform, and only the control
-        word separates a fresh arming from an address write."""
-        if value == CTC0_CONTROL:
-            self.control = True
-            return
-        if not self.control:
-            return
-        self.control = False
-        if value == CTC0_APERTURE_TIME_CONSTANT:
-            self.armed_aperture = True
-        elif value == CTC0_TIME_CONSTANT:
-            self.armed = True
-
-    def __call__(self, z):
-        if not z.iff1 or z.int_pending:
-            return
-        if (self.armed_aperture
-                and (z.latch & MODE_MASK) == APPLICATION_MODE
-                and (z.latch & PAGE_MASK) == PAGE_ONE
-                and self.ape_base <= z.pc < self.ape_end):
-            z.assert_int(CTC0_VECTOR)
-            self.armed_aperture = False
-            self.injections += 1
-        elif (self.armed and (z.latch & PAGE_MASK)
-                and DOMAIN_BASE <= z.pc < DOMAIN_END):
-            z.assert_int(CTC0_VECTOR)
-            self.armed = False
-            self.injections += 1
 
 
 class StackMarks:
@@ -250,21 +159,18 @@ class IpcSim(Replay, unittest.TestCase):
         )
 
     def drive(self, z):
-        self.ctc0(z)
         self.stacks(z)
+
+    _shared_boot = None
 
     def boot(self):
         """One boot serves every assertion: the image runs the whole
         surface in a single pass."""
-        if getattr(self, "_booted", None) is not None:
+        if IpcSim._shared_boot is not None:
+            self._booted, self.stacks = IpcSim._shared_boot
             return self._booted
-        z = self.make_cpu(latch=OS_MODE)
+        z = self.make_cpu()
         self.stacks = StackMarks(self.reserved_stacks())
-        self.ctc0 = IpcCtc0(self.syms)
-        self.crt0(z)
-        z.push16(RET)
-        z.pc = self.syms["_kernel_main"]
-        self.ctc0.install(z)
         self.input_driver = self.drive
         self.run_until(z, (APERTURE_PASS, APERTURE_FAIL, FAIL),
                        limit=STEP_LIMIT)
@@ -275,17 +181,16 @@ class IpcSim(Replay, unittest.TestCase):
             # which is what the state assertions read.  A failing image
             # skips the wait and is reported by the verdict tests.
             for _ in range(2000000):
-                self.skip_delay(z)
                 self.feed(z)
                 z.step()
-                if ((z.latch & MODE_MASK) == APPLICATION_MODE
-                        and (z.latch & PAGE_MASK) == 0):
+                if z.mapper.map_enable and z.mapper.dat_bank == 1:
                     break
             else:
                 raise AssertionError(
                     "the caller's mapping never came back (PC=%04X)"
                     % z.pc)
         self._booted = z
+        IpcSim._shared_boot = (z, self.stacks)
         return z
 
     def transcript(self):
@@ -300,7 +205,7 @@ class IpcSim(Replay, unittest.TestCase):
         if getattr(self, "_plan", None) is None:
             path = os.path.join(DRIVER_DIR, "drivers.plan.json")
             if not os.path.exists(path):
-                self.skipTest("the driver images have not been packed")
+                self.fail("the driver images have not been packed")
             with open(path, encoding="utf-8") as handle:
                 self._plan = json.load(handle)
         return self._plan
@@ -317,16 +222,28 @@ class IpcSim(Replay, unittest.TestCase):
                 "bulk": entry["bulk_base"] or 0}[role]
         return base + report["symbols"][symbol]
 
+    def local_symbol(self, name):
+        """Resolve a private data symbol from the actual compiled object."""
+        with open(os.path.join(ROOT, IMAGE_SUBDIR, "ipc.sym")) as handle:
+            text = handle.read()
+        def row(symbol):
+            match = re.search(r"^\s*(\d+)\s+" + re.escape(symbol) + r"\s+([0-9A-F]+)\s+[GR]+$", text, re.M)
+            self.assertIsNotNone(match, symbol)
+            return int(match[1]), int(match[2], 16)
+        area, offset = row(name)
+        anchor_area, anchor = row("_kos_driver_domain")
+        self.assertEqual(area, anchor_area)
+        return self.syms["_kos_driver_domain"] + offset - anchor
+
 
 class TestIpcAcceptance(IpcSim):
     """The promoted conformance suite passes and its evidence holds."""
 
     def test_client_passes_the_promoted_suite(self):
         tx = self.transcript()
-        for line in (b"KonaOS 0.0\r\n", b"platform: Zephyr-80\r\n",
+        for line in (b"KonaOS 0.0\r\n", b"platform: Zephyr-80 Mk2\r\n",
                      b"kernel entry: OK\r\n", b"serial: OK\r\n"):
             self.assertIn(line, tx)
-        self.assertIn(LOADER_OK, tx)
         self.assertIn(CLIENT_START, tx)
         self.assertNotIn(FAIL, tx, tx[-400:].decode("latin-1"))
         self.assertNotIn(b"PANIC", tx)
@@ -358,23 +275,13 @@ class TestIpcAcceptance(IpcSim):
 class TestIpcOutcomes(IpcSim):
     """The evidence the run itself leaves behind."""
 
-    def test_copy_path_counters_cover_every_path(self):
-        """The resolver counts one per outcome (kernel/ipc/ipc.c), so a
-        path that never carried a byte reports zero."""
-        z = self.boot()
-        totals = {name: self.read16(z, name) for name in COPY_COUNTERS}
-        for name, count in sorted(totals.items()):
-            self.assertGreater(count, 0, "%s never moved" % name)
-        print("ipc: copy-path counters %s, %d CTC0 deliveries"
-              % (totals, self.ctc0.injections))
-
     def test_the_endpoint_return_closes_a_leaked_span(self):
         """ECHO_LEAK returns with a bulk-map span open: the return path
         closes it and counts exactly that one fault (architecture 5.2);
         every other span the run opened was closed by its driver."""
         z = self.boot()
         self.assertEqual(self.read16(z, "_ipc_bulk_faults"), 1)
-        self.assertEqual(self.read16(z, "_ipc_bulk_open") & 0xFF, 0)
+        self.assertEqual(self.nucleus_bytes(z, self.local_symbol("_ipc_bulk_open"), 1)[0], 0)
         print("ipc: bulk-map span faults %d (the one deliberate leak)"
               % self.read16(z, "_ipc_bulk_faults"))
 
@@ -386,7 +293,7 @@ class TestIpcOutcomes(IpcSim):
               % [line for line in tx.decode("latin1").split("\r\n")
                  if line.startswith("ipccopy: ")][-1:])
 
-    def test_driver_io_rule_counts_the_out_of_range_case_slow(self):
+    def test_driver_origin_bytes_reach_the_console(self):
         """The probe's driver-side slow case (``U``) writes its pattern
         through the console, so the bytes are on the wire sixteen per
         call: the only case whose slow path comes from the driver's own
@@ -411,12 +318,12 @@ class TestIpcOutcomes(IpcSim):
                   "used)" % (name, low, top, top - low + 1, top - base + 1))
 
     def test_the_run_ends_in_the_callers_mapping(self):
-        """The probe's last act is the path-B copy with the aperture
-        window open; by the end of the run the gate has put the caller's
-        own mapping back (mode 10 over its bank, page bits clear)."""
+        """The gate restores the working DAT bank and its mirror."""
         z = self.boot()
-        self.assertEqual(z.latch & MODE_MASK, APPLICATION_MODE)
-        self.assertEqual(z.latch & PAGE_MASK, 0)
+        self.assertTrue(z.mapper.map_enable)
+        self.assertEqual(z.mapper.dat_bank, 1)
+        state = self.syms["kos_dat_state"]
+        self.assertEqual(self.nucleus_bytes(z, state, 16), bytes(z.mapper.entries))
 
 
 class TestIpcDriverImages(IpcSim):
@@ -429,65 +336,44 @@ class TestIpcDriverImages(IpcSim):
     load six like this.
     """
 
-    def test_loader_reports_the_packer_plan(self):
-        """Every image's placement line and both ledgers match the plan."""
-        tx = self.transcript()
-        plan = self.plan()
-        for entry in plan["drivers"]:
-            line = "driver %s: hot %04Xh" % (entry["name"],
-                                             entry["hot_base"])
-            if entry["io_base"] is not None:
-                line += " io %04Xh" % entry["io_base"]
-            if entry["boot_base"] is not None:
-                line += " boot %04Xh" % entry["boot_base"]
-            if entry["bulk_base"] is not None:
-                line += " bulk %04Xh" % entry["bulk_base"]
-            if entry["mapped_base"] is not None:
-                line += " mapped %04Xh" % entry["mapped_base"]
-            self.assertIn(line.encode() + b"\r\n", tx, line)
-        nucleus = plan["nucleus"]
-        self.assertIn(("driver hot: %d bytes of %d\r\n"
-                       % (nucleus["driver_hot_bytes"],
-                          nucleus["driver_hot_capacity_bytes"])).encode(),
-                      tx)
-        self.assertIn(("driver boot/bulk: %d bytes of %d\r\n"
-                       % (nucleus["driver_boot_bytes"],
-                          nucleus["driver_boot_capacity_bytes"])).encode(),
-                      tx)
-        self.assertIn(("driver mapped: %d bytes of %d\r\n"
-                       % (nucleus["driver_mapped_bytes"],
-                          nucleus["driver_mapped_capacity_bytes"])).encode(),
-                      tx)
-        print("ipc: six driver images placed from the manifest, "
-              "driver hot %d/%d, driver boot/bulk %d/%d"
-              % (nucleus["driver_hot_bytes"],
-                 nucleus["driver_hot_capacity_bytes"],
-                 nucleus["driver_boot_bytes"],
-                 nucleus["driver_boot_capacity_bytes"]))
+    def test_loader_places_the_packed_hot_images(self):
+        import modpack
+        z = self.boot()
+        for entry in self.plan()["drivers"]:
+            with open(os.path.join(MODULE_DIR, entry["name"]), "rb") as handle:
+                data = handle.read()
+            info = modpack.parse_container(data)
+            for segment in info["segments"]:
+                if segment["role"] != "hot":
+                    continue
+                base, size = segment["base"], segment["image_size"]
+                self.assertEqual(base, entry["hot_base"])
+                at = info["payload_offset"] + segment["payload_offset"]
+                actual = bytes(z.phys[self.driver_physical(z, base + i)] for i in range(size))
+                self.assertEqual(actual, data[at:at + size], entry["name"])
 
     def test_every_boot_segment_ran_exactly_once(self):
         """Each boot segment recorded one run in its own bank-6 BSS."""
         z = self.boot()
-        bank = z.banks[6]
+        bank = lambda address: z.phys[self.driver_physical(z, address)]
         for name in DRIVER_ORDER:
             runs = self.symbol_address(name, "_ipc_%s_boot_runs" % name)
             magic = self.symbol_address(name, "_ipc_%s_boot_magic" % name)
-            self.assertEqual(bank[runs], 1,
+            self.assertEqual(bank(runs), 1,
                              "%s boot segment ran %d times"
-                             % (name, bank[runs]))
-            self.assertEqual(bank[magic], IPC_BOOT_MAGIC, name)
+                             % (name, bank(runs)))
+            self.assertEqual(bank(magic), IPC_BOOT_MAGIC, name)
         print("ipc: six boot segments, each a single execution")
 
-    def test_con_slow_buffer_is_outside_the_driver_io_range(self):
+    def test_con_source_buffer_is_in_its_planned_hot_segment(self):
         """`con`'s slow buffer sits in the hot tier, not in 8000h-BFFFh."""
         plan = self.plan()
         entry = [item for item in plan["drivers"]
                  if item["name"] == "con.mod"][0]
         address = entry["hot_base"] + \
             self.report("con")["symbols"]["_ipc_con_slow_buffer"]
-        self.assertFalse(0x8000 <= address < 0xC000,
-                         "the slow buffer is at %04Xh" % address)
-        self.assertTrue(0x6000 <= address < 0xE000,
+        hot = next(segment for segment in self.report("con")["segments"] if segment["role"] == "hot")
+        self.assertTrue(entry["hot_base"] <= address < entry["hot_base"] + hot["image_size"] + hot["bss_size"],
                         "the slow buffer is at %04Xh" % address)
         print("ipc: con slow buffer at %04Xh (hot tier)" % address)
 
@@ -511,33 +397,7 @@ class TestIpcPlacement(IpcSim):
         for name in ("kos_syscall_entry", "kos_gate_stack",
                      "kos_gate_stack_top"):
             self.assertGreaterEqual(self.syms[name], 0xE000, name)
-        # The cold half starts at the split and the fixed core ends there.
-        geometry = self.geometry()
-        self.assertEqual(geometry["REV13_WINDOW_BASE"], 0x6000)
-        self.assertLessEqual(geometry["FIXED_CODE_END"], 0x6000)
         self.assertEqual(self.syms["s__WINDOW"], 0x6000)
-        self.assertEqual(geometry["KERNEL_CODE_END"],
-                         self.syms["__kernel_code_end"])
-        self.assertLessEqual(geometry["DATA_BASE"], 0x6000)
-        print("ipc: substrate %04Xh-%04Xh, fixed code end %04Xh, cold "
-              "end %04Xh, driver stack %04Xh-%04Xh"
-              % (self.syms["ipc_asm_begin"],
-                 self.syms["ipc_asm_end"], geometry["FIXED_CODE_END"],
-                 self.syms["__kernel_code_end"],
-                 self.syms["kos_driver_stack"],
-                 self.syms["kos_driver_stack_top"]))
-
-    def geometry(self):
-        """The build's generated memory geometry (KOS_* constants)."""
-        values = {}
-        with open(os.path.join(ROOT, IMAGE_SUBDIR, "geometry",
-                               "memory.inc")) as handle:
-            for line in handle:
-                match = re.match(r"^KOS_([A-Z0-9_]+)\s*=\s*0x([0-9A-Fa-f]+)",
-                                 line)
-                if match:
-                    values[match.group(1)] = int(match.group(2), 16)
-        return values
 
 
 if __name__ == "__main__":

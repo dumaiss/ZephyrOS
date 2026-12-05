@@ -2,6 +2,7 @@
  * production shell by tests/test_rt.py).
  *
  *   rt.exe main      the ABI end to end, exiting with the interrupt open
+ *   rt.exe reboot    reset through the IOC with the interrupt open
  *   rt.exe child     run by `main` while it holds the interrupt
  *   rt.exe idle      twenty idle() waits under the RT clock
  *   rt.exe read F    read file F at RT rates 0/1k/8k/16k (board diagnosis)
@@ -77,7 +78,6 @@ static int run_main(void)
 	count = (uint16_t)(ticks() - count);
 	printf("rt: ticked %u\r\n", (unsigned int)count);
 	printf("rt: system %d\r\n", open("/system/shell.exe", KFS_O_READ));
-	printf("rt: reboot %d\r\n", reboot());
 	printf("rt: child %d\r\n", run("/fs/rt.exe", "child"));
 	/* Still running after the child's refusal. */
 	count = ticks();
@@ -86,6 +86,13 @@ static int run_main(void)
 	printf("rt: PASS\r\n");
 	/* Exit with the interrupt open: the exit must release it. */
 	return 0;
+}
+
+static int run_reboot(void)
+{
+	install();
+	printf("rt: reboot open %d\r\n", rt_open(RT_HANDLER, 16000u));
+	return reboot();
 }
 
 static int run_child(void)
@@ -114,11 +121,9 @@ static uint8_t pattern(unsigned int object, unsigned int at)
 	return (uint8_t)(at ^ (at >> 8) ^ (object * 0x35u));
 }
 
-/* Six one-slot objects take the data slots of the bank they open in
- * preference order (3, 6, then 0, 1, 2), so one lies at slot 0, across
- * the NMI entry.  Every byte is written and read back while the RT clock
- * runs, and the program exits with the objects' contents in place for
- * the replay. */
+/* Six native page-sized objects are written and read back while the
+ * RT clock runs. Their complete contents remain in place for the replay,
+ * distinct from every process page-zero NMI entry. */
 static int run_xmem(void)
 {
 	static uint8_t buf[256];
@@ -236,6 +241,9 @@ static int run_idle(void)
 
 int main(int argc, char **argv)
 {
+	if (argc >= 1 && same(argv[0], "reboot") != 0u) {
+		return run_reboot();
+	}
 	if (argc >= 1 && same(argv[0], "child") != 0u) {
 		return run_child();
 	}

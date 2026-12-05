@@ -1,11 +1,9 @@
-/* The simulator's Z80 core in C.
- *
- * A transliteration of tests/z80sim.py's Z80.step with the same
- * semantics: the same opcode chain and order, the same flag results
- * (including the model's approximations), block instructions as one
- * step costed up front, the same T-state tables (handed in by Python),
- * IM2 interrupts, HALT and the EI delay, the MEM_DECODER revisions 12
- * and 13, the latch port and the CTC.  Every other port, and the V9958
+/* The simulator's Z80 core in C: the opcode chain, the flag results
+ * (z80core.c lists where they differ from silicon), block instructions
+ * as one step costed up front, the T-state tables (handed in by Python),
+ * IM2 interrupts, HALT and the EI delay, the Zephyr-80 Mk2 mapper
+ * (LS612 DAT, a 1 MiB physical array, the mapper's I/O decode) and the
+ * CTC.  Every other port, and the V9958
  * frame clock, call back into Python.  tests/simcore/core.py is the
  * ctypes side; struct layouts here and there must match.
  */
@@ -20,8 +18,7 @@ enum {
 	CORE_OK = 0,
 	CORE_PYERR = 1,     /* a Python callback raised; Python re-raises */
 	CORE_EXIT = 2,      /* SystemExit(msg) */
-	CORE_KEYERR = 3,    /* KeyError(arg): a missing ROM page */
-	CORE_INDEXERR = 4   /* IndexError: an access past a bank's end */
+	CORE_INDEXERR = 3   /* IndexError: access beyond physical memory */
 };
 
 typedef int (*core_io_in_fn)(int port);             /* 0..255, <0 error */
@@ -49,19 +46,64 @@ struct core_ctc {
 	int64_t expiries[4];
 };
 
+/* The optional profiler (Mk2 board only; NULL: off).  While `enabled`,
+ * every step is charged to a context: `nmi_ctx` from an NMI's acceptance
+ * to its RETN, `irq_ctx` from a maskable interrupt's acceptance to its
+ * RETI, otherwise the host's `ctx`.  An acceptance's own T-states go to
+ * `accept_t` (0 NMI, 1 IRQ), a halted step's to `idle_t`, every other
+ * step's to `t` at the instruction's physical address (the mapping before
+ * it) and to `cls_t` by the host's class byte of that address.  Masked
+ * time is IFF1 clear: a section starts at the step that clears it (owner:
+ * that instruction's physical address, the handler's entry for an IRQ
+ * acceptance, MASK_OWNER_NMI for an NMI's) and ends at the step that sets
+ * it.  tests/simcore/core.py's ProfState mirrors the layout. */
+#define PROF_PHYS (1 << 20)
+#define PROF_CTX_MAX 16
+#define PROF_CLASSES 8
+#define MASK_OWNER_NMI PROF_PHYS
+
+struct core_prof {
+	int32_t enabled;
+	int32_t ctx;
+	int32_t nctx;               /* contexts in `t` (<= PROF_CTX_MAX) */
+	int32_t nmi_ctx;
+	int32_t irq_ctx;
+	int32_t nmi_depth;
+	int32_t irq_depth;
+	int32_t masked;             /* a section is open */
+	int64_t mask_start;
+	int32_t mask_owner;
+	int32_t mask_worst_owner;
+	int64_t mask_worst;
+	int64_t mask_worst_start;
+	int64_t mask_total;
+	int64_t mask_sections;
+	int64_t nmi_takes;
+	int64_t irq_takes;
+	int64_t accept_t[2];
+	int64_t idle_t[PROF_CTX_MAX];
+	int64_t cls_t[PROF_CTX_MAX][PROF_CLASSES];
+	uint64_t *t;                /* [nctx * PROF_PHYS] */
+	uint32_t *n;                /* [PROF_PHYS] executions */
+	uint8_t *cls;               /* [PROF_PHYS] host class, < PROF_CLASSES */
+	uint64_t *mask_t;           /* [PROF_PHYS + 1] masked T per owner */
+	uint32_t *mask_n;           /* [PROF_PHYS + 1] sections per owner */
+	uint32_t *mask_max;         /* [PROF_PHYS + 1] longest per owner */
+	/* RT ticks that fell due inside one step beyond its first: the NMI
+	 * line is a latch, so they are lost (the core slices only the block
+	 * moves and the I/O block forms); the last such step's address */
+	int64_t merged_ticks;
+	int32_t merged_pa;
+	int32_t pad;
+};
+
 struct core {
 	/* registers */
 	int32_t a, f, b, c, d, e, h, l;
 	int32_t alt_a, alt_f, alt_b, alt_c, alt_d, alt_e, alt_h, alt_l;
 	int32_t pc, sp, ix, iy, i, im;
 	int32_t iff1, iff2, halted, int_pending, int_vector, ei_delay;
-	int32_t latch, revision;
 	int64_t cycles, tstates;
-	/* memory: SRAM banks 0-7 and ROM pages 0-7 (NULL: absent) */
-	uint8_t *bank[8];
-	int64_t bank_len[8];
-	uint8_t *rom[8];
-	int64_t rom_len[8];
 	/* T-state tables */
 	int32_t one_t[256];
 	int32_t ed_t[256];
@@ -96,25 +138,35 @@ struct core {
 	int64_t rt_acc;
 	int64_t rt_ticks;
 	int64_t nmi_count;
+	/* 16 DAT entries and one 1 MiB physical array:
+	 * 00000h-7FFFFh ROM, 80000h-FFFFFh SRAM. */
+	int32_t dat_bank;
+	int32_t map_enable;
+	int32_t dat_strict;  /* nonzero: an entry write's data must be A8-A14 */
+	int32_t dat[16];
+	uint8_t *phys;
+	int64_t phys_len;
+	struct core_prof *prof;     /* NULL: no profile */
 };
 
 int core_step(struct core *c);
 /* Z80._accept_interrupt: take the pending interrupt now. */
 int core_accept(struct core *c);
 void core_clock(struct core *c, int64_t tstates);
-int core_bank_of(struct core *c, int addr, int *bank);
 int core_rd(struct core *c, int addr);
+void core_wr(struct core *c, int addr, int v);
+/* Mk2: the 20-bit physical address backing logical address `la`. */
+int core_translate(struct core *c, int la);
 
-/* Run up to `limit` iterations of: [stop check] [delay skip] step.
+/* Run up to `limit` iterations of: [stop check] step.
  * `stops` is a 65536-bit map (NULL: none), skipped on the first
- * iteration when `check_first` is zero.  `delay_addr` < 0 disables the
- * serial-connect skip.  After a step, the run also stops when the step
+ * iteration when `check_first` is zero. After a step, the run stops when it
  * wrote c->stop_out_port, or when `halt` is set and the CPU is halted.
  * Returns 0 (limit), 1 (a PC stop, before the iteration), 2 (an OUT
  * stop) or 3 (a halt stop), both after it, or -1 (an error, c->err
  * set); *done is the iterations completed. */
 int core_run(struct core *c, int64_t limit, const uint8_t *stops,
-	     int check_first, int delay_addr, int delay_latch, int halt,
+	     int check_first, int halt,
 	     int64_t *done);
 
 #endif

@@ -1,27 +1,14 @@
-/* KonaOS native syscall interface (public native ABI).
- *
- * The only stable interface is the documented register ABI in docs/abi.md:
- *
- *     RST 30h
- *     entry:  A  = syscall number
- *             HL = pointer to syscall-specific argument block
- *     return: carry clear = success, carry set = error
- *             HL = primary result
- *             A  = error code when carry is set
- *     preserved: BC, DE, IX, IY; SP and the selected bank are restored
- *     unspecified: other flags and the alternate registers
- *
- * The recovery/diagnostic syscalls declare their blocks in the ABI's
- * kos/diag.h.  Argument blocks must lie in the caller window
- * 0100h-1FFFh; data buffers may occupy 0100h-DFFFh and are transferred
- * through checked copy gates.  C names,
- * argument layouts, and SDCC calling conventions are private and must not
- * be exposed to syscall callers (user programs use the SDK, docs/sdk.md).
- *
- * This header owns the syscall numbers, the address windows and the
- * process argument blocks.  The process startup block and getinfo record
- * are in the ABI's kos/process.h; the diagnostic blocks are in the ABI's
- * kos/diag.h.
+/**
+ * Native syscall register ABI. RST30 entry A=selector,HL=low argument pointer;
+ * carry-set A=errno,carry-clear HL=primary result (CALL may return signed
+ * negative provider status with carry clear). Gate restores BC,DE,IX,IY,caller
+ * SP,map and saved interrupt state; AF/HL are results, other flags/alternate
+ * registers are unspecified. Mk2 uses system/working DAT contexts with process
+ * page-zero identity, not latch modes. Argument blocks wholly0100h..1FFFh;
+ * ordinary buffers0100h..DFFFh under specific syscall rules. The SDK owns
+ * private SDCC calling conventions and shared low-data staging. Packed process
+ * blocks and selector values below are authority; unknown selectors return
+ * ENOSYS.
  */
 
 #ifndef KOS_SYSCALL_H
@@ -31,53 +18,68 @@
 #include "kos/errno.h"
 #include "kos/process.h"
 
-/* Native syscall numbers.  01h-03h and 0Fh-1Fh are unassigned and return
- * KOS_ENOSYS.  Console I/O is the CONSOLE protocol on the standard
- * handles, and files are typed handles behind `bind`/`call`/`unbind`
- * (the ABI's kos/object.h); the SDK builds `open`/`close` on them. */
+/**
+ * RST30 selector for exit; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_EXIT          0x00u
+/**
+ * RST30 selector for getinfo; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_GETINFO       0x04u
+/**
+ * RST30 selector for exec; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_EXEC          0x05u
+/**
+ * RST30 selector for reboot; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_REBOOT        0x0Cu
+/**
+ * RST30 selector for notify; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_NOTIFY        0x0Du
+/**
+ * RST30 selector for event return; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_EVENT_RETURN  0x0Eu
 
-/* Address windows enforced before any caller byte is touched. */
+/**
+ * Inclusive low-window start0100h for argument blocks; native syscall input/output
+ * blocks and carry/primary-result rules are documented in this header. Current native selector; no storage or ownership.
+ */
 #define KOS_SYSCALL_WINDOW_BASE 0x0100u /* argument blocks begin here */
-#define KOS_SYSCALL_WINDOW_END  0x2000u /* exclusive; blocks are read in mode 11 */
+/**
+ * Exclusive low argument-window end2000h; complete blocks must fit. Native
+ * syscall input/output blocks and carry/primary-result rules are documented in
+ * this header. This is the current native selector; it allocates no storage.
+ */
+#define KOS_SYSCALL_WINDOW_END  0x2000u /* exclusive low argument-window end */
 #define KOS_USER_BUFFER_BASE    0x0100u /* read/write buffer window   */
 #define KOS_USER_BUFFER_END     0xE000u /* exclusive; common begins   */
 
-/* SYS_EXIT  {status:u16} - does not return; the child's resources are
- * released and the suspended parent resumes with this status.  A block
- * outside the caller window is treated as KOS_EFAULT. */
+/**
+ * Two-byte low-window exit status. Termination releases child resources and
+ * resumes parent; malformed exit block synthesizes EFAULT. Block does not
+ * survive process lifetime. Native SDCC layout is packed without inserted
+ * field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_exit_args {
 	uint16_t status;
 };
 
-/* SYS_EXEC 05h {path:u16, length:u16, args:u16, args_length:u16} - run a
- * child synchronously (docs/abi.md section 5.3).  `path`
- * addresses 1..127 non-NUL caller-window bytes resolved against the
- * caller's CWD; the rules are those of the namespace family.  `args`
- * addresses `args_length` raw bytes in the caller buffer window
- * `0100h-DFFFh`; the kernel copies them verbatim into the child's startup
- * block and never splits or quotes them.  `args_length` 0 means no
- * arguments and `args` is ignored; a length above `KOS_STARTUP_TAIL_MAX`
- * (125) or a buffer outside the window is KOS_EINVAL in the preflight,
- * before anything is allocated.  On success the child ran to exit and HL
- * holds its u16 exit status (carry clear), including a synthesized
- * KOS_EFAULT from a raw entry return.  On failure carry is set with a
- * KOS_E* code in A and nothing was allocated:
- *
- *   missing file            KOS_ENOENT
- *   directory               KOS_EISDIR
- *   malformed/oversize EXE  KOS_EINVAL
- *   bad argument block      KOS_EINVAL
- *   no free slot or bank    KOS_ENOSPC
- *   nesting/frame limit     KOS_EBUSY
- *   provider read error     passed through unchanged
- *
- * Descriptors are not inherited. */
+/**
+ * Eight-byte low-window borrowed path/length and raw tail/length. Tail0
+ * ignores pointer, otherwise<=125; path1..127. Kernel validates native
+ * geometry, prepares child and resumes parent synchronously after exit; no
+ * child handle ownership in this record. Native SDCC layout is packed without
+ * inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kos_exec_args {
 	uint16_t path;
 	uint16_t length;
@@ -85,38 +87,20 @@ struct kos_exec_args {
 	uint16_t args_length; /* 0..KOS_STARTUP_TAIL_MAX                     */
 };
 
-/* SYS_REBOOT 0Ch - warm reboot; it does not return and takes no argument
- * block.  The kernel masks interrupts, quiesces the interrupt sources, and
- * writes the reset latch (`00h`: mode 00, ROM page 0, bank 0) before
- * jumping to the ROM reset vector, so the reset copier re-copies the OS
- * exactly as at power-on and trusts nothing in RAM.  No peripheral sees a
- * hardware reset: every boot init programs its device from any state.
- * The block argument is ignored. */
+/** SYS_REBOOT attempts IOC controller reset. Missing IOC is ENODEV,
+ * RT ownership EBUSY, a returning reset attempt EIO regardless of provider
+ * status. Successful external reset does not return. No argument block and
+ * no local ROM jump or universal peripheral quiesce. */
 
-/* SYS_NOTIFY 0Dh {handle:u8, reserved:u8, handler:u16, trampoline:u16} -
- * subscribe the calling process to the events of the device handle, or
- * unsubscribe when `handler` is 0.  `handle` names a bound handle whose
- * endpoint declared MOD_EP_EVENTS (`"events": true` in the driver's
- * manifest); any other handle is KOS_ENOTSUP.  The handler and the
- * trampoline are 16-bit addresses in the caller's own image (0100h up to
- * common memory), because both run as ordinary application code; the SDK's
- * `notify` passes its own libkos trampoline.  The nucleus assigns one
- * subscription per (process, handle) pair, tells the driver
- * KOS_OP_SUBSCRIBE with that id, and charges no table slot for a repeat
- * NOTIFY on a subscribed handle, which only replaces the handler.  On
- * success HL = 0 and the events arrive as described in docs/sdk.md;
- * failures are
- *
- *   bad block, reserved set, handler/trampoline outside the image  KOS_EINVAL
- *   not a bound handle of the calling process                       KOS_EINVAL
- *   the endpoint has no event support                               KOS_ENOTSUP
- *   no free subscription slot                                       KOS_ENOSPC
- *   the driver refused (its one source is taken)                    -its status
- *
- * and an unsubscribe of a handle that is not subscribed is KOS_ENOENT.
- * The subscription dies with the last handle bound to the object (unbind
- * or process exit); the driver hears KOS_OP_RELEASE for the handle as any
- * other release, which is what stops a running event source. */
+/**
+ * Six-byte low-window subscription request: narrowed
+ * handle,reserved0,handler,trampoline addresses. Handler0 removes
+ * subscription. Permanent callable code and program stack must obey
+ * nonnested-event restrictions; block is borrowed only during syscall. Native
+ * SDCC layout is packed without inserted field padding; multibyte fields are
+ * little-endian. Size/offset assertions pin the layout where present. This
+ * record owns no allocation.
+ */
 struct kos_notify_args {
 	uint8_t handle;
 	uint8_t reserved; /* 0 */

@@ -76,23 +76,11 @@ PASS = "far-data: PASS"
 FAIL = "far-data: FAIL"
 # The status the monitor reports for the child: the zero-status proof.
 EXEC_STATUS = "exec: exit status 0x0000"
-CHECKS = "far-data: 42 checks, 0 failures"
+CHECKS = "far-data: 34 checks, 0 failures"
 
 # Every outcome line the program must report, in order.
-OUTCOMES = (
-    "farmap-window", "farmap-prev", "table-read", "bss-zeroed",
-    "bss-write-read", "seginfo-flags", "seginfo-size", "farunmap-latch",
-    "xalloc-mappable", "xmap-window", "card-write", "read-into-window",
-    "read-window-bytes", "read-system", "read-system-bytes", "blob-handle",
-    "blob-read", "blob-bytes", "segment-untouched", "xload-plain",
-    "xload-plain-read", "xload-plain-bytes", "xload-plain-free",
-    "xload-mappable", "xload-mappable-bytes", "xload-mappable-free",
-    "xload-mappable-full", "xload-mappable-full-bytes",
-    "xload-mappable-full-free", "big-write", "xload-over-mappable", "xload-over-plain",
-    "xload-no-leak", "xload-no-leak-free", "exec-banks-refused",
-    "exec-no-leak", "exec-no-leak-free", "far-segmap", "farmap-again",
-    "farunmap-again", "banked-copy", "banked-latch",
-)
+OUTCOMES = ('seginfo-kind', 'seginfo-size', 'segment-view', 'table-read', 'bss-zeroed', 'bss-write-read', 'segment-close', 'xalloc-object', 'object-view', 'card-write', 'read-into-view', 'read-view-bytes', 'read-system', 'read-system-bytes', 'blob-handle', 'blob-read', 'blob-bytes', 'segment-untouched', 'banked-copy', 'banked-view-intact', 'views-release', 'object-free', 'xload-plain', 'xload-plain-read', 'xload-plain-bytes', 'xload-plain-free', 'xload-foreign-flags', 'xload-full', 'xload-full-bytes', 'xload-full-free', 'big-write', 'xload-over-plain', 'xload-no-leak', 'xload-no-leak-free')
+
 
 FAR_LEVELS = """const unsigned char tab[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 unsigned char zeroes[16];
@@ -155,7 +143,7 @@ class FarDataBuild(unittest.TestCase):
         with open(self.extra, "w", encoding="utf-8") as handle:
             handle.write("\n".join(self.extra_entries) + "\n")
         return ["make", "-C", ROOT, "BUILD=" + self.build_dir,
-                "-f", "Makefile", "-f", self.extra, name]
+                "BOARD=mk2", "KOS_JOBS=1", "-f", "Makefile", "-f", self.extra, name]
 
     def run_make(self, command):
         result = subprocess.run(command, cwd=ROOT, capture_output=True,
@@ -182,7 +170,8 @@ class FarDataBuild(unittest.TestCase):
     def rows(self, name):
         """The packed container's segment rows and primary geometry."""
         _manifest, _map, exe = self.artifacts(name)
-        data = open(exe, "rb").read()
+        with open(exe, "rb") as handle:
+            data = handle.read()
         fields = exepack.parse_header(data)
         rows = []
         for index in range(fields["segment_count"]):
@@ -196,7 +185,7 @@ class TestTheGeneratedLayout(FarDataBuild):
 
     def test_far_then_data_then_blobs(self):
         """The rule generates the rows the loader and the SDK's ordinals
-        expect: FAR1 first, then DATA1/DATA2 (mappable), then the two
+        expect: executable overlay first, then two data segments, then the two
         payload files in the order given."""
         self.source("main.c", MAIN)
         self.source("levels1.c", FAR_LEVELS)
@@ -206,45 +195,40 @@ class TestTheGeneratedLayout(FarDataBuild):
         self.source("two.bin", "two\n")
         self.source("far.c", FAR_STUB)
         command = self.declare(
-            "layout", self.tmp, ["main.c"],
-            ["STACK=256", "FAR1=far.c", "DATA1=levels1.c",
-             "DATA2=levels2.c", "BLOBS=one.bin:two.bin"])
+            "layout", self.tmp, ["main.c far.c levels1.c levels2.c"],
+            ["STACK=256", "ZONES=exec=4+1/code:one=2+1:two=3+1",
+             "OVERLAYS=far@exec", "DATASEGS=one@one:two@two",
+             "PLACE=far.c=far:levels1.c=one:levels2.c=two", "BLOBS=one.bin:two.bin"])
         self.build_ok(command)
         fields, rows = self.rows("layout")
         self.assertEqual(fields["segment_count"], 5)
         self.assertEqual([(row["id"], row["kind"], row["flags"])
                           for row in rows],
-                         [(1, exepack.KIND_FAR_CODE, 0),
-                          (2, exepack.KIND_DATA, exepack.SEG_FLAG_MAPPABLE),
-                          (3, exepack.KIND_DATA, exepack.SEG_FLAG_MAPPABLE),
+                         [(1, exepack.KIND_CODE, 0),
+                          (2, exepack.KIND_DATA, 0),
+                          (3, exepack.KIND_DATA, 0),
                           (4, exepack.KIND_DATA, 0),
                           (5, exepack.KIND_DATA, 0)])
         self.assertEqual([row["image_size"] for row in rows[3:]],
                          [4, 4])
 
-    def test_the_flag_is_only_for_data_rows_and_the_aperture(self):
+    def test_native_rows_reject_legacy_mapping_flags(self):
         for row in (
-                {"id": 1, "kind": "FAR_CODE", "area": "_FAR1",
-                 "bss_size": 0, "flags": 1},
-                {"id": 1, "kind": "DATA", "input": "one.bin",
-                 "bss_size": 0, "flags": 2}):
+                {"id": 1, "kind": "CODE", "area": "_OV", "bss_area": "_OVB", "zone": 1, "flags": 1},
+                {"id": 1, "kind": "DATA", "input": "one.bin", "bss_size": 0, "flags": 2}):
             with self.assertRaises(exepack.ExeError) as caught:
-                exepack._validate_segment_manifest([row])
-            self.assertEqual(caught.exception.code,
-                             "EXE_EXEC_ERR_SEGMENT")
-        exepack._validate_segment_manifest(
-            [{"id": 1, "kind": "DATA", "area": "_DATA1",
-              "bss_area": "_DATA1B", "flags": 1}])
+                exepack._validate_mk2_segment_manifest([row])
+            self.assertEqual(caught.exception.code, "EXE_EXEC_ERR_ARG")
+            self.assertIn("flags", str(caught.exception))
+        exepack._validate_mk2_segment_manifest(
+            [{"id": 1, "kind": "DATA", "area": "_LV", "bss_area": "_LVB", "zone": 1}])
 
-    def test_a_mappable_source_over_the_aperture_is_refused(self):
-        """`DATAn=` sources are limited to the 16 KiB the window holds:
-        the row's image plus BSS must fit, exactly as for a far-code
-        segment."""
+    def test_bound_data_over_its_zone_is_refused(self):
         self.source("main.c", MAIN)
         self.source("bigtable.c", BIG_TABLE)
-        command = self.declare("toobig", self.tmp, ["main.c"],
-                               ["STACK=256", "DATA1=bigtable.c"])
-        self.build_fails(command, "over the 16384-byte aperture")
+        command = self.declare("toobig", self.tmp, ["main.c bigtable.c"],
+                               ["STACK=256", "ZONES=lv=2+1", "DATASEGS=levels@lv", "PLACE=bigtable.c=levels"])
+        self.build_fails(command, "8192")
 
     def test_an_initialized_writable_object_is_named(self):
         """Far data is either `const` or zeroed: an initialized writable
@@ -252,59 +236,57 @@ class TestTheGeneratedLayout(FarDataBuild):
         which symbol did it."""
         self.source("main.c", MAIN)
         self.source("init.c", INIT_VALUE)
-        command = self.declare("init", self.tmp, ["main.c"],
-                               ["STACK=256", "DATA1=init.c"])
+        command = self.declare("init", self.tmp, ["main.c init.c"],
+                               ["STACK=256", "CODEBASE=0x0160"])
         output = self.build_fails(command, "initialized writable data")
         self.assertIn("_init_value", output)
 
+    def test_bound_initialized_writable_data_is_refused(self):
+        self.source("main.c", MAIN)
+        self.source("init.c", INIT_VALUE)
+        command = self.declare("boundinit", self.tmp, ["main.c init.c"],
+                               ["STACK=256", "ZONES=lv=2+1", "DATASEGS=levels@lv", "PLACE=init.c=levels"])
+        self.build_fails(command, "area _INITIALIZED (1 bytes) cannot be placed")
+
     def test_a_blob_over_the_object_limit_is_refused(self):
         self.source("main.c", MAIN)
-        with open(os.path.join(self.tmp, "big.bin"), "w") as handle:
-            handle.write("x" * 33792)
+        with open(os.path.join(self.tmp, "limit.bin"), "wb") as handle:
+            handle.write(b"x" * 65535)
+        command = self.declare("limitblob", self.tmp, ["main.c"],
+                               ["STACK=256", "BLOBS=limit.bin"])
+        self.build_ok(command)
+        _, rows = self.rows("limitblob")
+        self.assertEqual(rows[0]["image_size"], 65535)
+        with open(os.path.join(self.tmp, "big.bin"), "wb") as handle:
+            handle.write(b"x" * 65536)
         command = self.declare("bigblob", self.tmp, ["main.c"],
                                ["STACK=256", "BLOBS=big.bin"])
-        self.build_fails(command, "over the 32768 limit")
+        self.build_fails(command, "blob holds 1-65535 bytes")
 
 
 class TestTheSpikeLayout(FarDataBuild):
 
-    def test_every_pair_and_the_far_area_sit_at_8000h(self):
-        """The spike's findings, on the link the rule makes: the primary
-        chain stays below the aperture, every `_DATA<n>`/`_FAR<n>` area is
-        based at 8000h, and each `_DATA<n>B` follows its image; the packed
-        header carries the primary BSS the map reports."""
+    def test_each_segment_links_at_its_declared_zone(self):
         self.source("main.c", MAIN)
         self.source("levels1.c", FAR_LEVELS)
-        self.source("levels2.c", FAR_LEVELS.replace("tab", "tab2")
-                    .replace("zeroes", "zeroes2"))
+        self.source("levels2.c", FAR_LEVELS.replace("tab", "tab2").replace("zeroes", "zeroes2"))
         self.source("far.c", FAR_STUB)
-        command = self.declare("spike", self.tmp, ["main.c"],
-                               ["STACK=256", "FAR1=far.c",
-                                "DATA1=levels1.c", "DATA2=levels2.c"])
+        command = self.declare("spike", self.tmp, ["main.c far.c levels1.c levels2.c"],
+                               ["STACK=256", "ZONES=exec=4+1/code:one=2+1:two=3+1", "OVERLAYS=far@exec", "DATASEGS=one@one:two@two", "PLACE=far.c=far:levels1.c=one:levels2.c=two"])
         self.build_ok(command)
         manifest_path, map_path, _exe = self.artifacts("spike")
         symbols = ihx.parse_map_symbols(_read(map_path))
         manifest = json.loads(_read(manifest_path))
-
-        self.assertEqual(symbols["s__FAR1"], 0x8000)
-        self.assertEqual(symbols["s__DATA1"], 0x8000)
-        self.assertEqual(symbols["s__DATA1B"],
-                         0x8000 + symbols["l__DATA1"])
-        self.assertEqual(symbols["s__DATA2"], 0x8000)
-        self.assertEqual(symbols["s__DATA2B"],
-                         0x8000 + symbols["l__DATA2"])
-        # The primary chain: the program's own image and BSS, below the
-        # aperture the packer requires for a far-data program.
-        self.assertEqual(symbols["s__DATA"],
-                         exepack.LOAD_BASE + manifest["image_size"])
-        self.assertEqual(symbols["l__DATA"], manifest["bss_size"])
-        self.assertLess(symbols["s__DATA"] + symbols["l__DATA"], 0x8000)
-
         fields, rows = self.rows("spike")
+        self.assertEqual([row["link_base"] for row in rows], [0x8000, 0x4000, 0x6000])
+        for declaration, row in zip(manifest["segments"], rows):
+            image, bss = declaration["area"], declaration["bss_area"]
+            self.assertEqual(symbols["s_" + image], row["link_base"])
+            self.assertEqual(symbols["s_" + bss], row["link_base"] + symbols["l_" + image])
+            self.assertEqual(row["bss_size"], symbols["l_" + bss])
         self.assertEqual(fields["bss_size"], manifest["bss_size"])
         self.assertEqual(fields["image_size"], manifest["image_size"])
-        self.assertEqual([row["bss_size"] for row in rows],
-                         [0, symbols["l__DATA1B"], symbols["l__DATA2B"]])
+        self.assertEqual(symbols["l__DATA"], manifest["bss_size"])
 
 
 class FarDataSim(Replay, unittest.TestCase):
@@ -316,7 +298,7 @@ class FarDataSim(Replay, unittest.TestCase):
     def setUp(self):
         image = os.path.join(ROOT, IMAGE_SUBDIR, IMAGE_NAME)
         if not os.path.isfile(image):
-            self.skipTest("%s is missing; run make fs-selftest" % image)
+            self.fail("%s is missing; run make fs-selftest" % image)
         self.load_image()
 
     def make_cpu(self, **peer_kwargs):

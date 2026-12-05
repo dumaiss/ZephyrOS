@@ -1,15 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: IPC gate stub.
-;
-; Sibling of console.asm, fsgate.asm and diaggate.asm.  The IPC wrappers
-; build their packed argument block (and the caller's frame) in the
-; program's low window and call this stub with a {number, block, error}
-; request; the stub converts the private SDCC convention to the native
-; register ABI, runs RST 30h, records whether the nucleus returned a
-; carry-set error (so the caller can tell a structural refusal from an
-; IPC status carried in HL) and maps that error to -errno through
-; runtime.asm.
-; -----------------------------------------------------------------------------
+; ipcgate.asm: native SDK entry contracts and ordered implementation below.
 
 	.module kos_ipcgate
 
@@ -18,10 +7,32 @@
 
 	.area _CODE
 
-; int kos_ipc_raw_call(struct kos_ipc_call_req *req);  HL = req.
-; Request layout (packed): +0 number, +1..+2 block pointer, +3 error flag.
-; Returns the primary result in DE (the gate publishes it in HL) or, with
-; the carried error recorded in the request, -errno.
+; ----------------------------------------------------------------------
+; Routine: _kos_ipc_raw_call
+; Purpose:
+;   Distinguish carried structural refusal from signed carry-clear primary
+;   status.
+; Entry:
+;   HL=four-byte raw request; packed block in0100h..1FFFh.
+; Exit:
+;   DE=signed primary status,error0 on carry-clear, or-errno/error1 on
+;   carried rejection.
+; Clobbers:
+;   AF, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI; RST30 restores caller saved map/IFF. Shared low-data
+;   scratch/requests require serialized wrapper use.
+; Invariants:
+;   Push address of error flag across RST30, then pop on BOTH paths. IX/IY
+;   and BC not locally changed; gate preserves them. No DAT/IFF modification
+;   outside gate.
+; ----------------------------------------------------------------------
 _kos_ipc_raw_call::
 	ld	a,(hl)			; syscall number
 	inc	hl

@@ -1,98 +1,75 @@
-# KonaOS Native Syscall ABI
+# Native register ABI
 
-The interface between native programs and the nucleus. C names, layouts
-inside the kernel and SDCC calling conventions are not part of it. Every
-argument block below is declared in `abi/kos/` and pinned there with
-static assertions; programs normally use the SDK wrappers (`docs/sdk.md`)
-instead of calling the gate directly.
+## The assembly interface
 
-## 1. Entry and return
+This is the assembly-facing register/crossing reference for native programs. [Public ABI headers](../abi/kos/syscall.h) own selectors and packed records; SDK headers own C signatures. The C compiler's private calling convention is not the syscall ABI.
 
-```text
-entry   RST 30h        (page-zero vector at 0030h: JP kos_syscall_entry)
-        A  = syscall number
-        HL = argument block
+The ABI is the point at which an independently built program asks the operating system to perform an operation. Its definition must remain meaningful even when the caller and nucleus were compiled with different internal layouts. It describes the selector, registers, byte layout of arguments, result convention and state that survives the crossing. In contrast, an ordinary SDCC function call depends on the compiler's convention for passing parameters, saving registers and returning values.
 
-return  carry clear: success, HL = result
-        carry set:   failure, A = KOS_E* error code
-```
+An SDK function is the bridge between those two contracts. It can accept ordinary C arguments, construct a packed native request, invoke the register ABI and translate the result back to the C interface. An assembly program can construct the same request without using the C wrapper. Neither program needs to know the nucleus's link address, internal C signature or current cold-set placement.
 
-| register | contract |
+The Z80's RST instruction is useful for such a boundary because its entry address is fixed. KonaOS installs a low-page trampoline in each executable context rather than requiring the nucleus to occupy the application's ordinary address space. The native ABI is thus independent of the physical pages that contain either computation.
+
+## System entry from a working map
+
+RST 30h transfers from a working process map through common code to the system context. The gate lends the process's page zero at system entry 0 so low argument blocks stay visible. A nonzero working identity identifies page zero, not a bank-number/latch-mode encoding. [Memory](memory.md) owns DAT details.
+
+### Why syscall records live in low memory
+
+A system call changes the logical-to-physical map. If the dispatcher tried to follow an arbitrary C pointer after switching contexts, that pointer could refer to nucleus or driver memory instead of the application bytes. KonaOS reserves a stable crossing convention: the request record lies in the ordinary caller's low page, and the gate lends that page to the system context. The record's logical address remains useful during dispatch.
+
+A larger buffer named by the record need not occupy this low page. Its meaning is recovered from the map captured on entry. The distinction allows a small stable request record to describe data located in a higher primary page or an active DATA zone. Provider-facing descriptors express the resulting bounded physical access without passing a raw process pointer into the driver domain.
+
+The low vectors and startup block are not ordinary syscall scratch. Use the admitted argument and buffer ranges listed below. These are architectural requirements for the crossing, not merely SDK implementation preferences.
+
+## Gate and dispatcher
+
+The common gate saves/restores crossing state. The fixed dispatcher validates selectors and enters cold implementations through fixed veneers. Namespace/IPC routing produces typed provider results. SDK wrappers marshal into serialized low data and translate carried errors into their documented C return values.
+
+The gate has to preserve an interrupted computation while another execution environment uses the same CPU. Its tasks are more extensive than saving registers in a conventional subroutine: it must retain the return address, preserve the actual mapping, choose a stack that remains accessible, establish the nucleus's mapping and reconstruct the caller's context when the operation ends.
+
+Dispatch takes place in fixed nucleus code, so it can select cold code or a driver domain when needed. A syscall's selector determines the operation; a CALL request then identifies a typed object and protocol operation. Those are two separate dispatch levels. The syscall itself does not need a selector for every operation offered by every device.
+
+## Registers and results
+
+| Boundary | Contract |
 |---|---|
-| `A` | the error code on failure; unspecified on success |
-| `HL` | the result |
-| `BC`, `DE`, `IX`, `IY` | preserved |
-| `SP` | restored |
-| the latch | restored exactly, bank and page included |
-| other flags, alternate registers | unspecified |
+| RST 30h input | A = selector; HL = argument-block logical address where required |
+| Carried error | Carry set, A = native errno |
+| Successful gate result | Carry clear, HL = primary result; CALL primary result is signed and may be negative |
+| Preserved on ordinary returning syscall path | BC, DE, IX, IY, caller SP, exact working map and saved IFF state |
+| Unspecified/result state | AF/HL are result state; other flags and alternate registers have no general syscall guarantee |
 
-**Argument blocks** must lie in the caller window `0100h-1FFFh`, which
-stays visible while the nucleus runs; a block anywhere else is refused with
-carry set and `KOS_EINVAL` before any of it is read. **Data buffers** named
-inside a block may lie anywhere in `0100h-DFFFh` of the caller's bank.
-Unassigned numbers return `KOS_ENOSYS`.
+[Syscall](../abi/kos/syscall.h), [object/namespace](../abi/kos/object.h), [XMEM/view/personality](../abi/kos/xmem.h), [RT](../abi/kos/rt.h), [diagnostic](../abi/kos/diag.h) and [segment](../abi/kos/seg.h) headers own the full selector/argument inventory. Unknown selectors produce `ENOSYS`; reserved XMEM mapping selectors refuse rather than implementing a second map model.
 
-## 2. How the gate crosses
+Nonreturning lifecycle operations and event transfer use their own continuation/frame paths rather than the ordinary return row.
+
+CALL's [32-byte frame](../abi/kos/ipc.h) has a six-byte prefix, 24-byte payload and signed status at frame offset 30. Its 44-byte argument block has the frame at offset 10 and a separate status at offset 42. Completed endpoint calls write frame status; CALL separately writes block status. Early refusal can retain either incoming value. Carry clear is not a promise that a provider returned nonnegative status.
+
+### Interpreting the result of a service request
+
+There are two questions after CALL: did the native crossing and request dispatch succeed, and what did the provider report about its operation? A malformed argument record or invalid handle may prevent the system from reaching the endpoint. A valid, dispatched READ can still return a negative I/O error from the provider. These cases must not be treated as interchangeable.
 
 ```text
-program, mode 10 over bank N
-  RST 30h                        the return address is pushed on the caller's stack
-  JP kos_syscall_entry           page zero
-common memory, still mode 10:
-  save A, snapshot IFF2, DI
-  save the caller SP without a push   (the caller's stack may be in 2000h-DFFFh,
-                                       which disappears in mode 11)
-  check mode 10 and a bank 0-6; anything else is fatal
-  save the whole caller latch
-  switch SP to the common gate stack; push BC, DE, IX, IY
-  write (N & 07h) | 18h              mode 11, page field cleared
-  EI when the caller had interrupts on
-mode 11: kos_syscall_dispatch         the body runs with the caller's state
-return, in common memory:
-  DI                            masked again before the gate's own state
-  stage HL, A and carry; pop BC, DE, IX, IY
-  write the saved latch back         (bank and page restored exactly)
-  restore the caller SP; rebuild A, HL, carry
-  restore the caller's interrupt state
-  RET
+ RST 30h
+    |
+    +-- carry set     native errno in A
+    |                 do not trust provider output as a completed result
+    |
+    +-- carry clear   HL contains the primary result
+                         |
+                         +-- CALL: signed provider result
+                             negative = protocol error
+                             nonnegative = operation-specific result
 ```
 
-The gate is single-entry: one syscall is in flight at a time. Every step
-that touches the crossing's own state - the saved registers, the stack
-switch, the mapping, the result cells - runs masked; the **body** runs
-with the caller's interrupt state, because a masked body would hold the
-CTC's one pending request until its next tick was already lost. Masking
-inside a body is therefore explicit and bounded: the copy primitives, ROM
-access, the IOC frame exchange and bulk receive (architecture 4.5). The
-IRQ executive keeps its own state and stacks, so it never sees a
-half-made crossing, and a delivery taken anywhere in the body - on the
-gate stack, in nucleus code or in a driver call - saves into the IRQ
-transition reservation and restores the exact latch.
+CALL also has status fields in its frame and enclosing argument block. An early refusal may leave incoming bytes unchanged, so a wrapper cannot blindly examine an old payload or status value before interpreting the actual result. For a read, a positive count is progress, not necessarily the full request. For a failed device write, a negative status does not certify that no earlier bytes were emitted.
 
-## 3. Interrupt delivery
+This distinction lets one native gate carry many protocol vocabularies while retaining a consistent structural failure convention. The exact binary records follow.
 
-Interrupts are not a syscall interface, but they can arrive at any
-instruction boundary once a program enables them, so their contract is
-part of the ABI:
+### RST 30h selector inventory
 
-- IM2 with `I = FDh`; vector page `FD00h-FDFFh` plus the guard byte at
-  `FE00h`; vector `FFh` resolves to `irq_ff_unexpected`.
-- Preserved across delivery: `AF BC DE HL IX IY`, the alternate set, `SP`,
-  the exact latch (bank, mode and page) and `PC` (through `RETI`). `I`
-  stays `FDh`.
-- Delivery from mode 10 enters mode 11 over the interrupted bank; from mode
-  11 it keeps that mode. Either way it restores the saved latch exactly on
-  exit, so an interrupted aperture or window is unchanged.
-- Handlers run on the ISR stack with interrupts masked; there is no
-  nesting. The executive executes the final `RETI`.
-- A syscall **body** runs with the caller's interrupt state (section 2),
-  so a handler can arrive inside one: it is reentrant with respect to the
-  gate because it keeps its own state and stacks and restores the exact
-  latch. The registry it dispatches through is mutated under
-  `irq_arch_lock`, so a claim or release from a body cannot be seen
-  half-made.
-
-## 4. Syscalls
+Fields are listed in increasing address order. The widths are in bits. A field of type u16 used as a pointer is a logical address in the caller's map. Set reserved fields to zero.
 
 | number | name | block (in) | result |
 |---|---|---|---|
@@ -100,422 +77,133 @@ part of the ABI:
 | `04h` | `GETINFO` | record at the block | `HL` = 6 |
 | `05h` | `EXEC` | `{path:u16, length:u16, args:u16, args_length:u16}` | `HL` = the child's exit status |
 | `06h` | `BIND` | `{path:u16, length:u16, flags:u16, type:u8 out, reserved:u8}` | `HL` = handle; `type` written |
-| `07h` | `CALL` | `{handle:u8, op:u8, flags:u8, frame_length:u8, buffer:u16, length:u16, direction:u8, reserved:u8, frame:32, status:i16}` | `HL` = the protocol status |
+| `07h` | `CALL` | `{handle:u8, op:u8, flags:u8, frame_length:u8, buffer:u16, length:u16, direction:u8, reserved:u8, frame:32 bytes, status:i16}` | `HL` = the protocol status |
 | `08h` | `UNBIND` | `{handle:u8}` | `HL` = 0 |
 | `09h` | `NS_ENUM` | `{path:u16, length:u16, cookie:u16 in/out, out:u16, out_size:u16, count:u16 out}` | `HL` = entries written |
 | `0Ah` | `CHDIR` | `{path:u16, length:u16}` | `HL` = 0 |
 | `0Bh` | `GETCWD` | `{buffer:u16, length:u16}` | `HL` = length without the NUL |
-| `0Ch` | `REBOOT` | none | does not return; `KOS_EBUSY` while a program holds the real-time interrupt |
+| `0Ch` | `REBOOT` | none | External reset does not return. Missing IOC gives ENODEV, an RT conflict gives EBUSY, and a returning reset attempt gives EIO. |
 | `0Dh` | `NOTIFY` | `{handle:u8, reserved:u8, handler:u16, trampoline:u16}` | `HL` = 0 |
-| `0Eh` | `EVENT_RETURN` | none | does not return |
+| `0Eh` | `EVENT_RETURN` | none | Resumes retained event frame. Invalid call returns `EINVAL` |
+| `0Fh` | `PERSONALITY` | `{list:u16, count:u8, reserved:u8, entry:u16}` | Accepted takeover does not return. Each of the eight list records is `{handle:u16, page:u8, reserved:u8}`. |
 | `10h` | `RT_REGISTER` | `{handler:u16}` | `HL` = 0; the handler must lie in the RT region (`KOS_EINVAL`), `KOS_EBUSY` while another program holds it |
 | `11h` | `RT_RELEASE` | none | `HL` = 0 |
 | `12h` | `RT_INFO` | `{buffer:u16}` | 8-byte record at `buffer`: region base, size, held (0 free, 1 the caller, 2 another program) |
 | `20h` | `XMEM_ALLOC` | `{size:u16, flags:u16}` | `HL` = object handle |
 | `21h` | `XMEM_FREE` | `{handle:u16}` | `HL` = 0 |
-| `22h` | `XMEM_READ` | `{handle:u16, offset:u16, buffer:u16, length:u16}` | `HL` = bytes moved |
+| `22h` | `XMEM_READ` | `{handle:u16, offset:u16, buffer:u16, length:u16, offset_high:u8, reserved:u8}` | HL = bytes moved |
 | `23h` | `XMEM_WRITE` | as `XMEM_READ` | `HL` = bytes moved |
 | `24h` | `XMEM_INFO` | `{handle:u16, buffer:u16}` | 8-byte record at `buffer` |
-| `25h` | `XMEM_MAP` | `{handle:u16, address:u16 out}` | `HL` = map token |
-| `26h` | `SEG_INFO` | `{segment:u8, reserved:u8, buffer:u16}` | 8-byte record at `buffer` |
-| `27h` | `SEG_MAP` | `{segment:u8, reserved:u8}` | `HL` = map token |
-| `28h`-`2Dh` | `DIAG_*` | section 9 | |
+| `25h` | Reserved | — | `ENOSYS` |
+| `26h` | `SEG_INFO` | `{segment:u8, reserved:u8, buffer:u16}` | 12-byte segment record at buffer |
+| `27h` | Reserved | — | `ENOSYS` |
+| `28h–2Dh` | Diagnostics | See diagnostic records below | Selector-specific |
+| `2Eh` | `VIEW_PREPARE` | `{handle:u16, offset:u16, offset_high:u8, zone:u8, length:u16, address:u16 out, span:u16 out}` | `HL` = view id |
+| `2Fh` | `VIEW_RELEASE` | `{view:u8, reserved:u8}` | `HL` = 0 |
 
-Paths in every block are 1..127 bytes with no NUL, in `0100h-DFFFh`,
-resolved against the process's CWD. A zero length, an over-long path, an
-embedded NUL or a buffer outside the window is `KOS_EINVAL`.
+### Diagnostic records
 
-## 5. Processes
-
-### 5.1 `EXIT`
-
-Records the status, unbinds every handle the process owns, frees its
-extended-memory objects, its segments and its bank, and resumes the parent
-after its `EXEC`. A block outside the window ends the process with status
-`KOS_EFAULT`. A program that returns from its entry with `RET` instead of
-exiting is caught by a common trap and ends the same way: a process never
-unwinds into the kernel or into another process.
-
-### 5.2 `GETINFO`
-
-Writes a six-byte record and returns 6:
-
-| offset | size | field |
+| Selector | Argument at HL | Result |
 |---|---|---|
-| 0 | 1 | `size` = 6 |
-| 1 | 1 | `abi` = 1 |
-| 2 | 1 | `pid`, the process slot 0-6 |
-| 3 | 1 | `bank`, the primary bank |
-| 4 | 2 | `flags`: bit 0 = the parent is the kernel launcher |
+| 28h MEM_READ | bank:u8, reserved:u8, address:u16 | Byte in HL, addresses 0000h–DFFFh |
+| 29h MEM_WRITE | bank:u8, value:u8, address:u16 | Write one byte, addresses 0100h–DFFFh |
+| 2Ah IO_IN | port:u8 | Byte in HL, ports 10h–FFh |
+| 2Bh IO_OUT | port:u8, value:u8 | Write one byte to an admitted port |
+| 2Ch BANK_INFO | None | H = 01h, L = 0 |
+| 2Dh SYSTEM_INFO | Writable 13-byte record | size:u8, abi:u8, app_mode:u8, os_mode:u8, common_base:u16, kernel_bank:u8, romfs_first_page:u8, irq_unexpected:u16, irq_unclaimed:u16, irq_last_source:u8 |
 
-### 5.3 `EXEC`
+For diagnostic memory requests bank must be zero. It selects the caller's current map. SYSTEM_INFO returns version 1 and reports zero in the mode and bank compatibility fields and romfs_first_page.
 
-Runs a child to completion and returns its exit status. It is synchronous:
-there is no `wait` and no asynchronous spawn.
+### Returned records
 
-- `path` is resolved through the namespace. It is staged in the fixed-core
-  VFS workspace, because the owning provider (possibly a bank-6 driver)
-  reads it.
-- `args` is a raw tail of `args_length` bytes (0..125) in `0100h-DFFFh`,
-  copied byte-exact into the child's startup block. The kernel never
-  splits or interprets it. Length 0 means no arguments.
-- The child gets a fresh primary bank, its own page zero, standard handles
-  1 and 2, a copy of the parent's CWD, and nothing else. Its `chdir` never
-  affects the parent. It starts with P = 0, and the parent's latch,
-  including P, is restored when it exits.
-- At most 4 user processes form one chain; the next `EXEC` is refused.
-- Every fallible step happens before the child is entered; a failure frees
-  everything allocated for it.
+GETINFO writes size:u8, abi:u8, pid:u8, low-page identity:u8 and flags:u16. Flag bit zero identifies the kernel launcher as parent. RT_INFO writes region base:u16, region size:u16, held:u8 and three reserved bytes. Held is 0 when free, 1 for the caller, 2 for another owner.
 
-| condition | error (carry set) |
-|---|---|
-| missing file | `KOS_ENOENT` |
-| a directory | `KOS_EISDIR` |
-| no card behind `/fs` | `KOS_ENODEV` |
-| malformed, oversize or wrong-ABI EXE, or not an EXE entry in `/system` | `KOS_EINVAL` |
-| bad block, tail over 125 bytes, tail outside the window | `KOS_EINVAL` |
-| no free slot, bank or auxiliary space | `KOS_ENOSPC` |
-| depth limit reached, or the gate frame too large | `KOS_EBUSY` |
-| a provider read error | passed through |
+XMEM_INFO writes requested:u16, allocated:u16, flags:u16, type:u8 and reserved:u8. UNITS allocations report sizes in pages. SEG_INFO writes size:u16, kind:u8, state:u8, handle:u16, zone:u8, view:u8, base:u16 and flags:u16. An unbound DATA blob has zero zone and base. A CODE row identifies the loader-prepared view.
 
-### 5.4 The startup block
+### RST 28h view and activation gate
 
-Every program is entered with `HL = 0080h`, its startup block v1:
-
-```text
-0080h  u8   version = 1
-0081h  u8   tail_length (0..125)
-0082h  u8   tail[126]: tail_length bytes, then one NUL
-```
-
-Every program gets a valid block; with no arguments `tail_length` is 0.
-The block is below `0100h`, so a program copies the tail into its own data
-before passing it to a syscall. The SDK's startup code stores the block for
-`startup()` and never modifies it; `splitargs()` parses a copy.
-
-### 5.5 The warm reboot
-
-`REBOOT` (`0Ch`) restarts the machine from the beginning: the kernel masks
-interrupts, stops every CTC channel it may have left programmed
-(`platform_ctc_quiesce_all`: the tick, the event timer, and the two
-channels no image programs), writes the banking latch for the reset mode
-and jumps to `0000h`. The ROM reset vector
-then re-copies the operating system from ROM exactly as at power-on, and
-the boot path runs from the first instruction. Nothing in RAM is trusted
-across the jump — every buffer, driver state and open object belongs to the
-machine that is going away.
-
-No peripheral gets a hardware reset: a warm reboot is invisible to the
-V9958, the SIO, the CTC, the IOC and the keyboard controller. Each driver's
-bring-up therefore programs its device fully from any state rather than
-from power-on defaults, which is what makes the reboot indistinguishable
-from a cold start (`docs/devices.md` section 15).
-
-The SDK wrapper is `void reboot(void)`; it does not return. The monitor's
-`B` command and the shell's `reboot` built-in call it.
-
-## 6. Objects and the namespace
-
-### 6.1 `BIND`
-
-Resolves a name and binds an instance: `HL` is the handle (3 or more),
-`type` is the 8-bit protocol type actually resolved (`KOS_TYPE_*` in
-`abi/kos/object.h`). The caller passes no expected type. `flags` is
-interpreted by the provider: open flags for files (`KFS_O_READ`, `WRITE`,
-`CREATE`, `EXCL`, `TRUNC`), zero for most devices. Failure is `-KOS_E*`
-in `HL`: `KOS_ENOENT` for an unknown name, `KOS_EMFILE` when the 12-entry
-handle table is full, `KOS_ENODEV` for `/fs` without a card.
-
-A DEVICE bind defines one flag: `KOS_BIND_EXCLUSIVE` (`8000h`,
-`abi/kos/object.h`). It asks the device for a takeover — the caller may
-then write the device's ports or reprogram it beyond the protocol — and
-two failures come with it: a device whose driver declares no release
-notification answers `-KOS_ENOTSUP`, and a device another handle already
-holds exclusively answers `-KOS_EBUSY`. The takeover contract is
-`docs/devices.md` section 15. Files and the other providers define no
-exclusive flag, so `KOS_BIND_EXCLUSIVE` there is `-KOS_EINVAL`.
-
-What a takeover permits is the device's protocol answer: the video driver
-serves `KVIDEO_OP_DIRECT_INFO` (6, `abi/kos/protocol.h`) only to its
-exclusive holder, replying with the struct `kvideo_direct_info`
-(`abi/kos/kvideo.h`) — the backend, the capability flags, the VRAM size
-and the ports the holder writes directly. `libgfx` consumes it
-(`docs/gfx-sdk.md`). The serial driver lists its ports and baud rate with
-`KSIO_OP_INFO` (5) on any handle, and while the port is held exclusively
-it leaves them to the holder (`kos/serial.h`, `docs/devices.md`
-section 3).
-
-Paths are routed by the first component, case-insensitively, to the three
-roots: `/fs` (the filesystem driver), `/system` (ROMFS) and `/dev` (the
-publication table). `/` itself lists the three roots and is not bindable.
-
-### 6.2 `CALL`
-
-One protocol operation on a handle. The frame is 32 bytes; its meaning is
-the handle's protocol (`abi/kos/protocol.h`).
-
-**Two result channels.**
-
-- **Carry set, `A` = `KOS_EINVAL`:** the request never reached the IPC
-  layer: the block was outside the window, `frame_length` was 0 or above
-  32, or a reserved byte was not zero.
-- **Carry clear, `HL` = the status** (also written to `status`, and the
-  reply frame written back into the block): 0 or positive is the driver's
-  result. Negative is `-KOS_E*`, either a driver's protocol error or a
-  refusal by the IPC layer:
-
-  | refusal | error |
-  |---|---|
-  | unknown, stale or foreign handle | `KOS_EINVAL` |
-  | forged or released descriptor id | `KOS_EINVAL` |
-  | `offset + length` past the descriptor | `KOS_EINVAL` |
-  | re-entry into a non-re-entrant endpoint | `KOS_EBUSY` |
-  | nesting deeper than 4 | `KOS_ENOSPC` |
-
-A negative status with carry clear is a normal reply, not a syscall
-failure.
-
-**The descriptor.** One optional caller buffer per call, named by `buffer`,
-`length` and `direction` (`KOS_IPC_DESC_IN` = 0, the caller supplies data;
-`KOS_IPC_DESC_OUT` = 1, the caller receives it). `length` 0 means no buffer,
-and the frame's `desc` is `KOS_IPC_DESC_NONE` (`FFh`). Otherwise:
-
-- the buffer must lie in `0100h-DFFFh` of the caller's bank or in common
-  memory, and be at most `KOS_IPC_DESC_MAX` (4,096) bytes;
-- the nucleus captures it at entry from the caller's saved latch and hands
-  the driver a small id; the driver never sees the address;
-- drivers reach it only through `copy_in`/`copy_out`, which check
-  `offset + length` on every use;
-- an id is valid only below the level that captured it, so ids flow down a
-  call chain and a driver can never forge one;
-- with a non-zero saved page, a buffer wholly inside `8000h-BFFFh` names the
-  far bank in the aperture; a buffer that crosses the aperture's edge is
-  refused.
-
-**Copy paths.** The nucleus picks one per request; all are correct:
-
-| path | when | how |
+| H | Input | Success in HL |
 |---|---|---|
-| A | caller buffer in `0000h-1FFFh` or in common | one `LDIR` in mode 11 |
-| B | caller buffer in its bank clear of `8000h-BFFFh`, driver buffer in bank 6 `8000h-BFFFh` | one `LDIR` in mode 10 over the caller's bank with page 1; the latch is restored exactly; interruptible |
-| C | anything else | chunked through the common bank-copy gate (slow) |
+| 1 OPEN | L = prepared DATA view | 0 |
+| 2 CLOSE | L = top DATA view | 0 |
+| 3 ENTER | L = pinned CODE descriptor | New activation cookie |
+| 4 LEAVE | L = top activation cookie | 0 |
+| 5 REPLACE | L = incoming DATA view, E = outgoing top | 0 |
 
-Page 1 is internal: no program ever receives a bank-6 latch.
+Success clears carry. Refusal sets carry and A gives errno. IX, IY, the alternate registers and interrupt state are preserved. AF, BC, DE and HL are scratch/result registers. Dead or foreign identities, invalid operations and attempts to close a closed DATA view return EINVAL. OPEN of an already open view or CLOSE of an open view below the top returns EBUSY. CODE activations nest even on the same descriptor. Exhausting the activation pool returns ENOSPC. Event handlers may open their own DATA views but cannot close pre-handler views or enter or leave CODE activations. An unsuccessful operation leaves the previously visible top intact.
 
-**Nesting.** At most 4 levels. An endpoint marked `KOS_IPC_EP_REENTRANT` may
-be re-entered; any other refuses a call while it is active. A driver runs on
-the fixed driver stack with its page mapped. An interrupt during a call
-runs the owning driver's handler with a restricted API (no calls, no
-copies) on the ISR stack and restores the latch exactly.
+## Address windows and startup data
 
-### 6.3 `UNBIND`
+A complete ordinary syscall block lies in `0100h–1FFFh`; normal caller buffers lie in `0100h–DFFFh` without wrap. Specific zero-length paths can bypass buffer validation; a generic zero-length predicate still requires a valid start. Strings use counted non-NUL path bytes (1–127), with a terminator appended only after a successful copy.
 
-Releases a handle the caller owns. A foreign handle, an unbound number or
-a standard handle (1 or 2) is `-KOS_EINVAL`.
+Startup at `0080h` is [process ABI data](../abi/kos/process.h). Program low stubs occupy `0000h–00FFh`; executable load base is `0100h`. Multibyte native records are little-endian and follow the target's packed SDCC layout assertions; host consumers decode wire bytes rather than assuming host structure padding.
 
-A released DEVICE handle tells the driver its instance went away, and an
-exclusive one tells it that the takeover ended, so the driver can restore
-what the program changed. The notification is the driver's own business:
-its result is ignored and `UNBIND` still answers 0.
+### Entry into a native process
 
-### 6.4 Standard handles
+HL points at 0080h. Byte 0 is version 1, byte 1 is the raw tail length (0–125), and byte 2 begins the tail followed by NUL. An empty tail still gets a valid block. The loader supplies a return trap on the permanent stack. Returning directly to that trap reports EFAULT. Use EXIT to return an application status. Copy low startup bytes into ordinary caller storage before naming them as a syscall buffer.
 
-`KOS_HANDLE_STDOUT` (1) and `KOS_HANDLE_STDIN` (2) are bound to
-`/dev/console` when each process starts, if the build has a console
-driver. `BIND` never returns them. A child gets its own pair; no other
-handle passes to a child. Process exit unbinds every handle.
+### Native startup is a separate ABI boundary
 
-### 6.5 `NS_ENUM`
+The loader supplies a new program with a permanent stack, an entry point and a startup block containing its raw argument tail. It does not call the program's C main as if it were a linked nucleus function. The SDK startup code interprets that block and establishes the C application environment before transferring control to the application's entry routine.
 
-Writes up to `out_size / 28` entries of `KOS_NS_ENTRY_SIZE` (28) bytes,
-starting at the index in `cookie`, and writes the next index back:
+An ordinary return instruction is not the native process-exit protocol. Returning into the loader's trap is a fault; the EXIT operation provides the status that the retained parent continuation expects. This is what allows the shell to resume the EXEC operation that created the child without requiring the shell and child to share a C stack.
 
-```text
-u8   type          the protocol type, or 0 for a container
-u8   flags         KOS_NS_ENTRY_CONTAINER: further components may follow
-u8   name_length
-u8   reserved
-char name[24]      NUL-terminated, zero-padded
-```
+## Entry, dispatch and return
 
-Below `/fs` the filesystem driver supplies the entries. `/dev/input` and
-`/dev/serial` are containers.
+After the CPU pushes the RST return PC, the gate captures SP without further pushes, moves to its common gate stack, saves preserved registers, captures the exact caller map and selects system context. The dispatcher runs with the caller's saved interrupt state. Return masks IRQs before using saved crossing state, restores registers/map before caller SP, offers event delivery and rebuilds the result. The ordinary enabled path ends with EI/RET.
 
-### 6.6 `CHDIR`, `GETCWD`
+RST 28h accepts the DATA open/close/replace and CODE enter/leave operations documented in [XMEM](../abi/kos/xmem.h). It preserves permanent execution/stack and changes only the selected zone through the fixed map body. It does not allocate a prepared descriptor.
 
-`CHDIR` asks the owning provider whether the path is a traversable
-location and stores the canonical path; it binds nothing. `GETCWD` writes
-the NUL-terminated path and returns its length; a buffer too small is
-`KOS_EINVAL`.
+A child launch is synchronous; exit returns status through the retained parent continuation. Valid EVENT_RETURN unwinds/redelivers through its retained event frame; an invalid invocation returns `EINVAL`. Personality takeover is explicitly nonreturning.
 
-### 6.7 `NOTIFY` and `EVENT_RETURN`
+### Worked crossing: reading into a DATA view from a CODE segment
 
-A program subscribes to events on a device handle it holds (`NOTIFY`), and
-the nucleus delivers them when it is the program's turn to run again.
-
-**`NOTIFY`.** One subscription per (process, handle) pair. `handle` is a
-bound device handle, `handler` the signal handler and `trampoline` the
-libkos entry the nucleus `RETI`s to (`kos/event.h`'s `notify()` fills it
-in; a program never writes them itself). A second `NOTIFY` on the same
-handle replaces the handler; `trampoline` 0 or a `reserved` byte that is
-not zero is `-KOS_EINVAL`. `-KOS_ENOSPC` when the four subscription slots
-are taken, `-KOS_ENOTSUP` when the endpoint does not serve events. The
-nucleus tells the driver through `KOS_OP_SUBSCRIBE` on the same handle,
-with the subscription id in `arg0` (0 unsubscribes); a driver that refuses
-makes `NOTIFY` fail.
-
-**Delivery.** The nucleus checks for a deliverable subscription at exactly
-two points, and only for the process the check is returning to:
-
-| the process ... | delivery |
-|---|---|
-| is running its own code (an interrupt ends) | now, before the interrupted instruction |
-| is inside its own syscall or `CALL` (the call ends) | now, before the result registers are rebuilt |
-| is inside its own handler | held: never nested |
-| has a child running | dropped, counted in `missed` |
-| has exited or unbound the handle | the subscription is gone |
-
-Events coalesce: the handler receives `count` (the events that arrived
-since the last delivery, saturating at `FFFFh`) and `missed` (the events
-dropped while it was not running). Nothing is queued, and the handler
-returns through `EVENT_RETURN`, which is the trampoline's job.
-
-**`EVENT_RETURN`.** Its own number, in `A`, with no argument block, called
-by the libkos trampoline after the handler returns - not by programs. The
-nucleus either hands out the next pending event through the same frame or
-restores the exact interrupted state (latch, registers, PC, SP) and returns
-to it. Calling it without a delivery in progress is `-KOS_EINVAL`.
-
-Because the delivery frame is built on the program's own stack and the
-handler runs below it, the frame and the handler's own use must both fit in
-the stack the program reserved (`docs/sdk.md`); the reserved stack never
-sits in the `8000h-BFFFh` aperture, which the frame may not either.
-
-## 7. Console
-
-Console I/O is not a syscall: the SDK speaks the `CONSOLE` protocol
-through the standard handles.
-
-| SDK function | operation | descriptor |
-|---|---|---|
-| `console_write(buf, len)` | `KCONSOLE_OP_WRITE` | in: the caller's buffer |
-| `console_read(buf, len)` | `KCONSOLE_OP_READ` (returns what is pending) | out: the caller's buffer |
-| `console_poll()` | `KCONSOLE_OP_POLL` | none |
-| `putchar(ch)` | `KCONSOLE_OP_PUTC` | none |
-| — | `KCONSOLE_OP_RESET` (5) | none |
-| `console_render(stream, len)` | `KCONSOLE_OP_RENDER` (6) | in: one versioned render stream |
-| `console_info(&info)` | `KCONSOLE_OP_INFO` (7) | none; the reply payload is `struct kconsole_info` |
-
-The version-1 render stream (`kos/console_render.h`) carries absolute TEXT,
-INVERT and STATE records plus SCROLL. SCROLL moves one full-width region by
-one logical row (`UP` or `DOWN`) and blanks the exposed row with its supplied
-attribute. A backend validates the complete descriptor before changing the
-display.
-
-`KCONSOLE_OP_RESET` puts the terminal back to its start state and empties
-the input queue; a console whose output driver owns the display forwards
-the display reset to it. The kernel runs it before every start of the
-boot program, so no program inherits a terminal another program left
-behind (`docs/devices.md` section 15).
-
-`getchar`, `console_puts` and `console_readline` are built on these. A
-process without standard handles gets `-KOS_EINVAL`. The build decides which
-console driver answers; the program cannot tell. The early console and the
-panic path are nucleus code and need no driver.
-
-## 8. Extended memory and segments
-
-### 8.1 `XMEM_*`
-
-- `ALLOC`: `flags` is `KOS_XMEM_FLAG_NONE` or `KOS_XMEM_FLAG_MAPPABLE` (at
-  most 16 KiB, placed in the aperture slice). Any other bit, a zero size or
-  a mappable size over 16 KiB is `-KOS_EINVAL`. A size over 32 KiB, a full
-  object table or no fitting run is `-KOS_ENOSPC`. The size rounds up to
-  whole 8 KiB slots; placement is never visible.
-- **Contents are undefined.** Nothing is pre-zeroed.
-- `READ`, `WRITE`: every range is checked before a byte moves; a copy-gate
-  failure is `-KOS_EFAULT`.
-- `INFO` writes `requested`, `allocated`, `flags` and `type`
-  (`KOS_XMEM_TYPE_RUNTIME`, or `KOS_XMEM_TYPE_SEGMENT` for a data segment),
-  never a bank or slot.
-- `FREE` refuses a segment's handle: segments are released at exit.
-- `MAP` returns the token that opens the aperture onto a mappable object,
-  and the object's address there (`8000h` or `A000h`). A stale, foreign or
-  non-mappable handle is `-KOS_EINVAL`. Tokens name only banks 0-5
-  (P = 2-7).
-- Handles are owner-tagged and generation-counted: a freed and reused entry
-  yields a different handle. A child inherits no object.
-
-The SDK opens and closes the aperture without a syscall:
-`aperture_open(token)` writes the token and returns the previous latch;
-`aperture_close(previous)` writes it back.
-
-### 8.2 `SEG_INFO`, `SEG_MAP`
-
-Segments are the program's own container segments, ids `1..segment_count`
-in table order (far-code segments first). `SEG_INFO` writes:
+Consider a native program whose CODE zone currently exposes a loaded decoder and whose DATA zone exposes part of an image object. The decoder issues a file read into a DATA-zone pointer. Its permanent SDK wrapper builds the CALL block in the low argument area. At entry the logical addresses of both the decoder and the image depend on active views.
 
 ```text
-offset 0  u16  size     image + BSS
-offset 2  u8   kind     KOS_SEG_KIND_FAR_CODE (1) or KOS_SEG_KIND_DATA (2)
-offset 3  u8   state    KOS_SEG_STATE_LOADED
-offset 4  u16  handle   a data segment's object handle; 0 for far code
-offset 6  u16  flags    KOS_XMEM_FLAG_MAPPABLE for a mappable data segment
+                     process map                    gate/system map
+ 1 RST 30h           active CODE + DATA              --
+   CPU pushes PC     permanent process stack         --
+ 2 common entry      save SP / capture exact map     shared common stack
+ 3 select system     inactive but retained           fixed nucleus + lent low page
+ 4 dispatch FILE     saved DATA page list            driver or ROMFS copy operation
+ 5 return            restore CODE + DATA entries     common return code
+ 6 resume            original SP and PC               --
 ```
 
-- A data segment is an extended-memory object of type `SEGMENT`; `XMEM_READ`
-  and `XMEM_WRITE` take its handle, and a mappable one is opened with
-  `XMEM_MAP`.
-- `SEG_MAP` returns the token of a far-code segment, which is always at
-  `8000h`. A data segment's id, an unknown id or a bad block is
-  `-KOS_EINVAL`.
-- A syscall made from far code may name a buffer inside the open aperture
-  (the buffer identity rule).
-- Every segment is placed at load or the exec fails, so a live segment is
-  always `LOADED`.
+At step 2 it is not sufficient to identify the process by its page zero. That identifies the working context, not the whole map. At step 4 the destination pointer must be interpreted using the saved DATA-zone entries, even though the physical pages visible at that logical address in the system context are now different. The descriptor copy mechanism supplies that interpretation.
 
-The SDK wrappers are `seginfo`, `segmap`, `farcall`, the `__banked`
-trampoline and `farmap`/`farunmap` (`docs/sdk.md`).
+At step 5, restoring the home image rather than the captured image could put the return PC into a different CODE segment or hide the data just read. Likewise restoring SP before restoring its backing would risk reading the wrong return address. The ordering ensures the original execution resumes with the bytes and instructions it expected.
 
-## 9. Diagnostics
+If an eligible deferred event is delivered during return, it uses the retained foreground context and permanent event path. Event-scoped mapping restrictions prevent the handler from dismantling the interrupted CODE activation or its previously opened DATA views. When the event returns, the original computation can continue.
 
-For the monitor and the diagnostic tools; ordinary programs use drivers.
-Every failure changes nothing, and every call restores the exact latch.
+### The two RST gates
 
-```text
-28h  DIAG_MEM_READ     {bank:u8, reserved:u8, address:u16}  -> byte in HL
-29h  DIAG_MEM_WRITE    {bank:u8, value:u8, address:u16}
-2Ah  DIAG_IO_IN        {port:u8}                            -> byte in HL
-2Bh  DIAG_IO_OUT       {port:u8, value:u8}
-2Ch  DIAG_BANK_INFO    no block                             -> HL = mask << 8 | bank
-2Dh  DIAG_SYSTEM_INFO  record at the block                  -> HL = 8
-```
+The native syscall gate and the view gate solve related but different problems. RST 30h performs ordinary system services, including allocation and preparation of view metadata. RST 28h is the narrow mapping transition for already prepared views and CODE activations. It changes the selected zone while preserving the permanent execution environment. The distinction permits a program to arrange the expensive work before a view transition instead of combining object allocation, validation and mapping in every OPEN or ENTER.
 
-- `MEM_READ`: banks 0-6, `0000h-DFFFh`; `reserved` must be 0.
-- `MEM_WRITE`: banks 0-6, `0100h-DFFFh` (page zero and common memory are
-  protected).
-- Bank 7, out-of-range addresses and wrap-around are `KOS_EINVAL`.
-- `IO_IN`, `IO_OUT`: ports `10h-FFh` only. Ports `00h-0Fh` alias the latch,
-  so they are refused before anything runs.
-- `BANK_INFO`: `L` is the caller's bank; `H` is `7Fh` (bit n set means bank
-  n is reachable by these calls; bit 7, the nucleus bank, is always clear).
-- `SYSTEM_INFO`, the eight-byte v1 record:
+A caller of either gate must retain its permanent stack and code across the operation. Neither is a mechanism for running arbitrary code from an address that the operation itself will make disappear.
 
-  | offset | size | field | value |
-  |---|---|---|---|
-  | 0 | 1 | `size` | 8 |
-  | 1 | 1 | `abi` | 1 |
-  | 2 | 1 | `app_mode` | `10h` |
-  | 3 | 1 | `os_mode` | `18h` |
-  | 4 | 2 | `common_base` | `E000h` |
-  | 6 | 1 | `kernel_bank` | 7 |
-  | 7 | 1 | `romfs_first_page` | 2 |
+## Interrupt state and permanent storage
 
-The SDK wrappers are in `kos/diag.h`, which `kos.h` does not include.
+Argument blocks, marshaling scratch, event trampolines and stack must remain permanently mapped. Shared SDK requests are serialized; event entry saves the designated low-data region rather than making every library reentrant. Callback code must obey its own residency rules.
 
-## 10. Errors
+The gate's IFF sampling compensates for the documented LD A,I interrupt sampling race with up to three reads. NMI remains possible during DI regions and must not remap. Do not derive a whole-call stack bound from the gate reservation.
 
-One numbering for the whole system (`abi/kos/errno.h`):
+### Preserving the interrupt state is part of the ABI
+
+A caller may enter with maskable interrupts enabled or disabled. The gate needs to perform sensitive state transitions without allowing an ordinary IRQ to observe an unusable stack or incomplete context. The dispatcher must nevertheless operate under the saved caller state, rather than silently enabling interrupts for callers that entered with them disabled or extending a short critical section through all provider work.
+
+The return contract includes the saved IFF state as well as SP, preserved registers and mapping. The exact sampling and final instruction sequence matter because a Z80 can take an interrupt at a boundary between instructions. NMI is a separate case: it cannot be suppressed by the gate's DI sequence. The common-resident RT path must therefore obey the constraints on mapping and stack use explained in the [memory chapter](memory.md#reachability-during-interruptions).
+
+An SDK event callback is not an independent thread with its own full copy of the process's scratch state. Its designated marshaling backup allows the native boundary to preserve certain interrupted requests, but does not make unrelated library singletons, file cursors or device streams generally reentrant.
+
+## Error channels
+
+Native errno, signed provider status and internal `EXE_EXEC_ERR_*` loader codes are distinct namespaces. SDK wrappers can collapse or narrow values as their source contracts state. A negative result can follow partial buffer or device effects; cleanup failures are often discarded.
+
+Diagnostic public constants and monitor guards do not all describe the implementation's narrower accepted ranges. [Monitor](monitor.md#command-refusals-and-port-effects) documents this discrepancy. Raw native code is privileged enough to issue I/O; these checks are not memory protection against hostile programs.
+
+### Native errno values
 
 | value | name | meaning |
 |---|---|---|
@@ -539,6 +227,29 @@ One numbering for the whole system (`abi/kos/errno.h`):
 | `15h` | `KOS_ESTALE` | stale object identity |
 | `16h` | `KOS_EXDEV` | across providers |
 | `17h` | `KOS_EMFILE` | handle table or open-file limit reached |
+| `18h` | `KOS_EBOARD` | `EXEC` of a program built for another CPU board |
 
-Syscalls return the code in `A` with carry set; `CALL` statuses and SDK
-wrappers return it negated.
+### Handling a refusal
+
+For EXEC, an invalid argument block, inadmissible tail or malformed image returns EINVAL. A mismatched board returns EBOARD. Missing source, exhausted resources and an execution-depth refusal are distinct outcomes (ENOENT, ENOSPC and EBUSY). A failed EXIT block instead synthesizes EFAULT for the terminating process.
+
+For CALL, validate the wrapper before interpreting the frame. An invalid handle or malformed wrapper can fail before dispatch. A descriptor that the endpoint cannot use, an attempted reentrant call or a provider I/O error can surface as signed status. The frame prefix, in bytes, is op at 0, flags at 1, desc at 2, arg0 at 3 and little-endian arg1 at 4. The payload occupies bytes 6–29. Check the result channel before consuming payload or assuming the provider filled an OUT buffer.
+
+## Frame and nesting bounds
+
+Low data and descriptor capacity constrain calls independently of total process memory. IPC captures at most 4096 bytes per descriptor and has a four-deep nested-call bound. Use the public source contract for each operation's smaller limit. No copied timing table is an ABI guarantee.
+
+## Implementation locator
+
+| Source | Boundary |
+|---|---|
+| [Gate](../kernel/syscall/entry.asm) | Register, SP, map and IFF restoration |
+| [Dispatcher/range checks](../kernel/syscall.c) | Selector and argument validation |
+| [Object calls](../kernel/syscall/object.c), [SDK calls](../user/sdk/src/ipc.c) | Structural versus signed result channels |
+| [IPC](../kernel/ipc/ipc.c) | Frame status and descriptor lifetime |
+| [View entry](../kernel/memory/mk2/view_ops.asm) | RST 28h transitions |
+| [Event trampoline](../user/sdk/src/event_entry.asm) | Handler marshaling backup and return |
+
+## Further reading
+
+[Architecture](architecture.md) · [Memory](memory.md) · [SDK](sdk.md) · [EXE](exe-format.md) · [Devices](devices.md) · [Namespace](vfs.md)

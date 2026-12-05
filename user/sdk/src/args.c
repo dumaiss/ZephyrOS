@@ -1,18 +1,22 @@
-/* KonaOS libkos: startup-block accessor and command-tail splitter.
- *
- * crt0 stores HL (the startup block) into kos_startup_block before it
- * calls main(), so startup() can hand programs the raw block and
- * splitargs() can be exercised independently.  The splitter is the one
- * parser shared by crt0 (every program's tail) and the native shell
- * (its command line), so a child's argv always agrees with the words
- * the shell ran it with.  docs/exe-format.md section 5 is the normative
- * splitting description.
+/**
+ * args.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
+/**
+ * Program-lifetime borrowed page-zero startup pointer, written once by crt0
+ * and read by startup. Tail is copied before crossings; the pointed raw block
+ * is not persistent argv storage.
+ */
 struct kos_startup *kos_startup_block;
 
+/**
+ *  Return the borrowed startup-block pointer saved by crt0; NULL before
+ * startup.
+ * @see user/sdk/include/kos/process.h for caller contract.
+ */
 struct kos_startup *startup(void)
 {
 	return kos_startup_block;
@@ -23,6 +27,23 @@ struct kos_startup *startup(void)
 #define SPLIT_DOUBLE 1u
 #define SPLIT_SINGLE 2u
 
+/**
+ *  Compact writable NUL-terminated tail in place and store the first max word
+ * pointers in writable argv.
+ * @see user/sdk/include/kos/process.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Reject unusable storage before compacting; source never falls behind
+ * destination.
+ * 2. Start in-place compaction with independent read/write cursors and total
+ * word count.
+ * 3. Resolve quote state before plain separators, preserving literal quoted
+ * bytes.
+ * 4. In plain state terminate words or open/join quoted runs; store only the
+ * bounded pointer prefix.
+ * 5. Terminate compacted tail even after unmatched quote; return total, not
+ * stored count.
+ */
 int splitargs(char *tail, char **argv, int max)
 {
 	char *src;
@@ -31,9 +52,13 @@ int splitargs(char *tail, char **argv, int max)
 	unsigned char quote = SPLIT_PLAIN;
 	unsigned char in_word = 0;
 
+	/* Phase 1 — Reject unusable storage before compacting; source never
+	 * falls behind destination. */
 	if (tail == (char *)0 || argv == (char **)0 || max <= 0) {
 		return 0;
 	}
+	/* Phase 2 — Start in-place compaction with independent read/write
+	 * cursors and total word count. */
 	src = tail;
 	dst = tail;
 	for (;;) {
@@ -42,6 +67,8 @@ int splitargs(char *tail, char **argv, int max)
 		if (c == '\0') {
 			break;
 		}
+		/* Phase 3 — Resolve quote state before plain separators,
+		 * preserving literal quoted bytes. */
 		if (quote == SPLIT_SINGLE) {
 			/* Single quotes: everything inside is literal. */
 			if (c == '\'') {
@@ -69,6 +96,8 @@ int splitargs(char *tail, char **argv, int max)
 			++src;
 			continue;
 		}
+		/* Phase 4 — In plain state terminate words or open/join
+		 * quoted runs; store only the bounded pointer prefix. */
 		if (c == ' ' || c == '\t') {
 			if (in_word != 0) {
 				*dst++ = '\0';
@@ -107,6 +136,8 @@ int splitargs(char *tail, char **argv, int max)
 		*dst++ = c;
 		++src;
 	}
+	/* Phase 5 — Terminate compacted tail even after unmatched quote;
+	 * return total, not stored count. */
 	*dst = '\0';
 	return argc;
 }

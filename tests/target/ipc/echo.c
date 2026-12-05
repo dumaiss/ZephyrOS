@@ -32,14 +32,11 @@ static uint16_t echo_stage_address;
 static const uint8_t *echo_pattern;
 static uint8_t *echo_scratch;
 
-static __sfr __at 0x00 echo_latch;
-
 /* The bulk-map span probe (IPC_OP_ECHO_SPAN, ipc_test.h). */
 static int16_t echo_span(struct kos_ipc_frame *frame)
 {
 	struct kos_ipc_frame inner = *frame;
 	uint8_t desc = frame->desc;
-	uint8_t caller_q = (uint8_t)(echo_latch & 0x07u);
 	uint8_t mask = 0u;
 	uint8_t ok = 1u;
 	uint8_t i;
@@ -48,9 +45,6 @@ static int16_t echo_span(struct kos_ipc_frame *frame)
 
 	if (api->bulk_map() != 0) {
 		return -KOS_EIO;
-	}
-	if ((echo_latch & 0x07u) == 6u) {
-		mask |= IPC_SPAN_LATCH;
 	}
 	pattern = echo_pattern;
 	for (i = 0u; i < IPC_SPAN_BYTES; ++i) {
@@ -89,9 +83,6 @@ static int16_t echo_span(struct kos_ipc_frame *frame)
 		mask |= IPC_SPAN_BULK;
 	}
 	api->bulk_unmap();
-	if ((echo_latch & 0x07u) != caller_q) {
-		mask &= (uint8_t)~IPC_SPAN_LATCH;
-	}
 	if (api->copy_in(desc, 0u, echo_stage_address, 16u) == 16) {
 		mask |= IPC_SPAN_AFTER;
 	}

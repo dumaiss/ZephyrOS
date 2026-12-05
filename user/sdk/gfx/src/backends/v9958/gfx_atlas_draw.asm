@@ -168,7 +168,42 @@ gfx_identity:
 ; gfx_ad_y) in colour gfx_ad_fg.  DE = the count of glyphs outside the
 ; atlas range (they draw nothing), or -KOS_EINVAL.
 ; ---------------------------------------------------------------------------
+; Routine: gfx_atlas_draw
+; Purpose:
+;   Validate the configured atlas/mode and destination width, flush queued
+; drawing, choose mask/colour slots, redraw stale glyphs and copy each
+; fitted cell. DE returns skipped glyph count or EINVAL. The continuation
+; ad_next/ad_done lies after ad_copy in source; shared draw state spans that
+; helper boundary.
+; Entry:
+;   gfx_ad_ptr/len/x/y/fg describe validated text and configured atlas.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate BC/DE/HL are scratch through emit; alternate
+; AF is untouched by assembly instructions. EXX register-set selection is
+; balanced.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Validate atlas/mode/width before flushing queued work.
+; 2. Fit glyph count and choose the stale-bit font table.
+; 3. Choose colour slot after protecting the YAE mask slot with a fresh
+; stamp.
+; 4. Resolve glyph range, redraw staleness before copy, then advance each
+; fitted cell.
 gfx_atlas_draw::
+	; Phase 1 — Validate atlas/mode/width before flushing queued work.
 	ld	a,(_gfx_atlas_active)
 	or	a
 	jp	z,gfx_ret_einval
@@ -186,6 +221,7 @@ gfx_atlas_draw::
 	call	_gfx_flush
 	call	gfx_wait_ce
 	pop	hl
+	; Phase 2 — Fit glyph count and choose the stale-bit font table.
 	ld	a,(_gfx_atlas_gw)
 	ld	c,a
 	ld	de,(gfx_ad_len)
@@ -220,6 +256,7 @@ ad_stale_set:
 	ld	(ad_mask_y),de
 	pop	af
 	ld	(gfx_ad_fg),a
+	; Phase 3 — Choose colour slot after protecting the YAE mask slot with a fresh stamp.
 ad_colour_slot:
 	call	ad_slot_for
 	ld	(ad_slot),a
@@ -254,6 +291,7 @@ ad_colour_slot:
 	ld	a,(ad_fit)
 	or	a
 	jp	z,ad_done
+	; Phase 4 — Resolve glyph range, redraw staleness before copy, then advance each fitted cell.
 ad_glyph:
 	ld	hl,(gfx_ad_ptr)
 	ld	a,(hl)
@@ -322,8 +360,42 @@ ad_cell_plain:
 
 ; ad_copy: the glyph ad_idx from the slot at ad_copy_y to (ad_dx,
 ; gfx_ad_y), with the block's command.
+; Routine: ad_copy
+; Purpose:
+;   Build a glyph-cell copy from ad_idx/ad_copy_y to ad_dx/gfx_ad_y. Select
+; far-edge coordinates when source precedes destination, preserving overlap
+; direction, then tail-commit the complete command block.
+; ad_outside_glyph/ad_next/ad_done are continuations of gfx_atlas_draw, not
+; callable copy exits.
+; Entry:
+;   ad_idx/ad_copy_y/ad_dx and gfx_ad_y; command block contains cell size
+; and operation.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Resolve cell source coordinates from the precomputed layout.
+; 2. Store horizontal directed endpoints before selecting vertical
+; direction.
+; 3. Store vertical endpoints and commit; following labels resume the outer
+; glyph walk.
 ad_copy:
 	; SY = slot_y + cell_y[idx], SX = cell_x[idx]
+	; Phase 1 — Resolve cell source coordinates from the precomputed layout.
 	ld	a,(ad_idx)
 	ld	c,a
 	ld	b,#0
@@ -362,6 +434,7 @@ ad_copy:
 	add	hl,bc
 	ex	de,hl
 	pop	bc
+	; Phase 2 — Store horizontal directed endpoints before selecting vertical direction.
 ad_x_fwd:
 	ld	(gfx_cmd_block+0),hl	; SX
 	ld	(gfx_cmd_block+4),de	; DX
@@ -384,6 +457,7 @@ ad_x_fwd:
 	add	hl,bc
 	ex	de,hl
 	pop	bc
+	; Phase 3 — Store vertical endpoints and commit; following labels resume the outer glyph walk.
 ad_y_fwd:
 	ld	(gfx_cmd_block+2),hl	; SY
 	ld	(gfx_cmd_block+6),de	; DY
@@ -414,6 +488,25 @@ ad_done:
 	ret
 
 ; ad_touch: A = a slot, now the most recently used.
+; Routine: ad_touch
+; Purpose:
+;   A names a valid slot. Increment the wrapping byte LRU clock and store
+; that stamp for the slot; the wrap is not an unbounded-age ordering proof.
+; Entry:
+;   A=valid configured slot.
+; Exit:
+;   Wrapping clock and that slot stamp advance; C,IX,IY and alternate
+; registers untouched.
+; Clobbers:
+;   AF, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_touch:
 	ld	e,a
 	ld	d,#0
@@ -428,6 +521,25 @@ ad_touch:
 ; ad_colours: A = a slot key; the build's gfx_e_fg/gfx_e_bg bytes.  The
 ; key itself on 0, but in YJK+YAE (index << 4) | A on 00h, or the mask
 ; key's 07h on FFh.  Keeps BC, DE, HL.
+; Routine: ad_colours
+; Purpose:
+;   Convert A slot key into shared emit foreground/background bytes: plain
+; colour on zero, YAE palette byte on zero, or 07h onFFh for a mask.
+; BC/DE/HL are preserved locally.
+; Entry:
+;   A=colour/mask slot key; draw mode selected.
+; Exit:
+;   gfx_e_fg/gfx_e_bg set; BC/DE/HL/IX/IY and alternate registers untouched.
+; Clobbers:
+;   AF. Alternate registers are untouched by this assembly path. IX/IY have
+; no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   One BC word saved/restored.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_colours:
 	push	bc
 	ld	c,a
@@ -458,7 +570,36 @@ ad_colours_set:
 ; ad_slot_for: A = the slot of gfx_ad_fg: its own, else the first free one,
 ; else the least recently used one; a slot taken for the colour is built.
 ; ---------------------------------------------------------------------------
+; Routine: ad_slot_for
+; Purpose:
+;   Find the slot keyed by gfx_ad_fg, otherwise prefer the first free slot
+; then the least byte-stamped slot, building it before returning A=slot.
+; Caller provides at least one valid slot; construction changes VRAM and
+; shared emit state.
+; Entry:
+;   gfx_ad_fg=desired colour/mask key, valid nonzero configured slots.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate BC/DE/HL are scratch through emit; alternate
+; AF is untouched by assembly instructions. EXX register-set selection is
+; balanced.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Scan keys while remembering the first free slot and oldest byte stamp.
+; 2. Choose free space before eviction.
+; 3. Build the selected slot before returning its index.
 ad_slot_for:
+	; Phase 1 — Scan keys while remembering the first free slot and oldest byte stamp.
 	ld	a,(_gfx_atlas_slots)
 	ld	b,a
 	ld	c,#0			; C = i
@@ -507,11 +648,13 @@ ad_slot_take:
 ad_slot_next:
 	inc	c
 	jr	ad_slot_loop
+	; Phase 2 — Choose free space before eviction.
 ad_slot_pick:
 	ld	a,d
 	cp	#GFX_SLOT_FREE
 	jr	nz,ad_slot_build
 	ld	a,e
+	; Phase 3 — Build the selected slot before returning its index.
 ad_slot_build:
 	push	af
 	call	ad_build
@@ -519,8 +662,43 @@ ad_slot_build:
 	ret
 
 ; HL += C (ad_index) or A (ad_index_a).  Keeps BC, DE.
+; Routine: ad_index
+; Purpose:
+;   Add C to HL by falling through ad_index_a. BC/DE are preserved.
+; Entry:
+;   C=unsigned byte index,HL=base.
+; Exit:
+;   HL+=C; BC/DE/IX/IY and alternate registers untouched.
+; Clobbers:
+;   AF, HL. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Fall through ad_index_a; RET uses original frame.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_index:
 	ld	a,c
+; Routine: ad_index_a
+; Purpose:
+;   Add unsigned A to HL with carry into H. BC/DE are preserved; A/flags and
+; HL change.
+; Entry:
+;   A=unsigned byte index,HL=base.
+; Exit:
+;   HL+=entry A; BC/DE/IX/IY and alternate registers untouched.
+; Clobbers:
+;   AF, HL. Alternate registers are untouched by this assembly path. IX/IY
+; have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_index_a:
 	add	a,l
 	ld	l,a
@@ -533,6 +711,29 @@ ad_index_a:
 ; ad_build: A = the slot; draw the range in gfx_ad_fg on colour 0, one
 ; opaque string per atlas row.
 ; ---------------------------------------------------------------------------
+; Routine: ad_build
+; Purpose:
+;   Build slot A from the configured glyph identity range, emitting one
+; opaque row at a time. Publish its colour key after all rows; no runtime
+; I/O refusal or rollback exists.
+; Entry:
+;   A=valid slot, configured range/geometry and gfx_ad_fg=slot key.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate BC/DE/HL are scratch through emit; alternate
+; AF is untouched by assembly instructions. EXX register-set selection is
+; balanced.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_build:
 	ld	(ab_slot),a
 	add	a,a
@@ -609,6 +810,30 @@ ad_build_n:
 ; ad_redraw_stale: the glyph ad_code (index ad_idx) redrawn into every
 ; built atlas, one cell each.
 ; ---------------------------------------------------------------------------
+; Routine: ad_redraw_stale
+; Purpose:
+;   Redraw ad_code/ad_idx into every built slot using that slot key,
+; preserving glyph geometry for subsequent copies. Caller already clears the
+; stale bit; waits/output have no recoverable failure.
+; Entry:
+;   ad_code/ad_idx identify a changed glyph; built colour/mask slots own
+; valid bands.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate BC/DE/HL are scratch through emit; alternate
+; AF is untouched by assembly instructions. EXX register-set selection is
+; balanced.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   No local DI/EI; preserve entry IFF unless a command-submission path
+; below is reached. Caller serializes VDP latches and shared scratch.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ad_redraw_stale:
 	ld	hl,#gfx_identity
 	ld	a,(ad_code)

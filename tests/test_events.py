@@ -7,10 +7,10 @@ Host checks pin what a replay cannot see:
   endpoint event flag) and the argument block's static assertions;
 * the event table as the nucleus sees it: `kernel/event/event.h`'s shape and
   offsets against the assembler's own constants;
-* the 24-byte delivery frame against the unwind that pops it and against
+* the 22-byte delivery frame against the unwind that pops it and against
   both frame builders: the IRQ path completes the stub's saved pair at
-  +20/+22, and the syscall path drops its own return address first, so the
-  frame starts exactly 22 bytes below the caller's SP - the return address
+  +18/+20, and the syscall path drops its own return address first, so the
+  frame starts exactly 20 bytes below the caller's SP - the return address
   the caller's own stack already holds is the frame's PC field;
 * the delivery rules as a model (owner running, inside its own syscall,
   inside its own handler, a child running, exited) and the post
@@ -29,8 +29,7 @@ cost, a console-and-card loop that holds its events instead of losing them,
 a child run that must drop them, and an exit whose subscription the next
 program takes over.
 
-Run with: `python3 -m unittest tests.test_events`.  The replay class skips
-unless `make fs-selftest` has built the image.
+Run with: `python3 -m unittest tests.test_events`.  The replay requires the image built by `make fs-selftest`.
 """
 
 import json
@@ -38,12 +37,14 @@ import os
 import re
 import sys
 import unittest
+from tests.required import require
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+import exepack
 from maptools import evaluate, parse_asm_inc, parse_c_header  # noqa: E402
 from replay import Replay  # noqa: E402
 from test_fs_selftest_sim import FsSelftestSimBase  # noqa: E402
@@ -52,9 +53,9 @@ from z80sim import Ctc  # noqa: E402
 PROTOCOL_H = os.path.join(ROOT, "abi", "kos", "protocol.h")
 SYSCALL_H = os.path.join(ROOT, "abi", "kos", "syscall.h")
 MOD_H = os.path.join(ROOT, "formats", "include", "mod.h")
-HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80", "public",
+HARDWARE_H = os.path.join(ROOT, "platform", "zephyr80mk2", "public",
                           "hardware.h")
-HARDWARE_INC = os.path.join(ROOT, "platform", "zephyr80", "public",
+HARDWARE_INC = os.path.join(ROOT, "platform", "zephyr80mk2", "public",
                             "hardware.inc")
 EVENT_H = os.path.join(ROOT, "kernel", "event", "event.h")
 EVENT_ASM = os.path.join(ROOT, "kernel", "event", "event_common.asm")
@@ -82,7 +83,7 @@ BEAT_C = os.path.join(ROOT, "tests", "beat", "beat.c")
 IMAGE_SUBDIR = "build-fs-selftest"
 IMAGE_NAME = "konaos-fs-selftest.bin"
 IMAGE_PATH = os.path.join(ROOT, IMAGE_SUBDIR, IMAGE_NAME)
-EVENTS_MAP = os.path.join(IMAGE_SUBDIR, "user", "events", "events.map")
+EVENTS_MAP = os.path.join(IMAGE_SUBDIR, "sys", "user", "events", "events.map")
 
 PASS = "events: PASS\r\n"
 FAIL = "events: FAIL"
@@ -174,35 +175,32 @@ class TestEventContract(unittest.TestCase):
         self.assertEqual(asm["EVENT_OFF_HANDLER"], 8)
 
     def test_the_frame_is_the_layout_the_unwind_pops(self):
-        asm = asm_constants(EVENT_ASM, ("EVENT_FRAME_SIZE",))
-        self.assertEqual(asm["EVENT_FRAME_SIZE"], 24)
+        sizes = re.findall(r"^EVENT_FRAME_SIZE = (\d+)",
+                           read(EVENT_ASM), re.M)
+        self.assertEqual(sizes, ["22"])
+        # Alternate registers, then IY through AF, then the return PC.
+        tail = ["exx", "pop", "pop", "pop", "exx", "ex", "pop", "ex", "pop",
+                "pop", "pop", "pop", "pop", "pop", "ei", "ret"]
+        self.assertEqual(
+            mnemonics(block(read(EVENT_ASM),
+                            "_kos_event_unwind::")),
+            ["ld", "KOS_MAP_RESTORE", "ld"] + tail)
 
-        # Unwind order: the (latch, 0) pair, the alternate set, AF', then
-        # the main set from IY down to AF - so the frame reads latch, HL',
-        # DE', BC', AF', IY, IX, HL, DE, BC, AF, PC from its base upward.
-        self.assertEqual(mnemonics(block(read(EVENT_ASM),
-                                         "_kos_event_unwind::")),
-                         ["ld", "out", "ld", "pop", "exx", "pop", "pop",
-                          "pop", "exx", "ex", "pop", "ex", "pop", "pop",
-                          "pop", "pop", "pop", "pop", "ei", "ret"])
-
-        # The syscall path completes that frame with the caller's own
-        # return address: the frame is 22 bytes below the caller's SP, so
-        # the check drops its own return address first and pushes the 22
-        # bytes the layout needs - AF, BC, DE, the result in HL, IX, IY,
-        # the alternate set, the (latch, 0) pair - then saves the frame
-        # pointer across the row lookup.
-        body = read(EVENT_ASM).split("_kos_event_syscall_exit::", 1)[1]
+        # The syscall frame includes its caller's return address and
+        # preserves the result in HL and both register sets.
+        body = read(EVENT_ASM).split(
+            "_kos_event_syscall_exit::", 1)[1]
         self.assertEqual(re.findall(r"^\tpush\t(\w+)", body, re.MULTILINE),
                          ["af", "bc", "de", "hl", "ix", "iy",
-                          "af", "bc", "de", "hl", "hl", "hl"])
+                          "af", "bc", "de", "hl", "hl"])
         self.assertIn("\tpop\thl\n", body)
 
         # The IRQ path instead completes the same layout with the pair the
-        # IRQ stub already pushed: frame = irq_saved_sp - 20.
+        # IRQ stub already pushed: frame = irq_saved_sp - 18.
         self.assertIn("#-(EVENT_FRAME_SIZE - 4)", read(EVENT_ASM))
         irq = block(read(EVENT_ASM), "_kos_event_irq_exit::")
-        self.assertIn("ld\tbc,#(EVENT_FRAME_SIZE - 6)", irq)
+        self.assertIn("ld\tbc,#EVENT_SAVED_REGS", irq)
+        self.assertIn("EVENT_SAVED_REGS = 18", read(EVENT_ASM))
         self.assertIn("ldir", irq)
         self.assertIn("call\t_kos_event_irq_exit", read(IRQ_ENTRY))
         self.assertIn("call\t_kos_event_syscall_exit", read(SYS_ENTRY))
@@ -278,15 +276,14 @@ class TestEventContract(unittest.TestCase):
 class TestEventRules(unittest.TestCase):
     """The delivery rules and the post classification, as a model."""
 
-    RUNNING = 0x10
-    OS = 0x18
+    OS = 0
 
-    def deliverable(self, rows, latch, handler, pending):
-        """`kos_event_pick`: the lowest bound row of the process the latch
+    def deliverable(self, rows, context, handler, pending):
+        """`kos_event_pick`: the lowest bound row of the process the context
         names, with pending events and no handler of that process active."""
-        if (latch & 0x18) != self.RUNNING:
+        if context == 0:
             return None
-        bank = latch & 0x07
+        bank = context
         for index, row in enumerate(rows):
             if row["owner"] == 0 or row["bank"] != bank:
                 continue
@@ -297,57 +294,55 @@ class TestEventRules(unittest.TestCase):
             return index
         return None
 
-    def post(self, row, latches):
+    def post(self, row, contexts):
         """`kos_event_post_bank` + `kos_event_post`: an event is pending
         exactly while the post runs for the subscriber's own process -
-        inside its own code (the interrupted latch names it) or inside one
-        of its syscalls (the gate's saved latch does)."""
-        irq, gate = latches
-        if (irq & 0x18) == self.RUNNING:
-            bank = irq & 0x07
+        inside its own code (the interrupted page identity names it) or inside one
+        of its syscalls (the gate's saved page identity does)."""
+        irq, gate = contexts
+        if irq != 0:
+            bank = irq
         else:
-            bank = gate & 0x07
+            bank = gate
         if row["bank"] == bank:
             row["pending"] += 1
         else:
             row["missed"] += 1
 
     def test_the_delivery_rules(self):
-        rows = [{"owner": 1, "bank": 1}]
+        rows = [{"owner": 1, "bank": 0x50}]
         handler = {}
         pending = {1: 1}
 
         # Its own code running: delivered.
-        self.assertEqual(self.deliverable(rows, 0x11, handler, pending), 0)
+        self.assertEqual(self.deliverable(rows, 0x50, handler, pending), 0)
         # The nucleus is running (a syscall of its own, an IPC, a driver
         # body): nothing yet - that is the "held" row.
-        self.assertIsNone(self.deliverable(rows, self.OS | 1, handler,
-                                           pending))
-        self.assertIsNone(self.deliverable(rows, self.OS | 7, handler,
+        self.assertIsNone(self.deliverable(rows, self.OS, handler,
                                            pending))
         # Inside its own handler: never nested.
         handler[1] = 1
-        self.assertIsNone(self.deliverable(rows, 0x11, handler, pending))
+        self.assertIsNone(self.deliverable(rows, 0x50, handler, pending))
         handler[1] = 0
         # A child running: its bank is not the subscriber's.
-        self.assertIsNone(self.deliverable(rows, 0x12, handler, pending))
+        self.assertIsNone(self.deliverable(rows, 0x51, handler, pending))
         # Nothing pending.
-        self.assertIsNone(self.deliverable(rows, 0x11, handler, {}))
+        self.assertIsNone(self.deliverable(rows, 0x50, handler, {}))
         # Exited or unbound: the row is free.
         rows[0]["owner"] = 0
-        self.assertIsNone(self.deliverable(rows, 0x11, handler, pending))
+        self.assertIsNone(self.deliverable(rows, 0x50, handler, pending))
 
     def test_pending_against_missed_is_the_posted_bank(self):
-        row = {"owner": 1, "bank": 1, "pending": 0, "missed": 0}
+        row = {"owner": 1, "bank": 0x50, "pending": 0, "missed": 0}
         # The owner's own code interrupted: pending, and counted.
-        self.post(row, (0x11, 0x00))
-        # A child (bank 2), another process, or the nucleus: missed.
-        self.post(row, (0x12, 0x00))
-        self.post(row, (self.OS | 7, 0x00))
+        self.post(row, (0x50, 0x00))
+        # A child (page 51h), another process, or the nucleus: missed.
+        self.post(row, (0x51, 0x00))
+        self.post(row, (self.OS, 0x00))
         # The owner is inside a syscall or an IPC call: the gate's saved
-        # latch names it, so the event is pending and waits for the call
+        # context names it, so the event is pending and waits for the call
         # to return.
-        self.post(row, (self.OS | 1, 0x11))
+        self.post(row, (self.OS, 0x50))
         # Boot, before any process runs: a driver posting by hand is
         # dropped rather than kept for a process that does not exist.
         self.post(row, (0x00, 0x00))
@@ -399,7 +394,7 @@ class TestEventRules(unittest.TestCase):
     def test_the_return_is_masked_before_it_reads_the_latch(self):
         """EVENT_RETURN runs as a syscall body, with the caller's interrupt
         state, and every interrupt exit check rewrites kos_event_latch.  An
-        interrupt between loading the frame's latch and the unwind (or a
+        interrupt between loading the frame's context and the unwind (or a
         re-entry) would hand the program the nucleus's mapping and leave
         in_handler set - every later delivery then blocks while the clock
         runs on (the board's stalled `beat`).  The body masks first."""
@@ -420,7 +415,7 @@ class TestEventRules(unittest.TestCase):
         captures the interrupt state reads it up to three times and takes
         any 'on'.  No source may keep a single read."""
         roots = ("kernel", "drivers", os.path.join("user", "sdk", "src"))
-        sites = 0
+        sites = []
         for root in roots:
             for dirpath, _, names in os.walk(os.path.join(ROOT, root)):
                 for name in names:
@@ -435,29 +430,48 @@ class TestEventRules(unittest.TestCase):
                         after = lines[index + 1] if index + 1 < len(lines) else ""
                         if before.startswith("\tjp\tpe,"):
                             continue    # a repeat inside the sequence
-                        sites += 1
+                        sites.append(os.path.relpath(path, ROOT))
                         self.assertTrue(
                             after.startswith("\tjp\tpe,"),
                             "%s:%d reads IFF2 once"
                             % (os.path.relpath(path, ROOT), index + 1))
-        self.assertGreaterEqual(sites, 10)
+                        # The native sequence repeats the IFF2 read twice;
+                        # every enabled observation branches to the same tail.
+                        self.assertRegex(lines[index + 2], r"^\tld\ta,i\b")
+                        self.assertTrue(lines[index + 3].startswith("\tjp\tpe,"))
+                        self.assertRegex(lines[index + 4], r"^\tld\ta,i\b")
+                        self.assertEqual(lines[index + 1].strip(),
+                                         lines[index + 3].strip())
+        self.assertEqual(sorted(sites), sorted([
+            "kernel/irq/entry.asm",
+            "kernel/process/launch.asm",
+            "kernel/syscall/entry.asm",
+            "kernel/memory/mk2/view_ops.asm",
+            "drivers/timer/timer_io.asm",
+            "drivers/timer/timer_io.asm",
+            "drivers/ioc/ioc_io.asm",
+            "drivers/v9958/v9958_io.asm",
+            "user/sdk/src/idle_halt.asm",
+        ]))
 
-    def test_a_warm_reboot_stops_every_ctc_channel(self):
-        """The CTC is not reset by the reset vector, so the reboot stops
-        every channel the kernel may have left programmed: the tick (*2)
-        and the event timer (*3) would otherwise keep requesting into the
-        next boot, where the delivery checks read a table that boot has
-        not cleared yet."""
+    def test_a_warm_reboot_requests_controller_reset(self):
+        """The native reboot asks the IOC to reset the CPU and backplane.
+
+        Missing IOC is ENODEV; a reset command that returns is EIO. The
+        native device-release replay checks restart and card continuity.
+        """
         reboot = read(SYSCALL_KERNEL_C)
         reboot = reboot[reboot.index("static void syscall_reboot(void)"):]
         reboot = reboot[:reboot.index("\n}")]
-        self.assertIn("di", reboot)
-        self.assertIn("platform_ctc_quiesce_all();", reboot)
-        self.assertNotIn("platform_irq_quiesce(", reboot)
-        quiesce = block(read(CTC_C), "void platform_ctc_quiesce_all(void)")
-        for port in ("KOS_CTC0_PORT", "KOS_CTC1_PORT", "KOS_CTC2_PORT",
-                     "KOS_CTC3_PORT"):
-            self.assertIn("kos_ctc%s = KOS_CTC_RESET;" % port[7], quiesce)
+        self.assertIn('vfs_ns_publication_endpoint("/ioc")', reboot)
+        self.assertLess(reboot.index("if (ioc == 0u)"),
+                        reboot.index("syscall_error(KOS_ENODEV)"))
+        self.assertLess(reboot.index("syscall_error(KOS_ENODEV)"),
+                        reboot.index("frame.op = KIOC_OP_COMMAND"))
+        self.assertLess(reboot.index("frame.arg0 = IOC_CMD_RESET"),
+                        reboot.index("ipc_nucleus_call(ioc, &frame)"))
+        self.assertLess(reboot.index("ipc_nucleus_call(ioc, &frame)"),
+                        reboot.index("syscall_error(KOS_EIO)"))
 
 
 class TestEventTimerDeadlines(unittest.TestCase):
@@ -694,8 +708,6 @@ class TestBeatBoardCheck(unittest.TestCase):
                         loop.index("timer_event(event_handle, 0u)"))
 
 
-@unittest.skipUnless(os.path.exists(IMAGE_PATH),
-                     "run make fs-selftest to build the image")
 class EventsReplayMixin:
     """The fs image's event program, driven from the monitor.
 
@@ -763,10 +775,9 @@ class EventsReplayMixin:
         read off the stack when it was entered).  Common-memory symbols
         are
         unique; the program's own image shares its addresses with the
-        nucleus (mode 11 shows bank 7 over 0000h-5FFFh), so those two are
-        conditioned on the mapping the delivery itself selects: the
-        trampoline runs in the application mode over the program's bank,
-        the post in OS mode.
+        nucleus, so those two hooks check native mapping identity: the
+        trampoline runs in the process's working DAT bank and the post
+        in the nucleus's system DAT bank.
         """
         common = {self.syms["_kos_event_irq_exit"]: "deliver",
                   self.syms["_kos_event_syscall_exit"]: "check",
@@ -776,29 +787,56 @@ class EventsReplayMixin:
         handler = self.app_symbols()["_events_on_timer"]
         depth = 0
         return_to = 0
+        owner = None
         log = []
+        identity = {"handler_virtual_hits": 0, "return_virtual_hits": 0,
+                    "handler_rejected_hits": 0, "return_rejected_hits": 0}
+        with open(os.path.join(ROOT, IMAGE_SUBDIR, "sys", "user", "events.exe"),
+                  "rb") as handle:
+            executable = handle.read()
+        header = exepack.parse_header(executable)
+        payload = executable[header["header_size"]:]
+        handler_bytes = payload[handler - 0x100:handler - 0x100 + 32]
+
+        def app_here(step, address):
+            return (owner is not None and step.mapper.map_enable and
+                    step.mapper.dat_bank == 1 and
+                    step.mapper.physical(address) ==
+                    (owner[address >> 13] << 13) + (address & 0x1FFF))
 
         def record(step):
-            nonlocal depth, return_to
+            nonlocal depth, return_to, owner
+            if step.pc == trampoline and step.mapper.dat_bank == 1 and owner is None:
+                if bytes(step.rd(handler + i) for i in range(32)) == handler_bytes:
+                    owner = tuple(step.mapper.entries[8:16])
+            if step.pc == handler:
+                identity["handler_virtual_hits"] += 1
+                if not app_here(step, handler):
+                    identity["handler_rejected_hits"] += 1
             if depth > 0 and step.pc == return_to:
+                identity["return_virtual_hits"] += 1
+                if not app_here(step, return_to):
+                    identity["return_rejected_hits"] += 1
+            if depth > 0 and step.pc == return_to and app_here(step, return_to):
                 # The instruction after the trampoline's call: this
                 # delivery's handler is done and the restore is next.  A
                 # delivery inside the handler nests, so the depth is what
                 # tells the two returns apart.
                 depth -= 1
                 log.append((step.tstates, "handler-exit"))
-            elif step.pc == handler:
+            elif step.pc == handler and app_here(step, handler):
                 if depth == 0:
                     return_to = step.rd16(step.sp)
                 depth += 1
                 log.append((step.tstates, "handler-enter"))
             kind = common.get(step.pc)
-            if kind is not None:
+            if kind is not None and step.mapper.physical(step.pc) == self.nucleus_address(step.pc):
                 log.append((step.tstates, kind))
             elif step.pc == trampoline:
-                if (step.latch & 0x18) == 0x10:
+                if app_here(step, trampoline):
                     log.append((step.tstates, "trampoline"))
-            elif step.pc == post and (step.latch & 0x18) == 0x18:
+            elif (step.pc == post and step.mapper.dat_bank == 0 and
+                  step.mapper.physical(post) == self.nucleus_address(post)):
                 log.append((step.tstates, "post"))
 
         start = len(z.sio_tx)
@@ -809,6 +847,8 @@ class EventsReplayMixin:
         transcript = bytes(z.sio_tx)[start:].decode("ascii", "replace")
         self.assertNotIn(FAIL, transcript)
         self.assertIn(PASS, transcript)
+        self.assertIsNotNone(owner)
+        self.watch_identity = dict(identity, owner_pages=list(owner))
         return transcript, log
 
     def cost_per_delivery(self, log, deliveries):
@@ -828,21 +868,19 @@ class EventsReplayMixin:
                              if kind == "trampoline"), deliveries)
         self.assertEqual(sum(1 for _, kind in log if kind == "unwind"),
                          deliveries)
-        cost = 0.0
+        spans = []
         seen = 0
-        irq = check = None
+        irq = None
         frames = []
         for when, kind in log:
             if kind == "deliver":
                 irq = when
-            elif kind == "check":
-                check = when
             elif kind == "trampoline":
                 self.assertIsNotNone(irq)
                 # The hand-off up to the trampoline's first instruction.
-                cost += when - irq
+                handoff = when - irq
                 irq = None
-                frames.append([when, None, None])
+                frames.append([when, None, None, handoff])
                 seen += 1
             elif kind == "handler-enter":
                 # Everything from the trampoline's entry to the handler's
@@ -853,16 +891,24 @@ class EventsReplayMixin:
             elif kind == "handler-exit":
                 frames[-1][2] = when
             elif kind == "unwind":
-                trampoline_when, save, exit_when = frames.pop()
-                self.assertIsNotNone(exit_when or check)
-                start = exit_when if exit_when is not None else check
-                cost += when - start + (save or 0.0)
-                check = None
+                trampoline_when, save, exit_when, handoff = frames.pop()
+                self.assertIsNotNone(save)
+                self.assertIsNotNone(exit_when)
+                start = exit_when
+                spans.append(dict(handoff=handoff, save=save,
+                                  restore=when - start,
+                                  handler=start - trampoline_when - save))
         self.assertEqual(seen, deliveries)
-        return cost / seen
+        self.assertEqual(sum(kind == "handler-enter" for _, kind in log), deliveries)
+        self.assertEqual(sum(kind == "handler-exit" for _, kind in log), deliveries)
+        self.assertEqual(frames, [])
+        self.assertEqual(len(spans), deliveries)
+        self.delivery_spans = spans
+        return sum(row["handoff"] + row["save"] + row["restore"]
+                   for row in spans) / seen
 
 
-@unittest.skipUnless(os.path.exists(IMAGE_PATH),
+@require(os.path.exists(IMAGE_PATH),
                      "run make fs-selftest to build the image")
 class TestEventDeadlineReplay(EventsReplayMixin, FsSelftestSimBase):
     """The deadline grid, on the machine where masking is realistic.
@@ -910,26 +956,24 @@ class TestEventDeadlineReplay(EventsReplayMixin, FsSelftestSimBase):
                              "the median post is off its deadline")
         self.assertLessEqual(max(errors), 16.0)
 
-        # The mechanism's own cost per delivery, in its three spans: the
-        # frame build and the hand-off into the trampoline (1,710), the
-        # trampoline's entry - its pushes and the argument-block save
-        # (2,568) - and the restore with the EVENT_RETURN gate and the
-        # unwind (4,129).  The handler's own body sits between the last
-        # two and is not counted: the buffered console made it large
-        # (about 8,300 T-states per delivery), and the older reading
-        # carried it because it measured the return side from the
-        # handler's last syscall.  The bound is the measurement plus a
-        # tenth.
+        # The native mechanism's three spans exclude the handler body.
+        # Pin their exact totals across the deterministic 50-delivery run.
         per_delivery = self.cost_per_delivery(log, deliveries)
+        totals = tuple(sum(row[key] for row in self.delivery_spans)
+                       for key in ("handoff", "save", "restore"))
+        # IRQ arrival phase contributes six 4203-T interruptions to the
+        # fifty 2091-T save spans. Restore spans are fifty 6503-T bases
+        # plus one 3748-T and two 3806-T timer IRQs; the deadline bounds
+        # above are phase-free.
+        self.assertEqual(totals, (92250, 129768, 336510))
+        self.assertEqual(per_delivery, sum(totals) / deliveries)
         share = per_delivery * 50.0 / TSTATES_PER_SECOND
-        self.assertLessEqual(per_delivery, 9250.0,
-                             "delivery costs %.0f T-states (%.1f%% at 50 Hz)"
-                             % (per_delivery, share * 100.0))
-        self.assertLessEqual(share, 0.05)
-        self.assertGreaterEqual(per_delivery, 1000.0)
+        print("events: native mechanism %.2f T/delivery, %.5f%% CPU at 50 Hz"
+              % (per_delivery, share * 100.0))
 
 
-@unittest.skipUnless(os.path.exists(IMAGE_PATH),
+
+@require(os.path.exists(IMAGE_PATH),
                      "run make fs-selftest to build the image")
 class TestEventDeliveryReplay(EventsReplayMixin, FsSelftestSimBase):
     """The delivery path on the card-peer machine: what any masking keeps.

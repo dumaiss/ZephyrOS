@@ -1,16 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS klibc: the multiplication helpers SDCC calls for the Z80.
-;
-;   __mulint    int x int (also unsigned): HL x DE, low 16 bits in DE
-;   __mulschar  signed char x signed char -> int:     A x L, result in DE
-;   __mulsuchar unsigned char A x signed char L -> int, result in DE
-;   __muluschar signed char A x unsigned char L -> int, result in DE
-;
-; sdcccall(1), the conventions of SDCC's own library (unsigned char x
-; unsigned char is generated inline).  One archive member: a program
-; links it only when it multiplies.  Shift-add from the multiplier's top
-; bit, 8 steps when it fits a byte, 16 otherwise.
-; -----------------------------------------------------------------------------
+; mul.asm: native SDK entry contracts and ordered implementation below.
 
 	.module kos_mul
 
@@ -21,6 +9,29 @@
 
 	.area _CODE
 
+; ----------------------------------------------------------------------
+; Routine: __mulint
+; Purpose:
+;   Compute low sixteen product bits by shift/add.
+; Entry:
+;   HL=multiplier,DE=multiplicand.
+; Exit:
+;   DE=low16product.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Shift-add8 or16iterations based on multiplier high byte; no
+;   validation/overflow flag contract. IX/IY and alternates untouched.
+; ----------------------------------------------------------------------
 __mulint::
 	ld	b,h
 	ld	c,l			; BC = multiplier, DE = multiplicand
@@ -54,6 +65,30 @@ kos_mul_byte_skip:
 	ex	de,hl
 	ret
 
+; ----------------------------------------------------------------------
+; Routine: __mulschar
+; Purpose:
+;   Sign-extend both byte operands before shared multiply.
+; Entry:
+;   A/L=8-bit operands: signed/signed, unsigned/signed, signed/unsigned
+;   respectively.
+; Exit:
+;   DE=16-bit product.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Sign/zero extend before shared shift-add core. No shared memory, mapping
+;   or IRQ changes.
+; ----------------------------------------------------------------------
 __mulschar::
 	ld	c,a			; BC = A, sign-extended
 	rla
@@ -66,6 +101,30 @@ __mulschar::
 	ld	d,a
 	jr	kos_mul16
 
+; ----------------------------------------------------------------------
+; Routine: __mulsuchar
+; Purpose:
+;   Zero-extend A and sign-extend L before shared multiply.
+; Entry:
+;   A/L=8-bit operands: signed/signed, unsigned/signed, signed/unsigned
+;   respectively.
+; Exit:
+;   DE=16-bit product.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Sign/zero extend before shared shift-add core. No shared memory, mapping
+;   or IRQ changes.
+; ----------------------------------------------------------------------
 __mulsuchar::
 	ld	c,a			; BC = A, zero-extended
 	ld	b,#0
@@ -76,6 +135,30 @@ __mulsuchar::
 	ld	d,a
 	jr	kos_mul16
 
+; ----------------------------------------------------------------------
+; Routine: __muluschar
+; Purpose:
+;   Sign-extend A and zero-extend L before shared multiply.
+; Entry:
+;   A/L=8-bit operands: signed/signed, unsigned/signed, signed/unsigned
+;   respectively.
+; Exit:
+;   DE=16-bit product.
+; Clobbers:
+;   AF, BC, DE, HL
+; Stack:
+;   Uses caller CALL/return stack; no local stack selection. Local pushes and
+;   callee cleanup are described in Entry/Exit and adjacent code.
+; Mapping:
+;   Code, referenced data and stack must be visible in current process
+;   mapping; no local DAT writes.
+; Interrupts:
+;   No local DI/EI or IM instruction; called target/service may have its own
+;   interrupt contract. Alternate registers are not locally touched.
+; Invariants:
+;   Sign/zero extend before shared shift-add core. No shared memory, mapping
+;   or IRQ changes.
+; ----------------------------------------------------------------------
 __muluschar::
 	ld	e,a			; DE = A, sign-extended
 	rla

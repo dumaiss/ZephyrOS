@@ -1,13 +1,10 @@
-/* KRES core: rebuild compaction (private).
- *
- * kres_compact rebuilds `path` in a temporary file and swaps names
- * (design §7.1), preserving live reservations by default, with
- * KRES_TIGHT dropping reserved slack and KRES_SEAL producing a sealed
- * container.  An interruption at any step leaves at least one complete
- * valid container, so there is no in-place variant.  The rebuild reads
- * the source catalog in name order, so every entry appends to the
- * target's catalog; abandoned resource and catalog extents are simply
- * not copied.
+/* KRES rebuild compaction. Construct a temporary container, rename original
+ * to recovery, promote temporary and remove recovery. Checked failures
+ * attempt cleanup with ignored secondary errors. Iterator errors suppressed
+ * by helpers and unexpected short payload reads are implementation
+ * limitations; this protocol is not an unconditional crash-safety or
+ * source-completeness guarantee. Provider rename/sync semantics govern
+ * physical durability.
  */
 
 #include "kres_internal.h"
@@ -18,8 +15,11 @@
 #define KRES_TEMP_SUFFIX '~'
 #define KRES_RECOVERY_SUFFIX '#'
 
-/* An appended name: the path plus one suffix character, in `out`
- * (bounded by `out_size`). */
+/**
+ * Append one suffix and NUL while checking out_size. A refusal can leave an
+ * unterminated copied prefix; path must be terminated and out independently
+ * writable.
+ */
 static int make_swap_name(char *out, unsigned int out_size,
 			  const char *path, char suffix)
 {
@@ -39,10 +39,23 @@ static int make_swap_name(char *out, unsigned int out_size,
 
 /* The swap and recovery spellings (static: two path buffers on the
  * stack would sit inside the copy loops). */
+/**
+ * Process-local bounded temporary compaction pathname; nonreentrant with
+ * another compaction.
+ */
 static char kres_swap_path[KRES_PATH_MAX];
+/**
+ * Process-local recovery compaction pathname; adapter mapping may
+ * truncate/collide names.
+ */
 static char kres_recovery_path[KRES_PATH_MAX];
 
-/* Stream one resource's live bytes into `out` (an open descriptor). */
+/**
+ * Read each live source chunk through shared staging and write it at the
+ * matching target offset. Fail on nonexact reads; prior output persists.
+ * Remaining byte counts narrow to uint 16 before the clamp, so large-range
+ * representability needs caller review.
+ */
 static int copy_bytes(kres_resource *in, kres_resource *out)
 {
 	uint32_t at = 0u;
@@ -76,7 +89,12 @@ static int copy_bytes(kres_resource *in, kres_resource *out)
 	return 0;
 }
 
-/* Copy every live resource under the chosen policy. */
+/**
+ * Iterate source names and create target reservations under the
+ * tight/default policy before copying bytes. Logical descriptors are closed
+ * on checked paths; a negative iterator result terminates the loop without
+ * propagation, a separate implementation limitation.
+ */
 static int copy_resources(kres_container *src, kres_container *dst,
 			  unsigned int flags)
 {
@@ -123,13 +141,29 @@ static int copy_resources(kres_container *src, kres_container *dst,
 	return 0;
 }
 
-/* Build the sealed form into `temp` straight from the source catalog. */
+/**
+ * Build a sealed target from source names and payloads, aborting the
+ * builder on checked errors. Negative iterator termination is not
+ * propagated; a nonnegative short payload read reaches fail with that
+ * nonnegative result. These limitations preclude an unconditional
+ * completeness guarantee.
+ *
+ * Implementation walkthrough:
+ * 1. Create the temporary sealed builder before enumerating source entries.
+ * 2. Copy each named resource; negative iterator termination is not
+ * propagated.
+ * 3. Read and write live bytes; a nonexact read takes fail with its
+ * original result.
+ * 4. Finalize the built output, or abort on a checked failure without
+ * removing it.
+ */
 static int seal_copy(kres_container *src, const char *temp)
 {
 	struct kres_iter it;
 	struct kres_info info;
 	int result;
 
+	/* Phase 1 — Create the temporary sealed builder before enumerating source entries. */
 	result = kres_build_begin(temp);
 	if (result < 0) {
 		return result;
@@ -138,6 +172,7 @@ static int seal_copy(kres_container *src, const char *temp)
 	if (result < 0) {
 		goto fail;
 	}
+	/* Phase 2 — Copy each named resource; negative iterator termination is not propagated. */
 	while (kres_iter_next(&it, &info) > 0) {
 		kres_resource in;
 		uint32_t at = 0u;
@@ -151,6 +186,7 @@ static int seal_copy(kres_container *src, const char *temp)
 			(void)kres_rclose(&in);
 			goto fail;
 		}
+	/* Phase 3 — Read and write live bytes; a nonexact read takes fail with its original result. */
 		while (at < in.used_bytes) {
 			uint16_t chunk = (uint16_t)(in.used_bytes - at);
 
@@ -176,17 +212,33 @@ static int seal_copy(kres_container *src, const char *temp)
 		}
 		(void)kres_rclose(&in);
 	}
+	/* Phase 4 — Finalize the built output, or abort on a checked failure without removing it. */
 	return kres_build_end();
 fail:
 	(void)kres_build_abort();
 	return result;
 }
 
+/**
+ * Build a temporary mutable/sealed container before swapping original to
+ * recovery and temporary to original. Checked failures attempt
+ * unlink/rename cleanup with ignored statuses; provider atomicity and
+ * helper error limitations prevent an unconditional recovery guarantee.
+ *
+ * Implementation walkthrough:
+ * 1. Validate policy and construct the bounded temporary path.
+ * 2. Build the requested temporary representation before any rename.
+ * 3. Prepare the recovery name only after temporary construction succeeds.
+ * 4. Rename original to recovery before promoting the temporary.
+ * 5. Promote output; attempt recovery rename on refusal and unlink recovery
+ * after success.
+ */
 int kres_compact(const char *path, unsigned int flags)
 {
 	kres_container src;
 	int result;
 
+	/* Phase 1 — Validate policy and construct the bounded temporary path. */
 	if (kres_io == (const struct kres_io *)0 || path == (const char *)0 ||
 	    (flags & ~(KRES_TIGHT | KRES_SEAL)) != 0u) {
 		return -KOS_EINVAL;
@@ -196,6 +248,7 @@ int kres_compact(const char *path, unsigned int flags)
 	if (result < 0) {
 		return result;
 	}
+	/* Phase 2 — Build the requested temporary representation before any rename. */
 	if ((flags & KRES_SEAL) != 0u) {
 		result = kres_open(&src, path, KRES_OPEN_READ);
 		if (result < 0) {
@@ -246,17 +299,20 @@ int kres_compact(const char *path, unsigned int flags)
 	}
 	/* The swap: original to the recovery name, the temp into place,
 	 * then the recovery file away. */
+	/* Phase 3 — Prepare the recovery name only after temporary construction succeeds. */
 	result = make_swap_name(kres_recovery_path, KRES_PATH_MAX, path,
 				KRES_RECOVERY_SUFFIX);
 	if (result < 0) {
 		(void)kres_io->unlink(kres_ctx, kres_swap_path);
 		return result;
 	}
+	/* Phase 4 — Rename original to recovery before promoting the temporary. */
 	result = kres_io->rename(kres_ctx, path, kres_recovery_path);
 	if (result < 0) {
 		(void)kres_io->unlink(kres_ctx, kres_swap_path);
 		return result;
 	}
+	/* Phase 5 — Promote output; attempt recovery rename on refusal and unlink recovery after success. */
 	result = kres_io->rename(kres_ctx, kres_swap_path, path);
 	if (result < 0) {
 		/* The recovery copy still holds the original. */

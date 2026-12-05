@@ -3,7 +3,6 @@
  * This is the single source of every error value a native syscall can
  * return in A.  The kernel includes it as "kos/errno.h"; user programs
  * include it through the SDK (docs/sdk.md).  Errors that are never
- * syscall-visible (the IOC transport-class codes) live in the
  * syscall-visible (the IOC transport-class codes) live in the IOC class
  * header drivers/include/ioc.h.
  *
@@ -44,5 +43,9 @@
 #define KOS_ESTALE    0x15 /* stale/removed object identity       */
 #define KOS_EXDEV     0x16 /* cross-filesystem operation          */
 #define KOS_EMFILE    0x17 /* descriptor/handle table exhausted   */
+
+/* SYS_EXEC of a program built for another CPU board (the EXE header's
+ * board field, docs/exe-format.md). */
+#define KOS_EBOARD    0x18 /* program built for another board     */
 
 #endif /* KOS_ERRNO_H */

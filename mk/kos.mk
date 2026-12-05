@@ -36,60 +36,45 @@
 #                       declarations (id/kind/input or area/bss_size); FILE
 #                       is a prerequisite and its payload `input` names
 #                       resolve against the program's object directory.
-#   FAR1..FAR4=SRC:SRC .. far-code sources (relative to DIR) compiled as far
-#                       segment n (n = 1..4): each is compiled with bank n
-#                       and --codeseg FAR<n>, so a `__banked` definition in
-#                       it emits `b_<fn> = <n>` (the id the caller's
-#                       `ld e,#b_<fn>` names) and its code lands in the
-#                       `_FAR<n>` area, linked at 8000h; the sources
-#                       themselves carry no bank pragma.
-#                       Without SEGMENTS= the rule declares one FAR_CODE
-#                       segment per option used, id n, area `_FAR<n>`; the
-#                       ids are the numbers a `__banked` definition emits
-#                       (`b_<fn>` = n), so the far segments are the
-#                       container's first rows (ids 1..k) and a program
-#                       that also declares DATA segments lists those after
-#                       them.  The packer checks the 7.2 link rule
-#                       (primary image, BSS and stack outside 8000h-BFFFh)
-#                       and the 16 KiB aperture limit, naming the
-#                       segment.
-#   RESIDENT=SRC:SRC    sources that stay resident in a placed program
-#                       (architecture 7.2): its event handlers, which
-#                       run wherever the program was interrupted.  Any
-#                       RESIDENT= or PLACE= makes the program placed.
-#   PLACE=MOD=ZONE:..   placement pins, colon separated: a program source
-#                       (by its name) or a library member (as
-#                       lib<name>.lib(<member>.rel)) to `resident`,
-#                       `home` or `farN`.  Written as is in the Makefile,
-#                       the parentheses included: the rule quotes each
-#                       pin for the shell.  A program whose code and data
-#                       do not fit its bank is placed without either:
-#                       tools/exeplace.py gives every object module a
-#                       zone and routes the calls between zones through
-#                       generated veneers (OBJDIR/place/placement.txt).
-#                       Code whose address is stored in data (a function
-#                       pointer in a program's tables) is resident, found
-#                       by the placer; the library members the SDK
-#                       declares below are resident in every placed
-#                       program that links the library.  A pin of such a
-#                       module to `home` or `farN` is refused.
-#   DATA1..DATA4=SRC:SRC  far-data sources (relative to DIR) compiled into
-#                       the areas `_DATA<n>` (their `const` objects) and
-#                       `_DATA<n>B` (their zeroed objects), the pair linked
-#                       at 8000h - image first, then BSS - as one mappable
-#                       DATA segment.  The program reaches it
-#                       with `farmap(n, &saved)`/`farunmap(saved)` while
-#                       the aperture is open, or by handle with
-#                       `xread`/`xwrite`.  The options are numbered 1..m
-#                       without gaps, and the generated rows follow the
-#                       far-code rows, in ascending n; a source with an
-#                       initialized non-`const` object is refused by the
-#                       packer, naming it.
-#   BLOBS=a.bin:b.bin   plain DATA payload files (relative to DIR, at most
-#                       32 KiB each) copied into the object directory and
-#                       declared as plain DATA rows after the `DATAn=`
-#                       rows, in the order given.  `blob(n)` returns the
-#                       n-th handle for `xread`.
+#   PLACE=MOD=SEG      pin a source or library member to a named segment
+#                       or `permanent`; calls across segments use veneers
+#   HEADROOM=N          permanent bytes the placer leaves unused (64)
+#   BLOBS=a.bin:b.bin   unbound DATA payload files, at most 32 KiB each;
+#                       blob(n) returns the n-th handle for xread
+#   ZONES=n=F+C:..      zones (Zephyr-80 Mk2 only; KOS_BOARD=mk1 is an
+#                       error): at most four `name=FIRST+COUNT[/code|/data]`
+#                       items, each COUNT logical pages from page FIRST
+#                       (pages 1-6), a DATA zone unless `/code`, ids 1..4 in
+#                       the order given.  The rule writes OBJDIR/zones.h,
+#                       on the program's include path: ZONE_<NAME> (the id
+#                       for xview), ZONE_<NAME>_BASE, ZONE_<NAME>_SIZE,
+#                       ZONE_<NAME>_USE and SEG_<NAME> for each segment.
+#                       The manifest declares the zones; the packer refuses
+#                       any primary area, the scratch or the stack in a zone
+#                       page, naming the zone.
+# Native layout options (FARn=, DATAn= and RESIDENT= are refused):
+#   OVERLAYS=n@z:..     named CODE segments, each in a declared CODE zone,
+#                       ids 1..k in order; PLACE=SRC=n puts a source there
+#   DATASEGS=n@z:..     named bound DATA segments (const tables and zeroed
+#                       objects), each in a declared DATA zone, ids after
+#                       the CODE segments; BLOBS= rows follow them.  An
+#                       item naming a CODE zone is a data-only CODE
+#                       segment (id after the OVERLAYS, before the DATA
+#                       segments): its sources' data, constants and zeroed
+#                       storage form its image, which the program shows
+#                       with ENTER of its view (sdk.md 6.6)
+#   PERMANENT=SRC:SRC   sources that stay permanent with their call closure
+#                       (event handlers); PLACE=MOD=permanent pins one
+#   PRIVATE=SRC:SRC     sources pinned to a CODE segment (PLACE=SRC=n) whose
+#                       data and constants link in that segment; a
+#                       reference to them from outside it is refused,
+#                       naming the symbol and the referrer
+#   STACK_TOP=ADDR      the stack's exclusive top (0xE000), in a permanent
+#                       page; the image and BSS lie below the stack
+#                       Every module is permanent or in a segment
+#                       (tools/exeplace.py --board=mk2, sdk.md 3); a plain
+#                       program too large for one permanent run gets a
+#                       complete plan (OBJDIR/place/placement.txt).
 #   STAGE=1             copy the packed program into $(KOS_MODULES)
 #                       (default: $(KOS_BUILD)/modules)
 #   INCLUDES=a:b        extra include roots (colon separated), for
@@ -102,7 +87,7 @@
 #                       archive built for that grid (KOS_TUI_GRIDS);
 #                       without it, 85x26 (libtui.lib)
 #
-# `make run` builds one program and runs it in the Zephyr-80 emulator
+# `make run` builds one program and runs it in the Zephyr-80 Mk2 emulator
 # (tools/exerun.py): it stages the program and its assets into a card
 # folder under 8.3 names, starts MAME on a KonaOS image with that folder as
 # the card, waits for the shell prompt and types `/fs/<NAME>.EXE`.  Nothing
@@ -131,6 +116,12 @@
 # -----------------------------------------------------------------------------
 
 KOS_SDK_ROOT ?= ..
+kos_empty :=
+kos_space := $(kos_empty) $(kos_empty)
+# The SDK and in-tree wrapper select Mk2; clients keep KOS_BOARD_MK2.
+-include $(KOS_SDK_ROOT)/mk/board.mk
+KOS_BOARD ?= mk2
+$(if $(filter $(KOS_BOARD),mk2),,$(error KOS_BOARD must be mk2, not "$(KOS_BOARD)"))
 # The libtui capacities: 85x26 is lib/libtui.lib (the default), every
 # other one lib/libtui_<grid>.lib.
 KOS_TUI_GRIDS := 85x26 128x35
@@ -158,11 +149,19 @@ KOS_RULES    ?= $(KOS_SDK_ROOT)/mk/kos.mk
 # when its code is reached through a pointer (an address stored in data, a
 # table of function pointers handed to another member), not for plain
 # calls.  libtui's mouse member is read through tui_mouse_hook; libkres's
-# adapters and catalog store are the tables handed to kres_install, and
-# kres_mut.rel's functions are installed as the read path's hooks.
+# adapters, catalog store and spans are the tables handed to kres_install
+# and kres_cache_catalog, kres_mut.rel's and kres_catalog.rel's functions
+# are installed as the read path's hooks, and kres_xmem.rel's loader
+# window is called through the load descriptor.  MEMBER@CALLER+CALLER
+# also names the members that call through MEMBER's pointers, and no
+# other: a placed Mk2 program may then pin MEMBER to a CODE segment, and
+# its callers go with it (sdk.md 3).  kres_catalog.rel's hooks are called
+# by kres_util.rel; kres_xmem.rel's span by kres_catalog.rel and its
+# window by kres_load.rel.
 KOS_POINTER_MEMBERS_tui  := tui_mouse.rel
 KOS_POINTER_MEMBERS_kres := kres_reader.rel kres_mut.rel kres_adapter.rel \
-	kres_adapter_mut.rel kres_cache_xmem.rel
+	kres_adapter_mut.rel kres_cache_xmem.rel \
+	kres_catalog.rel@kres_util.rel kres_xmem.rel@kres_load.rel+kres_catalog.rel
 
 SDCC    ?= sdcc
 SDASZ80 ?= sdasz80
@@ -180,13 +179,15 @@ EXE_LIBKOS ?= $(KOS_LIB)/libkos.lib
 EXE_LIB_DIR ?= $(KOS_LIB)
 EXE_RUNTIME ?=
 
-EXE_CFLAGS  := -mz80 -c --nostdinc --Werror -I$(EXE_ABI_ROOT) -I$(KOS_INCLUDE)
+EXE_CFLAGS  := -mz80 -c --nostdinc --Werror -I$(EXE_ABI_ROOT) -I$(KOS_INCLUDE) \
+	-DKOS_BOARD_MK2=1
 # Header prerequisites.  SDCC emits no dependency
 # files through this rule, and the SDK's include surface is exactly the
-# public ABI plus the SDK include root, so every program object depends on
-# that whole set (and on its own directory's headers): a stale program
-# object can then never mask a real failure.
-EXE_HEADERS := $(wildcard $(EXE_ABI_ROOT)/kos/*.h) $(wildcard $(KOS_INCLUDE)/*.h)
+# public ABI plus the SDK include root and its kos/ headers, so every
+# program object depends on that whole set (and on its own directory's
+# headers): a stale program object can then never mask a real failure.
+EXE_HEADERS := $(wildcard $(EXE_ABI_ROOT)/kos/*.h) $(wildcard $(KOS_INCLUDE)/*.h) \
+	$(wildcard $(KOS_INCLUDE)/kos/*.h)
 EXE_ASFLAGS := -I$(EXE_ABI_ROOT)
 
 # The program code base the ordinary layout uses: the SDK's gate-visible
@@ -195,7 +196,7 @@ EXE_ASFLAGS := -I$(EXE_ABI_ROOT)
 # CODEBASE explicitly.
 EXE_DEFAULT_CODEBASE := 0x015D
 
-# $(call exe_program,NAME,DIR,SOURCES,[OPT=VALUE ...])
+# $(call exe_program,NAME,DIR,SOURCES,[OPT=VALUE ...]): at most ten options
 define exe_program
 $(1)_SRC    := $$(addprefix $(2)/,$(3))
 $(1)_CSRC   := $$(filter %.c,$$($(1)_SRC))
@@ -204,53 +205,36 @@ $(1)_OBJDIR := $$(EXE_USER_ROOT)/$(1)
 $(1)_COBJS  := $$(addprefix $$($(1)_OBJDIR)/,$$(patsubst %.c,%.rel,$$(notdir $$($(1)_CSRC))))
 $(1)_AOBJS  := $$(addprefix $$($(1)_OBJDIR)/,$$(patsubst %.asm,%.rel,$$(notdir $$($(1)_ASMSRC))))
 $(1)_OBJS   := $$($(1)_COBJS) $$($(1)_AOBJS)
-$(1)_HEADERS:= $$(EXE_HEADERS) $$(wildcard $(2)/*.h)
-$(1)_OPTS   := $(4) $(5) $(6) $(7) $(8) $(9)
-$(1)_RESIDENT := $$(foreach s,$$(subst :, ,$$(patsubst RESIDENT=%,%,$$(filter RESIDENT=%,$$($(1)_OPTS)))),$$($(1)_OBJDIR)/$$(patsubst %.c,%.rel,$$(patsubst %.asm,%.rel,$$(notdir $$(s)))))
+$(1)_OPTS   := $(4) $(5) $(6) $(7) $(8) $(9) $(10) $(11) $(12) $(13)
+# The data zones (ZONES=): the generated zones.h is a header of every
+# program object, and the option reaches the placer and the manifest.
+$(1)_ZONES  := $$(patsubst ZONES=%,%,$$(filter ZONES=%,$$($(1)_OPTS)))
+# The Zephyr-80 Mk2 layout options: named segments, permanent roots and
+# the stack top.  The Zephyr-80 far layout (FARn=, DATAn=, RESIDENT=) is
+# refused there, naming its Mk2 spelling.
+$(1)_OVERLAYS := $$(patsubst OVERLAYS=%,%,$$(filter OVERLAYS=%,$$($(1)_OPTS)))
+$(1)_DATASEGS := $$(patsubst DATASEGS=%,%,$$(filter DATASEGS=%,$$($(1)_OPTS)))
+$(1)_STACKTOP := $$(patsubst STACK_TOP=%,%,$$(filter STACK_TOP=%,$$($(1)_OPTS)))
+$(1)_PRIVATE := $$(patsubst %,$$($(1)_OBJDIR)/%.rel,$$(basename $$(notdir $$(subst :, ,$$(patsubst PRIVATE=%,%,$$(filter PRIVATE=%,$$($(1)_OPTS)))))))
+$$(foreach n,1 2 3 4,$$(if $$(filter FAR$$(n)=%,$$($(1)_OPTS)),$$(error $(1): FAR$$(n)= is the Zephyr-80 far layout; on Zephyr-80 Mk2 declare a CODE zone and a named overlay: ZONES=exec=4+2/code OVERLAYS=far$$(n)@exec PLACE=<source>=far$$(n))))
+$$(foreach n,1 2 3 4,$$(if $$(filter DATA$$(n)=%,$$($(1)_OPTS)),$$(error $(1): DATA$$(n)= is the Zephyr-80 far layout; on Zephyr-80 Mk2 declare a DATA zone and a bound DATA segment: ZONES=<zone>=F+C/data DATASEGS=data$$(n)@<zone> PLACE=<source>=data$$(n))))
+$$(if $$(filter RESIDENT=%,$$($(1)_OPTS)),$$(error $(1): RESIDENT= is the Zephyr-80 layout; on Zephyr-80 Mk2 write PERMANENT=$$(patsubst RESIDENT=%,%,$$(filter RESIDENT=%,$$($(1)_OPTS)))))
+$(1)_ZONESH := $$(if $$($(1)_ZONES),$$($(1)_OBJDIR)/zones.h,)
+$(1)_HEADERS:= $$(EXE_HEADERS) $$(wildcard $(2)/*.h) $$($(1)_ZONESH)
+$(1)_RESIDENT := $$(foreach s,$$(subst :, ,$$(patsubst PERMANENT=%,%,$$(filter PERMANENT=%,$$($(1)_OPTS)))),$$($(1)_OBJDIR)/$$(patsubst %.c,%.rel,$$(patsubst %.asm,%.rel,$$(notdir $$(s)))))
 $(1)_PINS   := $$(foreach p,$$(subst :, ,$$(patsubst PLACE=%,%,$$(filter PLACE=%,$$($(1)_OPTS)))),$$(if $$(findstring .lib,$$(p)),$$(p),$$($(1)_OBJDIR)/$$(basename $$(word 1,$$(subst =, ,$$(p)))).rel=$$(word 2,$$(subst =, ,$$(p)))))
+$(1)_HEADROOM := $$(if $$(filter HEADROOM=%,$$($(1)_OPTS)),--headroom=$$(patsubst HEADROOM=%,%,$$(filter HEADROOM=%,$$($(1)_OPTS))),)
 $(1)_STACK  := $$(if $$(filter STACK=%,$$($(1)_OPTS)),$$(patsubst STACK=%,%,$$(filter STACK=%,$$($(1)_OPTS))),256)
 $(1)_SCRATCH:= $$(if $$(filter SCRATCH=%,$$($(1)_OPTS)),$$(patsubst SCRATCH=%,%,$$(filter SCRATCH=%,$$($(1)_OPTS))),kos_scratch:16)
 $(1)_SCRATCHARG := $$(if $$($(1)_SCRATCH), --scratch $$($(1)_SCRATCH),)
 $(1)_SEGMENTS := $$(if $$(filter SEGMENTS=%,$$($(1)_OPTS)),$$(patsubst SEGMENTS=%,%,$$(filter SEGMENTS=%,$$($(1)_OPTS))),)
-# The far code segments this program declares: one per FAR<n>= option
-# used, ascending, so segment n is always the `_FAR<n>` area.  A program with a far BSS, or with an id/area layout of its own,
-# declares its segments through SEGMENTS= instead.
-$(1)_FARIDS := $$(strip $$(foreach n,1 2 3 4,$$(if $$(filter FAR$$(n)=%,$$($(1)_OPTS)),$$(n),)))
-# One "id:source" spec per far source, in option order, and the object each
-# compiles to: $(OBJDIR)/far<id>/<base>.rel, so a far source can never
-# collide with a primary object and each id owns its own flags.
-$(1)_FARSPECS := $$(foreach n,$$($(1)_FARIDS),$$(foreach s,$$(subst :, ,$$(patsubst FAR$$(n)=%,%,$$(filter FAR$$(n)=%,$$($(1)_OPTS)))),$$(n):$$(s)))
-$(1)_FARSRC := $$(foreach spec,$$($(1)_FARSPECS),$$(word 2,$$(subst :, ,$$(spec))))
-$(1)_FAROBJS := $$(foreach spec,$$($(1)_FARSPECS),$$($(1)_OBJDIR)/far$$(word 1,$$(subst :, ,$$(spec)))/$$(patsubst %.c,%.rel,$$(patsubst %.asm,%.rel,$$(notdir $$(word 2,$$(subst :, ,$$(spec)))))))
-$(1)_FARSTAMP := $$($(1)_OBJDIR)/far.stamp
-# The far-data segments this program declares: one per DATA<n>= option
-# used, and they are numbered 1..m without gaps - `farmap(n)` and `blob(n)`
-# count the container's DATA rows in id order, so a gap would rename a
-# segment.
-$(1)_DATAIDS := $$(strip $$(foreach n,1 2 3 4,$$(if $$(filter DATA$$(n)=%,$$($(1)_OPTS)),$$(n),)))
-$$(if $$(and $$($(1)_DATAIDS),$$(filter-out $$(wordlist 1,$$(words $$($(1)_DATAIDS)),1 2 3 4),$$($(1)_DATAIDS))),$$(error $(1): DATA<n>= sources are numbered 1..m without gaps, got '$$($(1)_DATAIDS)'))
-# One "id:source" spec per far-data source and the object each compiles to:
-# $(OBJDIR)/data<id>/<base>.rel, so a far-data source can never collide
-# with a primary or far-code object.
-$(1)_DATASPECS := $$(foreach n,$$($(1)_DATAIDS),$$(foreach s,$$(subst :, ,$$(patsubst DATA$$(n)=%,%,$$(filter DATA$$(n)=%,$$($(1)_OPTS)))),$$(n):$$(s)))
-$(1)_DATASRC := $$(foreach spec,$$($(1)_DATASPECS),$$(word 2,$$(subst :, ,$$(spec))))
-$(1)_DATAOBJS := $$(foreach spec,$$($(1)_DATASPECS),$$($(1)_OBJDIR)/data$$(word 1,$$(subst :, ,$$(spec)))/$$(patsubst %.c,%.rel,$$(notdir $$(word 2,$$(subst :, ,$$(spec))))))
-$(1)_DATASTAMP := $$($(1)_OBJDIR)/data.stamp
-# The area-order object the far-data pairs need: sdldz80 concatenates an
-# unbased area after the area declared before it, so the BSS area must
-# follow its image area in the first input file's area order.  Linked
-# first, an empty object that declares nothing but the areas is enough and
-# the primary `_CODE`/`_DATA` order is preserved.
-$(1)_ORDERREL := $$(if $$($(1)_DATAIDS),$$($(1)_OBJDIR)/kos_order.rel,)
-$(1)_ORDERASM := $$($(1)_OBJDIR)/kos_order.asm
 # The BLOBS payload files: copied into the object directory (the packer
 # resolves `input` against it) under `blobs/`, so the manifest never names
 # a path outside the build and a payload edit rebuilds the program.
 $(1)_BLOBSPECS := $$(foreach opt,$$(filter BLOBS=%,$$($(1)_OPTS)),$$(patsubst BLOBS=%,%,$$(opt)))
 $(1)_BLOBRELS := $$(subst :, ,$$($(1)_BLOBSPECS))
 $(1)_BLOBCOPIES := $$(addprefix $$($(1)_OBJDIR)/blobs/,$$($(1)_BLOBRELS))
-$(1)_SEGDECL := $$(if $$(or $$($(1)_FARIDS),$$($(1)_DATAIDS),$$($(1)_BLOBRELS)),$$(if $$($(1)_SEGMENTS),,$$($(1)_OBJDIR)/$(1).seg.json),)
-$(1)_SEGARGSRC := $$(if $$($(1)_SEGMENTS),$$($(1)_SEGMENTS),$$($(1)_SEGDECL))
+$(1)_SEGARGSRC := $$($(1)_SEGMENTS)
 $(1)_SEGMENTSARG := $$(if $$($(1)_SEGARGSRC), --segments $$($(1)_SEGARGSRC),)
 $(1)_SEGMENTSDEP := $$(if $$($(1)_SEGARGSRC), $$($(1)_SEGARGSRC),)
 $(1)_ENTRY  := $$(if $$(filter ENTRY=%,$$($(1)_OPTS)),$$(patsubst ENTRY=%,%,$$(filter ENTRY=%,$$($(1)_OPTS))),kos_entry)
@@ -263,7 +247,8 @@ $(1)_CODEBASE := $$(if $$(filter CODEBASE=%,$$($(1)_OPTS)),$$(patsubst CODEBASE=
 $(1)_NOCRT0 := $$(if $$(filter NO_CRT0=1,$$($(1)_OPTS)),1,)
 $(1)_STAGE  := $$(if $$(filter STAGE=1,$$($(1)_OPTS)),1,)
 $(1)_INC    := $$(if $$(filter INCLUDES=%,$$($(1)_OPTS)),$$(patsubst INCLUDES=%,%,$$(filter INCLUDES=%,$$($(1)_OPTS))),)
-$(1)_INCFLAGS := $$(patsubst %, -I%,$$(subst :, ,$$($(1)_INC)))
+$(1)_INCFLAGS := $$(patsubst %, -I%,$$(subst :, ,$$($(1)_INC))) \
+	$$(if $$($(1)_ZONES), -I$$($(1)_OBJDIR),)
 $(1)_GRID   := $$(patsubst TUI_GRID=%,%,$$(filter TUI_GRID=%,$$($(1)_OPTS)))
 $$(if $$($(1)_GRID),$$(if $$(filter $$($(1)_GRID),$$(KOS_TUI_GRIDS)),,$$(error $(1): TUI_GRID=$$($(1)_GRID) is not one of $$(KOS_TUI_GRIDS))))
 $(1)_LIBS   := $$(if $$(filter LIBS=%,$$($(1)_OPTS)),$$(patsubst LIBS=%,%,$$(filter LIBS=%,$$($(1)_OPTS))),)
@@ -271,7 +256,7 @@ $(1)_LIBFILES := $$(foreach name,$$(subst :, ,$$($(1)_LIBS)),$$(EXE_LIB_DIR)/lib
 # The members the SDK declares reached through function pointers, named as
 # the placer names a library module: lib<name>.lib(<member>.rel).
 $(1)_DECLARED := $$(foreach name,$$(subst :, ,$$($(1)_LIBS)),$$(foreach m,$$(KOS_POINTER_MEMBERS_$$(name)),--declared=lib$$(if $$(and $$(filter tui,$$(name)),$$(filter-out 85x26,$$($(1)_GRID))),tui_$$($(1)_GRID),$$(name)).lib($$(m))))
-$(1)_LINKOBJS := $$($(1)_ORDERREL) $$(if $$($(1)_NOCRT0),,$$(EXE_CRT0)) $$(EXE_RUNTIME) $$($(1)_OBJS) $$($(1)_FAROBJS) $$($(1)_DATAOBJS)
+$(1)_LINKOBJS := $$(if $$($(1)_NOCRT0),,$$(EXE_CRT0)) $$(EXE_RUNTIME) $$($(1)_OBJS)
 $(1)_EXE    := $$(EXE_USER_ROOT)/$(1).exe
 KOS_PROGRAMS += $(1)
 
@@ -284,87 +269,22 @@ $(1): $$($(1)_EXE)
 $$($(1)_OBJDIR):
 	mkdir -p $$@
 
+ifneq ($$($(1)_ZONES),)
+# zones.h is rewritten only when the ZONES= text gives another header, so
+# it runs every time and rebuilds its users only after a change.
+.PHONY: $$($(1)_ZONESH).force
+$$($(1)_ZONESH): $$($(1)_ZONESH).force | $$($(1)_OBJDIR)
+	$(KOS_PYTHON) $$(KOS_TOOLS)/exepack.py zones '$$($(1)_ZONES)' $$@ \
+	    $$(if $$($(1)_OVERLAYS),--overlays '$$($(1)_OVERLAYS)',) \
+	    $$(if $$($(1)_DATASEGS),--datasegs '$$($(1)_DATASEGS)',)
+endif
+
 $$($(1)_COBJS): $$($(1)_OBJDIR)/%.rel: $(2)/%.c $$($(1)_HEADERS) \
 		| $$($(1)_OBJDIR)
 	$(SDCC) $(EXE_CFLAGS) --constseg RCONST $$($(1)_INCFLAGS) -I $(2) -c $$< -o $$@
 
 $$($(1)_AOBJS): $$($(1)_OBJDIR)/%.rel: $(2)/%.asm | $$($(1)_OBJDIR)
 	$(SDASZ80) $(EXE_ASFLAGS) $$($(1)_INCFLAGS) -I$(2) -o $$@ $$<
-
-# Far-code objects: one recipe compiles every FAR<n>=
-# source with its own segment's flags - bank n first, then the area, so
-# the module lands in `_FAR<n>` and every `__banked` definition in it
-# emits `b_<fn> = n`.  A far .asm source opens `.area _FAR<n>` itself
-# (and sets its own `b_<fn>` when it defines a banked entry).
-# The stamp is the one target make knows: the objects below hang off it
-# order-only, so a source edit recompiles the program's far code and
-# nothing else.
-$$($(1)_FARSTAMP): $$(addprefix $(2)/,$$($(1)_FARSRC)) $$($(1)_HEADERS) \
-		$$(KOS_RULES) | $$($(1)_OBJDIR)
-	@for spec in $$($(1)_FARSPECS); do \
-	  n=$$$${spec%%:*}; src=$$$${spec#*:}; \
-	  mkdir -p $$($(1)_OBJDIR)/far$$$$n; \
-	  base=$$$${src##*/}; base=$$$${base%.*}; \
-	  obj=$$($(1)_OBJDIR)/far$$$$n/$$$$base; \
-	  case $$$$src in \
-	    *.c) $(SDCC) $(EXE_CFLAGS) -bo $$$$n --codeseg FAR$$$$n \
-			$$($(1)_INCFLAGS) -I $(2) -c $(2)/$$$$src -o $$$$obj.rel || exit 1 ;; \
-	    *.asm) $(SDASZ80) $(EXE_ASFLAGS) $$($(1)_INCFLAGS) -I$(2) \
-			-o $$$$obj.rel $(2)/$$$$src || exit 1 ;; \
-	    *) echo "unknown far source $$$$src" >&2; exit 1 ;; \
-	  esac; \
-	done
-	touch $$@
-
-ifneq ($$($(1)_FAROBJS),)
-$$($(1)_FAROBJS): | $$($(1)_FARSTAMP)
-endif
-
-# Far-data objects: every DATA<n>= source is compiled with
-# its own pair of areas - `--constseg DATA<n>` for the `const` objects and
-# `--dataseg DATA<n>B` for the zeroed ones - so one segment holds the
-# table followed by its zeroed variables.  C only: the areas are named by
-# the compiler flags, and a source that needs its own layout uses
-# SEGMENTS=.
-ifneq ($$($(1)_DATASPECS),)
-$$($(1)_DATASTAMP): $$(addprefix $(2)/,$$($(1)_DATASRC)) $$($(1)_HEADERS) \
-		$$(KOS_RULES) | $$($(1)_OBJDIR)
-	@for spec in $$($(1)_DATASPECS); do \
-	  n=$$$${spec%%:*}; src=$$$${spec#*:}; \
-	  mkdir -p $$($(1)_OBJDIR)/data$$$$n; \
-	  base=$$$${src##*/}; base=$$$${base%.*}; \
-	  obj=$$($(1)_OBJDIR)/data$$$$n/$$$$base; \
-	  case $$$$src in \
-	    *.c) $(SDCC) $(EXE_CFLAGS) --constseg DATA$$$$n \
-			--dataseg DATA$$$${n}B $$($(1)_INCFLAGS) -I $(2) \
-			-c $(2)/$$$$src -o $$$$obj.rel || exit 1 ;; \
-	    *) echo "$(1): DATA$$$${n}= source $$$$src is not a .c file" >&2; \
-	       exit 1 ;; \
-	  esac; \
-	done
-	touch $$@
-
-$$($(1)_DATAOBJS): | $$($(1)_DATASTAMP)
-
-# The area-order object: `_CODE` and `_DATA` first (the primary chain,
-# unchanged), then the far-code areas and each far-data pair, BSS area
-# immediately after its image area.  Declaring them first fixes both the
-# linker's concatenation order and the order sdldz80 writes the record
-# streams of the areas that share 8000h, which the packer reads back.
-$$($(1)_ORDERASM): $$(KOS_RULES) | $$($(1)_OBJDIR)
-	{ \
-	  printf '%s\n' '	.module kos_order' '	.area _CODE' '	.area _RCONST' '	.area _DATA'; \
-	  for n in $$($(1)_FARIDS); do \
-	    printf '%s\n' "	.area _FAR$$$${n}"; \
-	  done; \
-	  for n in $$($(1)_DATAIDS); do \
-	    printf '%s\n' "	.area _DATA$$$${n}" "	.area _DATA$$$${n}B"; \
-	  done; \
-	} > $$@
-
-$$($(1)_ORDERREL): $$($(1)_ORDERASM)
-	$(SDASZ80) $(EXE_ASFLAGS) -o $$@ $$<
-endif
 
 # BLOBS payload files: copied into the object directory, so the manifest
 # names a file the packer finds next to the link products and `make` sees
@@ -373,30 +293,6 @@ $$($(1)_OBJDIR)/blobs/%: $(2)/% $$(KOS_RULES) | $$($(1)_OBJDIR)
 	@mkdir -p $$(dir $$@)
 	cp $$< $$@
 
-ifneq ($$($(1)_SEGDECL),)
-# The generated segment declaration: every row the rules own, in the order
-# the loader expects - the far-code segments first (ids 1..k, the numbers
-# `b_<fn>` emits), then one mappable DATA row per DATA<n>= option
-# (ascending n), then one plain DATA row per BLOBS file (in the order
-# given).  Regenerated when the rule changes, so a
-# layout edit is never masked by a stale file.
-$$($(1)_SEGDECL): $$(KOS_RULES) | $$($(1)_OBJDIR)
-	@printf '%s' '[' > $$@
-	@sep=''; id=1; for n in $$($(1)_FARIDS); do \
-	  printf '%s' "$$$$sep{\"id\": $$$$id, \"kind\": \"FAR_CODE\", \"area\": \"_FAR$$$${n}\", \"bss_size\": 0}" >> $$@; \
-	  sep=,; id=$$$$((id+1)); \
-	done; \
-	for n in $$($(1)_DATAIDS); do \
-	  printf '%s' "$$$$sep{\"id\": $$$$id, \"kind\": \"DATA\", \"flags\": 1, \"area\": \"_DATA$$$${n}\", \"bss_area\": \"_DATA$$$${n}B\"}" >> $$@; \
-	  sep=,; id=$$$$((id+1)); \
-	done; \
-	for f in $$($(1)_BLOBRELS); do \
-	  printf '%s' "$$$$sep{\"id\": $$$$id, \"kind\": \"DATA\", \"flags\": 0, \"input\": \"blobs/$$$${f}\", \"bss_size\": 0}" >> $$@; \
-	  sep=,; id=$$$$((id+1)); \
-	done
-	@printf '%s\n' ']' >> $$@
-endif
-
 $$($(1)_OBJDIR)/$(1).lk: $$($(1)_LINKOBJS) $$($(1)_LIBFILES) $$(EXE_LIBKOS) \
 		$$(KOS_RULES) | $$($(1)_OBJDIR)
 	{ \
@@ -404,8 +300,6 @@ $$($(1)_OBJDIR)/$(1).lk: $$($(1)_LINKOBJS) $$($(1)_LIBFILES) $$(EXE_LIBKOS) \
 	  printf '%s\n' '-i $$($(1)_OBJDIR)/$(1).ihx'; \
 	  printf '%s\n' '-b _KOS_SDK_DATA = $$($(1)_LOWBASE)'; \
 	  printf '%s\n' '-b _CODE = $$($(1)_CODEBASE)'; \
-	  $$(if $$($(1)_FARIDS),for n in $$($(1)_FARIDS); do printf '%s\n' "-b _FAR$$$$n = 0x8000"; done;,) \
-	  $$(if $$($(1)_DATAIDS),for n in $$($(1)_DATAIDS); do printf '%s\n' "-b _DATA$$$$n = 0x8000"; done;,) \
 	  printf '%s\n' $$($(1)_LINKOBJS); \
 	  $$(if $$($(1)_LIBFILES),for lib in $$($(1)_LIBFILES); do printf '%s\n' "-l $$$$lib"; done;,) \
 	  printf '%s\n' '-l $$(EXE_LIBKOS)'; \
@@ -415,23 +309,35 @@ $$($(1)_OBJDIR)/$(1).lk: $$($(1)_LINKOBJS) $$($(1)_LIBFILES) $$(EXE_LIBKOS) \
 # The placer turns the link script into the one actually run: the same
 # script for a program that fits its bank, else the placed objects, the
 # veneers and the zone bases (tools/exeplace.py).
-$$($(1)_OBJDIR)/$(1).link: $$($(1)_OBJDIR)/$(1).lk $$(KOS_TOOLS)/exeplace.py
+$$($(1)_OBJDIR)/$(1).link: $$($(1)_OBJDIR)/$(1).lk $$(KOS_TOOLS)/exeplace.py \
+		$$($(1)_ZONESH)
 	$(KOS_PYTHON) $$(KOS_TOOLS)/exeplace.py link $$< $$($(1)_OBJDIR)/place \
 	    $$($(1)_STACK) $$($(1)_RESIDENT) $$(foreach p,$$($(1)_PINS),'$$(p)') \
-	    $$(foreach d,$$($(1)_DECLARED),'$$(d)')
+	    $$(foreach d,$$($(1)_DECLARED),'$$(d)') $$($(1)_HEADROOM) \
+	    --board=mk2 \
+	    $$(if $$($(1)_ZONES),'--zones=$$($(1)_ZONES)',) \
+	    $$(if $$($(1)_OVERLAYS),'--overlays=$$($(1)_OVERLAYS)',) \
+	    $$(if $$($(1)_DATASEGS),'--datasegs=$$($(1)_DATASEGS)',) \
+	    $$(if $$($(1)_STACKTOP),--stack-top=$$($(1)_STACKTOP),) \
+	    $$(foreach p,$$($(1)_PRIVATE),'--private=$$(p)')
 	$(SDLDZ80) -f $$($(1)_OBJDIR)/place/placed.lk
 	touch $$@
 
-$$($(1)_OBJDIR)/$(1).json: $$($(1)_OBJDIR)/$(1).link $$($(1)_SEGMENTSDEP)
+$$($(1)_OBJDIR)/$(1).json: $$($(1)_OBJDIR)/$(1).link $$($(1)_SEGMENTSDEP) \
+		$$($(1)_ZONESH)
 	$(KOS_PYTHON) $$(KOS_TOOLS)/exemanifest.py $$($(1)_OBJDIR)/$(1).map $$@ \
 	    --name $(1).exe --entry $$($(1)_ENTRY) --stack $$($(1)_STACK) \
 	    $$($(1)_SCRATCHARG) $$($(1)_SEGMENTSARG) \
-	    --placement $$($(1)_OBJDIR)/place/placement.json
+	    --placement $$($(1)_OBJDIR)/place/placement.json \
+	    $$(if $$($(1)_ZONES),--zones '$$($(1)_ZONES)',) \
+	    --stack-top $$(or $$($(1)_STACKTOP),0xE000) \
+	    $$(if $$($(1)_BLOBRELS),--blobs $$(subst $$(kos_space),:,$$(addprefix blobs/,$$($(1)_BLOBRELS))),)
 
 $$($(1)_EXE): $$($(1)_OBJDIR)/$(1).json $$($(1)_BLOBCOPIES) \
 		$$(KOS_TOOLS)/exepack.py
 	$(KOS_PYTHON) $$(KOS_TOOLS)/exepack.py pack $$($(1)_OBJDIR)/$(1).json $$@ \
-	    --objdir $$($(1)_OBJDIR) --report $$($(1)_OBJDIR)/$(1).report.json
+	    --objdir $$($(1)_OBJDIR) --report $$($(1)_OBJDIR)/$(1).report.json \
+	    --board $(KOS_BOARD)
 	$(KOS_PYTHON) $$(KOS_TOOLS)/exepack.py validate $$@
 
 ifneq ($$($(1)_STAGE),)

@@ -1,7 +1,6 @@
 # KonaEdit for KonaOS. The packaged SDK is the only target build input.
 
-KOS_SDK_ARCHIVE ?= ../../build/kos-sdk-0.2.0.tar.gz
-KOS_SDK_ROOT ?= build/kos-sdk-0.2.0
+include ../sdk.mk
 KOS_SDK_HASH := $(shell sha256sum "$(KOS_SDK_ARCHIVE)" 2>/dev/null | cut -c1-64)
 KOS_SDK_STORED_HASH := $(shell sed -n '1p' build/.kos-sdk-sha256 2>/dev/null)
 KOS_SDK_READY := $(and $(wildcard $(KOS_SDK_ROOT)/mk/kos.mk),$(filter $(KOS_SDK_HASH),$(KOS_SDK_STORED_HASH)))
@@ -41,9 +40,15 @@ EXE_CFLAGS += --opt-code-size --max-allocs-per-node 50000
 # declares it reached through a function pointer).  The file layer, the dialog widgets and the init/shutdown member
 # are the cold modules; the store, the text walks, the drawing, the
 # history and the key decoder keep the resident room.
-KE_PLACE := PLACE=ke_file.c=far1:ke_widgets.c=far1:libtui.lib(tui_lifecycle.rel)=far1
+#
+# On Zephyr-80 Mk2 the same split is a CODE zone over pages 4-5 with two
+# segments: `ui` takes what the placer moves out of permanent code, the
+# cold modules are `cold`.
+KE_ZONES := ZONES=exec=4+2/code
+KE_OVERLAYS := OVERLAYS=ui@exec:cold@exec
+KE_PLACE := PLACE=ke_file.c=cold:ke_widgets.c=cold:libtui.lib(tui_lifecycle.rel)=cold
 
-$(eval $(call exe_program,kedit,src,main.c ke_store.c ke_platform.c ke_history.c ke_text.c ke_file.c ke_widgets.c ke_view.c ke_ui.c,STACK=1024,LIBS=tui,$(KE_PLACE)))
+$(eval $(call exe_program,kedit,src,main.c ke_store.c ke_platform.c ke_history.c ke_text.c ke_file.c ke_widgets.c ke_view.c ke_ui.c,STACK=1024,LIBS=tui,$(KE_PLACE),$(KE_ZONES),$(KE_OVERLAYS)))
 
 .PHONY: all clean test
 .DEFAULT_GOAL := all

@@ -1,12 +1,6 @@
-/* KonaOS SDK: the monotonic clock (the TIMER driver protocol).
- *
- * `/dev/timer` is the resident TIMER driver (the TIMER protocol class,
- * KOS_CLASS_TIMER): a free-running count of 25.6 µs units that wraps
- * after about 30.5 hours.  Elapsed times are unsigned differences, so
- * the wrap needs no special case for intervals shorter than the wrap.
- *
- * Return convention: a non-negative result, or the negated native error
- * code.
+/**
+ * timer.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_TIMER_H
@@ -15,23 +9,34 @@
 #include "kos/types.h"
 #include "kos/errno.h"
 
-/* Bind `/dev/timer` and return the handle, or the negated error
- * (-KOS_ENOENT when the namespace has no such name, -KOS_ENODEV when
- * the build publishes no timer driver). */
+/**
+ * Bind timer publication, require TIMER type, return owned handle or error.
+ * Wrong type attempts unbind ignoring result; caller releases handle.
+ */
 int timer_open(void);
 
-/* Read the current count into `*now`: 0 or a negative error. */
+/**
+ * Reject null now; descriptor-free NOW then copy four little-endian payload
+ * bytes only after nonnegative result. Return0 or negative error. Borrowed
+ * writable output and live timer handle required; driver snapshot can lag a
+ * pending IRQ.
+ */
 int timer_now(int handle, uint32_t *now);
 
-/* `counts` scaled to microseconds: counts * 25 + counts * 3 / 5, without
- * overflow while the elapsed time stays under about 71 minutes. */
+/**
+ * Convert counts to microseconds using25*counts+3*counts/5 with target
+ * unsigned32 intermediate wrap and truncation. Caller bounds elapsed interval
+ * to avoid overflow; no clock read.
+ */
 uint32_t timer_us(uint32_t counts);
 
-/* Wait for at least `us` microseconds by polling the clock: 0 when the
- * wait was served, the negated error when a reading failed, and
- * -KOS_ETIMEDOUT when the clock stops - a reading must move by one tick
- * (250 counts) within 100,000 consecutive readings, so a dead or frozen
- * clock never hangs the caller. */
+/**
+ * Read initial count then poll until unsigned elapsed reaches floor(us*5/128).
+ * Propagate timer errors; reset stall counter only after>=250counts and return
+ * ETIMEDOUT after100000reads without that progress. Conversion rounds DOWN, so
+ * not an at-least-us delay promise. Depends on live progressing clock;
+ * IRQ/service time is unbounded here.
+ */
 int timer_wait_us(int handle, uint32_t us);
 
 #endif /* KOS_SDK_TIMER_H */

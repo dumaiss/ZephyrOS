@@ -103,8 +103,16 @@ class PortTests(unittest.TestCase):
         handler = glue.split("static void on_frame", 1)[1].split(
             "unsigned int dk_input_poll", 1)[0]
         self.assertIn("input_pump();", handler)
-        self.assertIn("event_latch = aperture_open(cart_token)", handler)
-        self.assertIn("aperture_close(event_latch)", handler)
+        self.assertRegex(
+            handler, r"if \(count != 0u\) \{\s+input_pump\(\);\s+"
+            r"dk_in_event = 1u;\s+dk_frame\(\);\s+dk_in_event = 0u;")
+        self.assertRegex(
+            glue, r"xview\(\(unsigned int\)cart_handle, 0ul, CART_SIZE, "
+            r"ZONE_CART,\s+&cart\)")
+        self.assertIn("cart.ptr != (void *)0x8000u", glue)
+        self.assertIn("cart.length != CART_SIZE", glue)
+        self.assertLess(glue.index("vopen(&cart)"), glue.index("dk_run_game();"))
+        self.assertIn("vclose(&cart)", glue.split("dk_run_game();", 1)[1])
         self.assertIn("_dk_frame::", native)
         frame = native.split("_dk_frame::", 1)[1].split("\n\n", 1)[0]
         self.assertIn("call    0x852e", frame)

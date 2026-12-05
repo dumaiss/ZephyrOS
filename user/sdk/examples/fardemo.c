@@ -1,17 +1,8 @@
-/* KonaOS far-code SDK demo: the primary half.
- *
- * The simplest complete far-code program: `fardemo_far.c` is compiled
- * into the `_FAR1` area and linked at 8000h through the exe_program
- * FAR1= option, so it is segment 1, the packer proves the 7.2 link rule
- * (this image, its BSS and the whole stack stay outside 8000h-BFFFh), and
- * the far entry is called as plain C: it is `__banked`, so SDCC emits the
- * banked call and the SDK's trampoline maps the segment and restores the
- * previous latch.
- *
- * The far code prints its own line from a far-area buffer (a console
- * syscall whose buffer is the aperture) and calls back into primary code
- * (`fardemo_add`); it returns its latch byte, so this half proves which
- * bank ran the code.
+/* Native CODE-view SDK demo.
+ * fardemo_far.c is CODE segment `far` in zone `exec` (8000h).
+ * A banked C call activates its loader-prepared view; the segment prints
+ * from its own buffer and calls primary code. The returned first code
+ * byte proves which view was active; the primary page is zeroed here.
  */
 
 #include "kos.h"
@@ -29,8 +20,8 @@ int fardemo_add(int value)
 
 /* The far entry (fardemo_far.c, linked at 8000h as segment 1):
  * `__banked`, so a plain C call goes through the SDK trampoline, which
- * maps the segment the definition declared (FAR1=, id 1). */
-extern int fardemo_far_main(int seed, int unused) __banked;
+ * enters the prepared view for segment 1. */
+extern int fardemo_far_main(int seed, int token) __banked;
 
 int main(void)
 {
@@ -40,19 +31,29 @@ int main(void)
 
 	console_puts("fardemo: begin\r\n");
 
-	/* The aperture token of this program's own FAR_CODE segment.  The
-	 * page field P = 7 - bank is 2..7: it never names bank 6 or 7. */
-	token = segmap(SEGMENT);
-	if (token < 1) {
-		printf("fardemo: FAIL map %d\r\n", (unsigned int)token);
-		return 1;
+	/* The segment's object holds its code: its first byte is what the
+	 * zone shows while the far half runs. */
+	{
+		struct kos_seg_info info;
+		unsigned char first = 0u;
+
+		if (seginfo(SEGMENT, &info) != 0 ||
+		    info.kind != KOS_SEG_KIND_CODE ||
+		    xread(info.handle, 0ul, &first, 1u) != 1) {
+			console_puts("fardemo: FAIL segment\r\n");
+			return 1;
+		}
+		*(volatile unsigned char *)0x8000u = 0u;
+		token = first;
+		printf("fardemo: view %02x\r\n", (unsigned int)info.view);
 	}
 	printf("fardemo: token %02x\r\n", (unsigned int)token);
 
 	/* The banked call: a plain C call, mapped by the trampoline from
 	 * the id the definition declared.  The far entry prints its line,
-	 * calls primary code and returns (latch << 8) | (seed + 1). */
-	result = fardemo_far_main(SEED, 0);
+	 * calls primary code and returns (token in force << 8) |
+	 * (seed + 1). */
+	result = fardemo_far_main(SEED, token);
 	expected = ((unsigned int)token << 8) | (unsigned int)(SEED + 1);
 	if ((unsigned int)result != expected) {
 		printf("fardemo: FAIL call %04x\r\n",
@@ -61,7 +62,11 @@ int main(void)
 	}
 	printf("fardemo: far result %04x\r\n", (unsigned int)result);
 
-	/* The helper restored the latch: the aperture is closed again. */
+	/* The trampoline restored the zone to the program's own page. */
+	if (*(volatile unsigned char *)0x8000u != 0u) {
+		console_puts("fardemo: FAIL restore\r\n");
+		return 1;
+	}
 	console_puts("fardemo: PASS\r\n");
 	return 0;
 }

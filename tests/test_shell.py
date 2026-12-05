@@ -32,6 +32,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 import exepack  # noqa: E402
 import g6pack  # noqa: E402
 import ihx  # noqa: E402
+from cpu_fixture import flat_machine, flat_memory
 from z80sim import Z80, read_symbols  # noqa: E402
 
 RET = 0x1234
@@ -42,11 +43,11 @@ def signed(value):
     """A 16-bit DE result read back as the `int` the callee returned."""
     return value - 0x10000 if value >= 0x8000 else value
 
-SHELL_OBJDIR = os.path.join("build", "user", "shell")
+SHELL_OBJDIR = os.path.join("build-mk2", "sys", "user", "shell")
 SHELL_JSON = os.path.join(SHELL_OBJDIR, "shell.json")
 SHELL_MAP = os.path.join(SHELL_OBJDIR, "shell.map")
 SHELL_REPORT = os.path.join(SHELL_OBJDIR, "shell.report.json")
-SHELL_STAGED = os.path.join("build", "modules", "shell.exe")
+SHELL_STAGED = os.path.join("build-mk2", "sys", "modules", "shell.exe")
 
 # The shell's own members (one file per part) and the SDK members it has
 # no business in: the segment and extended-memory calls, and the
@@ -97,8 +98,8 @@ class ShellImage(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not os.path.exists(os.path.join(ROOT, SHELL_JSON)):
-            raise unittest.SkipTest("shell.exe has not been built")
-        manifest = exepack.load_manifest(os.path.join(ROOT, SHELL_JSON))
+            raise AssertionError("shell.exe has not been built")
+        manifest = exepack.load_manifest(os.path.join(ROOT, SHELL_JSON), board="mk2")
         ihx_path = os.path.join(ROOT, SHELL_OBJDIR, manifest["input"])
         cls.image = ihx.parse_ihx(Path(ihx_path).read_text())
         cls.manifest = manifest
@@ -106,9 +107,8 @@ class ShellImage(unittest.TestCase):
 
     def load(self):
         """A machine with the linked shell image in application bank 1."""
-        z = Z80(bytearray(b"\xff" * 0x10000), bytearray(b"\xff" * 0x10000))
-        z.latch = 0x11  # mode 10: the program runs over application bank 1
-        bank = z.banks[1]
+        z = flat_machine(bytes([0xFF]) * 0x10000)
+        bank = flat_memory(z)
         for address, byte in self.image.items():
             bank[address] = byte
         z.sp = STACK
@@ -403,6 +403,7 @@ class TestShellErrorTable(ShellImage):
         (0x15, "stale"),
         (0x16, "cross-device"),
         (0x17, "too many open"),
+        (0x18, "built for another board"),
     )
 
     def test_every_native_code_has_its_message(self):
@@ -414,7 +415,7 @@ class TestShellErrorTable(ShellImage):
 
     def test_an_unknown_code_reports_its_hex_value(self):
         z, bank = self.load()
-        for code in (0x00, 0x18, 0x42, 0xFF):
+        for code in (0x00, 0x19, 0x42, 0xFF):
             pointer = self.call(z, "_shell_strerror", hl=code)
             self.assertEqual(self.cstring(bank, pointer),
                              "error %02X" % code)
@@ -609,7 +610,7 @@ class TestShellArtifact(unittest.TestCase):
 
     def setUp(self):
         if not os.path.exists(os.path.join(ROOT, SHELL_REPORT)):
-            raise unittest.SkipTest("shell.exe has not been built")
+            raise AssertionError("shell.exe has not been built")
 
     def report(self):
         with open(os.path.join(ROOT, SHELL_REPORT)) as handle:

@@ -3,7 +3,7 @@ simulator.
 
 The image boots the resident-driver model: the recovery store lists the
 SIO, IOC, HID, V9958 and CONSOLE drivers in the manifest order, the
-nucleus driver loader places them in bank 6 and runs their boot tiers
+nucleus driver loader installs their native DAT domain and runs their boot tiers
 and inits, and the build-selected console driver - not a kernel binding
 and with no runtime fallback - forwards the console protocol to the
 input/output drivers its manifest names.  The production image is the
@@ -28,7 +28,7 @@ Coverage, all against those linked bytes:
 * ROMFS payload identity: the packed monitor artifact is stored
   byte-for-byte and the store's directory matches the image's manifest.
 
-Skipped when the image has not been built.
+The production image and its store are required prerequisites.
 """
 
 import hashlib
@@ -50,25 +50,25 @@ import romfspack  # noqa: E402
 # The packed monitor artifact (pinned by user/monitor/ and the tooling
 # tests; the store must deliver these exact bytes).  The identity moves
 # with every relink of the monitor or of the libkos members it links.
-MONITOR_SIZE = 6322
+MONITOR_SIZE = 6330
 MONITOR_SHA256 = (
-    "2981de27a2e35bca1f657eeda4898fdaae825128c1075048d108b793b282950f")
+    "5be2cc0b8fd33e586a53512a1ae9aa40d577ef150ef4d6189ed507d41422a3bf")
 
 # The monitor's visible rows, decoded from the V9958 trace.
 PROMPT = "Z80> "
 BANNER = "KonaOS native monitor"
-SYSINFO = "system: abi 01 app 10 os 18 common E000 kernel-bank 07 romfs 02"
+SYSINFO = "system: abi 01 app 00 os 00 common E000 kernel-bank 00 romfs 00"
 # The monitor runs as the shell's child here, so its rows name the child's
 # slot and bank (and no kernel-parent flag).
-PROCESS = "process: pid 1 bank 1 flags 0000"
-BANK_INFO = "bank: current 01 mask 7F"
+PROCESS = "process: pid 1 bank %d flags 0000"
+BANK_INFO = "bank: current 00 mask 01"
 # The executive's dispatch counters: nothing has been unexpected or
 # unclaimed, and the last source dispatched is the timer driver's tick
 # (IRQ_CTC2, 2), the one interrupt the production image runs while the
 # monitor waits for its input.
 IRQ_LINE = "irq: unexpected 0000 unclaimed 0000 last 02"
-PRODUCTION_DIR = "build"
-PRODUCTION_IMAGE = "konaos.bin"
+PRODUCTION_DIR = "build-mk2"
+PRODUCTION_IMAGE = "konaos-mk2.bin"
 
 # The driver images the production store carries, in manifest order, with
 # the endpoint class each registers.  The production CONSOLE driver is
@@ -123,7 +123,7 @@ class ConsoleReplayBase(ConsoleReplay, unittest.TestCase):
 
 
 class TestProductionImage(ConsoleReplayBase):
-    """`build/konaos.bin`: the store's drivers and the shell."""
+    """`build-mk2/konaos-mk2.bin`: the store's drivers and the shell."""
 
     def test_boot_lanes_and_driver_store(self):
         z = self.start()
@@ -134,7 +134,7 @@ class TestProductionImage(ConsoleReplayBase):
         # The early console prints its banner and nothing else: every
         # later line is produced through the console driver, so it
         # reaches the V9958 lane instead of the serial link.
-        for line in (b"KonaOS 0.0\r\n", b"platform: Zephyr-80\r\n",
+        for line in (b"KonaOS 0.0\r\n", b"platform: Zephyr-80 Mk2\r\n",
                      b"kernel entry: OK\r\n", b"serial: OK\r\n"):
             self.assertIn(line, sio)
         self.assertEqual(sio.count(b"\n"), 4, sio)
@@ -168,12 +168,13 @@ class TestProductionImage(ConsoleReplayBase):
         # `X` is the monitor's own exec path: a missing argument reports
         # its ARG error and an absent program the native code.
         self.type_line(z, b"monitor\r", PROMPT)
+        child_page = self.nucleus_bytes(z, self.syms["_kos_dat_images"] + 8, 1)[0]
         self.type_line(z, b"r\r", SYSINFO)
         self.type_line(z, b"X\r", "ERR: ARG")
         self.type_line(z, b"X /system/nosuch.exe\r", "ERR: 05")
         self.type_line(z, b"q\r", SHELL_PROMPT)
         trace = self.read_trace(z)
-        for line in (SYSINFO, PROCESS, BANK_INFO, IRQ_LINE):
+        for line in (SYSINFO, PROCESS % child_page, BANK_INFO, IRQ_LINE):
             self.assertIn(line, trace)
         self.assertEqual(trace.count(BANNER), 1)
         # The monitor was the shell's child: its exit is the shell's
@@ -197,11 +198,11 @@ class TestProductionImage(ConsoleReplayBase):
         self.assertTrue(peer.requests, "no command reached the peer")
 
     def test_store_payload_identity(self):
-        store = os.path.join(ROOT, PRODUCTION_DIR, "recovery.romfs")
+        store = os.path.join(ROOT, PRODUCTION_DIR, "sys", "recovery.romfs")
         entries = self.load_store(store)
         # The packed payloads are exactly the store manifest
         # tools/systemgen.py generated from systems/production.json.
-        manifest = os.path.join(ROOT, PRODUCTION_DIR, "store.json")
+        manifest = os.path.join(ROOT, PRODUCTION_DIR, "sys", "store.json")
         self.assertEqual(sorted(entries), sorted(self.manifest_names(
             manifest)))
         monitor = entries["monitor.exe"]["payload"]
@@ -210,12 +211,12 @@ class TestProductionImage(ConsoleReplayBase):
                          MONITOR_SHA256)
 
     def assert_driver_store(self):
-        manifest = self.manifest_names(os.path.join(ROOT, "build",
+        manifest = self.manifest_names(os.path.join(ROOT, "build-mk2", "sys",
                                                     "modules",
                                                     "drivers.man"))
         self.assertEqual(manifest, [name for name, _classes in DRIVER_SET])
         for name, classes in DRIVER_SET:
-            path = os.path.join(ROOT, "build", "modules", name)
+            path = os.path.join(ROOT, "build-mk2", "sys", "modules", name)
             with open(path, "rb") as handle:
                 info = modpack.parse_container(handle.read(), name)
             # The flat plan: one endpoint per protocol the image serves

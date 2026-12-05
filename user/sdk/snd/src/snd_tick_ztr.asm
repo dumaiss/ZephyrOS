@@ -24,8 +24,25 @@ SND_ZTR_UNDERRUN    = 6
 
 	.area _CODE
 
+; Routine: _snd_tick_ztr
+; Purpose: Bound elapsed HL to16, count excess, step active ZTR using BC-preserved loop then
+; flush. Exit: DE0; AF/BC/HL modified. No manual/ZVG links or reader callbacks; zero still
+; flushes pending output.
+; Entry: HL = unsigned elapsed ticks; initialized resident ZTR tables/channel/output state.
+; Exit: DE0; AF/BC/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Cap elapsed and account excess.
+; 2. Gate active ZTR and preserve BC loop count across calls.
+; 3. Flush pending shadow/batch even for elapsed zero.
 _snd_tick_ztr::
 	; HL = elapsed
+; Phase 1: Cap elapsed and account excess.
 	ld	de, #SND_TICK_CATCHUP_MAX
 	push	hl
 	or	a
@@ -44,6 +61,7 @@ _snd_tick_ztr::
 	ld	(_snd_overruns), hl
 	pop	hl
 	ld	hl, #SND_TICK_CATCHUP_MAX
+; Phase 2: Gate active ZTR and preserve BC loop count across calls.
 1$:
 	ld	c, l
 	ld	a, c
@@ -60,6 +78,7 @@ _snd_tick_ztr::
 	pop	bc
 	dec	c
 	jr	nz, 2$
+; Phase 3: Flush pending shadow/batch even for elapsed zero.
 3$:
 	call	_snd_output_flush
 	ld	de, #0

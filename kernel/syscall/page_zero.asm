@@ -15,7 +15,30 @@
 
 	.area _PAGE_ZERO (ABS)
 	.org 0x0030
-
+; ----------------------------------------------------------------------
+; Routine: _kos_rst30_vector
+; Purpose:
+;   Fixed-address RST30 vector forwarding to common syscall gate.
+; Entry:
+;   PC=0030h after RST30, caller return PC already pushed on caller stack;
+;   public syscall register ABI supplied by native caller.
+; Exit:
+;   Tail JP to common kos_syscall_entry; gate owns return/result contract.
+; Preserves:
+;   All registers/flags/SP/IFF in this stub.
+; Clobbers:
+;   None locally; common gate owns later effects.
+; Stack:
+;   No extra words beyond caller RST30 return PC; JP does not push.
+; Mapping:
+;   Executable native page zero at0030h, common target visible. No DAT write.
+; Interrupts:
+;   No DI/EI here; gate owns IFF capture and restoration.
+; Errors:
+;   No local validation; gate/body validate number and caller buffers.
+; Callers:
+;   Native RST30; emitted length exactly three bytes checked below.
+; ----------------------------------------------------------------------
 _kos_rst30_vector::
 	jp	kos_syscall_entry
 _kos_rst30_end::

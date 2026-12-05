@@ -84,6 +84,18 @@ _snd_rw_latch::
 
 	.area _CODE
 
+; Routine: _snd_load_ports
+; Purpose: Copy four card port bytes from HL info+4 into library storage. Entry: HL readable
+; ksound_info; Exit: ports initialized, HL retained; AF/BC/DE modified. Foreground setup before
+; descriptor initialization.
+; Entry: HL readable ksound_info; Exit: ports initialized, HL retained; AF/BC/DE modified.
+; Exit: ports initialized, HL retained; AF/BC/DE modified.
+; Preserves: HL, IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _snd_load_ports::
 	ld	de, #_snd_ports
 	ld	bc, #0x0404		; B = four ports, C = info offset
@@ -106,6 +118,18 @@ _snd_load_ports::
 	ret
 
 ; Unknown hardware, a muted desired state: the next flush rewrites all.
+; Routine: _snd_shadow_invalidate
+; Purpose: Clear chip validity, force desired attenuations to15 and noise toE0, clear force
+; flags and mark dirty. Entry: initialized descriptor page; Exit: next flush rewrites entire
+; card. AF/BC/DE/HL modified; no hardware output here.
+; Entry: initialized descriptor page; Exit: next flush rewrites entire card.
+; Exit: next flush rewrites entire card.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _snd_shadow_invalidate::
 	xor	a
 	ld	(_snd_all_valid), a
@@ -143,6 +167,18 @@ _snd_shadow_invalidate::
 
 ; Foreground control publishes desired+force. The voice-order walk applies it
 ; through the chip's noise descriptor inside the next tick.
+; Routine: _snd_noise_apply
+; Purpose: Publish desired noise and force/work flags for next engine walk. Entry: A=noise
+; voice, L=control; caller validates index/session/coupling. Exit: shared desired state changed;
+; AF/BC/DE/HL modified.
+; Entry: A=noise voice, L=control; caller validates index/session/coupling.
+; Exit: shared desired state changed; AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _snd_noise_apply::
 	ld	c, l
 	srl	a
@@ -174,6 +210,19 @@ _snd_noise_apply::
 ; port; BATCH: an append, a full batch sent first.  Clobbers A, BC, DE;
 ; keeps HL.
 ; ---------------------------------------------------------------------------
+; Routine: _desc_emit
+; Purpose: Emit one descriptor byte directly or append chip/value, sending a full batch first.
+; Entry: A=value, HL points within descriptor. Exit: HL retained, AF/BC/DE modified; output
+; errors are handled by batch invalidation, not returned.
+; Entry: A=value, HL points within descriptor.
+; Exit: HL retained, AF/BC/DE modified; output errors are handled by batch invalidation, not
+; returned.
+; Preserves: HL, IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _desc_emit:
 	ld	b, a
 	ld	a, l
@@ -217,6 +266,17 @@ _desc_batch:
 
 ; The slow validity check: Z when the descriptor's chip shadow is
 ; invalid (L = any field).  Keeps BC, HL.
+; Routine: _chip_invalid
+; Purpose: Inspect descriptor chip validity. Entry: HL within descriptor; Exit: Z means invalid.
+; Preserves BC/HL; AF/DE modified. No output or lifetime change.
+; Entry: HL within descriptor; Exit: Z means invalid.
+; Exit: Z means invalid.
+; Preserves: BC, HL, IX, IY and alternate registers.
+; Clobbers: AF, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _chip_invalid:
 	push	hl
 	ld	a, l
@@ -235,6 +295,18 @@ _chip_invalid:
 ; ---------------------------------------------------------------------------
 ; snd_put_atten: HL = descriptor base, A = attenuation 0..15.
 ; ---------------------------------------------------------------------------
+; Routine: snd_put_atten
+; Purpose: Store desired attenuation, compare valid shadow and output changed byte. Entry: HL
+; within descriptor, A=attenuation0..15. Exit: H retained; AF/BC/DE/L may change. Invalid shadow
+; defers output until full rewrite.
+; Entry: HL within descriptor, A=attenuation0.
+; Exit: H retained; AF/BC/DE/L may change.
+; Preserves: H (descriptor page), IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, L.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 snd_put_atten::
 	ld	c, a
 	ld	a, l
@@ -272,7 +344,25 @@ _atten_check:
 ; ---------------------------------------------------------------------------
 ; snd_put_period: HL = descriptor base, DE = the 10-bit period.
 ; ---------------------------------------------------------------------------
+; Routine: snd_put_period
+; Purpose: Store desired period, admit only valid chip shadow, compare pair, update shadow
+; before emitting latch then data. Entry: HL within tone descriptor, DE=10-bit period. Exit: H
+; retained; AF/BC/DE/L modified. BATCH sends may have partial hardware effects before failure
+; invalidates shadows.
+; Entry: HL within tone descriptor, DE=10-bit period.
+; Exit: H retained; AF/BC/DE/L modified.
+; Preserves: H (descriptor page), IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, L.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Locate desired register pair and store proposed period.
+; 2. Defer invalid-shadow output; otherwise compare/update shadow.
+; 3. Emit ordered latch/data directly or through batch.
 snd_put_period::
+; Phase 1: Locate desired register pair and store proposed period.
 	ld	a, l
 	and	#0xF0
 	or	#VD_DESIRED_REG
@@ -285,6 +375,7 @@ snd_put_period::
 	inc	bc
 	ld	a, d
 	ld	(bc), a
+; Phase 2: Defer invalid-shadow output; otherwise compare/update shadow.
 	ld	a, (_snd_all_valid)
 	or	a
 	jr	nz, 1$
@@ -315,6 +406,7 @@ snd_put_period::
 	and	#0xF0
 	or	#VD_PORT
 	ld	l, a
+; Phase 3: Emit ordered latch/data directly or through batch.
 	ld	a, (_snd_output_mode)
 	or	a
 	jr	nz, 3$
@@ -363,6 +455,18 @@ snd_put_period::
 ; ---------------------------------------------------------------------------
 ; snd_put_noise: HL = descriptor base, A = control byte, B != 0 forces.
 ; ---------------------------------------------------------------------------
+; Routine: snd_put_noise
+; Purpose: Store desired noise, then compare shadow unless force nonzero and emit control.
+; Entry: HL within noise descriptor, A=E0h control, B=force. Exit: H retained; AF/BC/DE/L
+; modified. Caller owns correct chip/voice and exclusive card.
+; Entry: HL within noise descriptor, A=E0h control, B=force.
+; Exit: H retained; AF/BC/DE/L modified.
+; Preserves: H (descriptor page), IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, L.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 snd_put_noise::
 	ld	c, a
 	ld	a, l
@@ -395,7 +499,26 @@ snd_put_noise::
 	ld	(de), a
 	jp	_desc_emit
 
+; Routine: _snd_output_flush
+; Purpose: If dirty, clear dirty and rewrite invalid shadow, then drain pending batch. Entry:
+; initialized shared desired/descriptor state; Exit: no error result, AF/BC/DE/HL may change.
+; Failed batch is discarded and shadow invalidated for later rewrite.
+; Entry: initialized shared desired/descriptor state; Exit: no error result, AF/BC/DE/HL may
+; change.
+; Exit: no error result, AF/BC/DE/HL may change.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Skip clean rewrite work while retaining batch drain.
+; 2. Direct rewrite copies desired registers then emits chip-order tones/noise/attenuation.
+; 3. Batch rewrite walks same card order and accumulates output.
+; 4. Publish shadow validity before final batch drain; failed send invalidates it.
 _snd_output_flush::
+; Phase 1: Skip clean rewrite work while retaining batch drain.
 	ld	a, (_snd_dirty)
 	or	a
 	jp	z, _flush_batch
@@ -407,7 +530,24 @@ _snd_output_flush::
 	jp	_flush_batch
 
 ; A=value, current chip/port in the rewrite working bytes.
+; Routine: _rewrite_emit
+; Purpose: Emit A through current rewrite chip/port, or append after draining full batch. Entry:
+; rewrite globals initialized; Exit: AF/BC/DE/HL modified. Containing flush owns card-order
+; traversal and validity publication.
+; Entry: rewrite globals initialized; Exit: AF/BC/DE/HL modified.
+; Exit: AF/BC/DE/HL modified.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Retain value and choose direct versus batch output.
+; 2. Drain full batch before append.
+; 3. Append current rewrite chip/value and increment count.
 _rewrite_emit:
+; Phase 1: Retain value and choose direct versus batch output.
 	ld	b, a
 	ld	a, (_snd_output_mode)
 	or	a
@@ -416,6 +556,7 @@ _rewrite_emit:
 	ld	c, a
 	out	(c), b
 	ret
+; Phase 2: Drain full batch before append.
 1$:
 	ld	a, (_snd_batch_count)
 	cp	#SND_BATCH_MAX
@@ -423,6 +564,7 @@ _rewrite_emit:
 	push	bc
 	call	snd_batch_send
 	pop	bc
+; Phase 3: Append current rewrite chip/value and increment count.
 2$:
 	ld	a, (_snd_batch_count)
 	add	a, a
@@ -442,6 +584,7 @@ _rewrite_emit:
 ; DIRECT: the shadow copies the desired periods and noise in one block
 ; (the arrays are contiguous), then each chip's eleven bytes go out in
 ; card order with its port held in C.
+; Phase 2: Direct rewrite copies desired registers then emits chip-order tones/noise/attenuation.
 _flush_direct:
 	ld	hl, #_snd_desired_period
 	ld	de, #_snd_shadow_period
@@ -518,6 +661,7 @@ _fd_atten:
 	jp	_flush_valid
 
 ; Complete 44-register card-order rewrite from desired state.
+; Phase 3: Batch rewrite walks same card order and accumulates output.
 _flush_all:
 	ld	a, (_snd_output_mode)
 	or	a
@@ -639,6 +783,7 @@ _rw_atten:
 	ld	(_snd_rw_chip), a
 	cp	#SND_CHIP_COUNT
 	jp	nz, _rw_chip_loop
+; Phase 4: Publish shadow validity before final batch drain; failed send invalidates it.
 _flush_valid:
 	ld	hl, #_snd_shadow_valid
 	ld	b, #SND_CHIP_COUNT
@@ -650,13 +795,32 @@ _rw_valid:
 	ld	(_snd_all_valid), a
 
 _flush_batch:
+; Routine: snd_batch_send
+; Purpose: Send queued chip/value pairs with sound_write and require exact pair count. Entry:
+; batch count<=60 and live card. Exit: count cleared on success or failure; failure
+; invalidates/mutes desired shadow. AF/BC/DE/HL modified; provider partial effects remain, no
+; propagated status.
+; Entry: batch count<=60 and live card.
+; Exit: count cleared on success or failure; failure invalidates/mutes desired shadow.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Gate empty/direct cases.
+; 2. Submit complete queued pairs and require exact count.
+; 3. Discard failed batch and invalidate/mute desired shadow; partial output remains.
 snd_batch_send::
+; Phase 1: Gate empty/direct cases.
 	ld	a, (_snd_batch_count)
 	or	a
 	ret	z
 	ld	a, (_snd_output_mode)
 	or	a
 	ret	z
+; Phase 2: Submit complete queued pairs and require exact count.
 	ld	hl, (_snd_handle)
 	ld	de, #_snd_batch
 	ld	a, (_snd_batch_count)
@@ -675,6 +839,7 @@ snd_batch_send::
 	xor	a
 	ld	(_snd_batch_count), a
 	ret
+; Phase 3: Discard failed batch and invalidate/mute desired shadow; partial output remains.
 _flush_failed:
 	xor	a
 	ld	(_snd_batch_count), a

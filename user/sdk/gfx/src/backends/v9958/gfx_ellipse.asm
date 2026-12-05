@@ -122,6 +122,25 @@ ell_w:
 ; ---------------------------------------------------------------------------
 ; 32-bit helpers over memory: (DE) op= (HL).  Clobber A, DE, HL.
 ; ---------------------------------------------------------------------------
+; Routine: ell_add32
+; Purpose:
+;   Add little-endian(HL) into(DE), four bytes modulo 2^32. Caller supplies
+; readable/writable four-byte operands; AF/DE/HL change.
+; Entry:
+;   DE=writable four-byte accumulator,HL=readable four-byte operand.
+; Exit:
+;   Accumulator changes modulo 2^32; BC/IX/IY and alternate registers
+; untouched.
+; Clobbers:
+;   AF, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_add32:
 	ld	a,(de)
 	add	a,(hl)
@@ -143,6 +162,25 @@ ell_add32:
 	ld	(de),a
 	ret
 
+; Routine: ell_sub32
+; Purpose:
+;   Subtract little-endian(HL) from(DE), four bytes modulo 2^32. Caller
+; supplies four-byte operands; AF/DE/HL change.
+; Entry:
+;   DE=writable four-byte accumulator,HL=readable four-byte operand.
+; Exit:
+;   Accumulator changes modulo 2^32; BC/IX/IY and alternate registers
+; untouched.
+; Clobbers:
+;   AF, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_sub32:
 	ld	a,(de)
 	sub	(hl)
@@ -165,6 +203,26 @@ ell_sub32:
 	ret
 
 ; (DE) = (HL), four bytes.  Clobbers BC.
+; Routine: ell_copy32
+; Purpose:
+;   Copy four bytes from HL to DE with LDI. AF/BC/DE/HL change; BC is
+; decremented four times and no bounds are checked.
+; Entry:
+;   HL=source,DE=destination, each four bytes.
+; Exit:
+;   Four bytes copied; HL/DE advance 4 and BC decrements 4. A/IX/IY and
+; alternate registers untouched.
+; Clobbers:
+;   Flags, BC, DE, HL. Alternate registers are untouched by this assembly
+; path. IX/IY have no local assignments; any C callee follows its compiler
+; ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_copy32:
 	ldi
 	ldi
@@ -173,6 +231,26 @@ ell_copy32:
 	ret
 
 ; (HL) = the 16-bit DE, zero-extended.
+; Routine: ell_set32
+; Purpose:
+;   Store DE as the low half of the four-byte value at HL and clear its high
+; half; caller supplies writable scratch.
+; Entry:
+;   HL=writable four-byte output,DE=low 16-bit value.
+; Exit:
+;   Low word is DE, high word zero; DE/BC/IX/IY and alternate registers
+; untouched.
+; Clobbers:
+;   HL; other registers and flags unchanged. Alternate registers are
+; untouched by this assembly path. IX/IY have no local assignments; any C
+; callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_set32:
 	ld	(hl),e
 	inc	hl
@@ -185,6 +263,26 @@ ell_set32:
 
 ; mul_r = mul_a * mul_b modulo 2^32 (shift and add over mul_b's set bits;
 ; mul_a and mul_b are consumed).
+; Routine: ell_mul32
+; Purpose:
+;   Shift/add shared mul_a and mul_b into mul_r modulo 2^32; destroys
+; operand scratch and returns product in mul_r. No independently measured
+; signed overflow/timing bound is claimed.
+; Entry:
+;   mul_a/mul_b are initialized four-byte unsigned operands.
+; Exit:
+;   mul_r holds product modulo 2^32; multiplication scratch is destroyed.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Same caller stack with nested arithmetic-helper CALL frames; no SP
+; switch.
+; Interrupts:
+;   IFF unchanged; arithmetic helpers contain no DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_mul32:
 	ld	hl,#0
 	ld	(mul_r),hl
@@ -221,6 +319,24 @@ ell_mul_shift:
 	jr	ell_mul_loop
 
 ; mul_r = DE * DE (16 x 16), the square of a coordinate.
+; Routine: ell_square16
+; Purpose:
+;   Square unsigned DE through shared 32-bit multiply scratch and return its
+; product in mul_r. Caller serializes ellipse scratch access.
+; Entry:
+;   DE=unsigned 16-bit operand.
+; Exit:
+;   mul_r holds its 32-bit square; shared multiply scratch changes.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Nested helper calls on caller stack; no SP switch.
+; Interrupts:
+;   IFF unchanged through arithmetic helpers.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_square16:
 	push	de
 	ld	hl,#mul_a
@@ -231,6 +347,24 @@ ell_square16:
 	jr	ell_mul32
 
 ; w[(ell_y)] = (ell_x)
+; Routine: ell_record
+; Purpose:
+;   Store current ell_x as half-width for ell_y in ell_w. Caller establishes
+; bounded ellipse indices; no range check occurs in this helper.
+; Entry:
+;   ell_x/ell_y describe one bounded midpoint position.
+; Exit:
+;   ell_w[ell_y] receives ell_x; caller supplies valid index.
+; Clobbers:
+;   AF, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   RET only.
+; Interrupts:
+;   IFF unchanged; no calls or DI/EI.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_record:
 	ld	hl,(ell_y)
 	add	hl,hl
@@ -245,11 +379,71 @@ ell_record:
 ; ---------------------------------------------------------------------------
 ; The entry points.
 ; ---------------------------------------------------------------------------
+; Routine: _gfx_ellipse
+; Purpose:
+;   Select outline mode in A=0 and jump into the shared fill-ellipse
+; validation/midpoint body. Public parameters use SDCC register/stack
+; layout.
+; Entry:
+;   HL=cx,DE=cy; stack:rx,ry,colour/op.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 _gfx_ellipse::
 	xor	a
 	jr	ell_entry
+; Routine: _gfx_fill_ellipse
+; Purpose:
+;   Select filled mode, capture/validate shape and bounding box, dispatch
+; degenerate line/point or run two midpoint regions, record half-widths and
+; emit mirrored rows. Shared ell_w and arithmetic state are process-local;
+; DE=0 orEINVAL/ENOTSUP.
+; Entry:
+;   HL=cx,DE=cy; stack:rx,ry,colour/op.
+; Exit:
+;   DE/status and state effects follow the Purpose contract; void begin has
+; no result.
+; Clobbers:
+;   AF, BC, DE, HL; text paths also use alternate BC/DE/HL. IX/IY have no
+; local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Compiler stack arguments are consumed according to the entry layout;
+; caller return is retained. Temporary saves/calls stay on the caller stack,
+; except the separately documented CELL48-byte frame.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Select filled mode before the shared compiler-argument capture.
+; 2. Validate shape/bounding box and route zero radii to line/point.
+; 3. Initialize squared radii and midpoint recurrence state before walking
+; regions.
+; 4. Emit mirrored rows from recorded half-widths without overlapping XOR
+; pixels.
 _gfx_fill_ellipse::
+	; Phase 1 — Select filled mode before the shared compiler-argument capture.
 	ld	a,#1
+	; Phase 2 — Validate shape/bounding box and route zero radii to line/point.
 ell_entry:
 	call	gfx_take_whco		; cx, cy, rx (w), ry (h)
 	ld	(ell_filled),a
@@ -329,8 +523,9 @@ ell_rx_set:
 ; ---------------------------------------------------------------------------
 ; The walk.
 ; ---------------------------------------------------------------------------
+	; Phase 3 — Initialize squared radii and midpoint recurrence state before walking regions.
 ell_walk:
-	; rx2, ry2, 2rx2, 2ry2
+	; rx 2, ry 2, 2rx2, 2ry2
 	ld	de,(ell_rx)
 	call	ell_square16
 	ld	de,#ell_rx2
@@ -353,7 +548,7 @@ ell_walk:
 	ld	de,#ell_try2
 	ld	hl,#ell_ry2
 	call	ell_add32
-	; P = rx2 * ry: dy2 = 2P, d = ry2 - P + rx2 / 4
+	; P = rx 2 * ry: dy 2 = 2P, d = ry 2 - P + rx 2 / 4
 	ld	de,#mul_a
 	ld	hl,#ell_rx2
 	call	ell_copy32
@@ -373,7 +568,7 @@ ell_walk:
 	ld	de,#ell_d
 	ld	hl,#mul_r
 	call	ell_sub32
-	ld	de,#mul_a		; rx2 >> 2
+	ld	de,#mul_a		; rx 2 >> 2
 	ld	hl,#ell_rx2
 	call	ell_copy32
 	ld	b,#2
@@ -390,7 +585,7 @@ ell_quarter:
 	ld	de,#ell_d
 	ld	hl,#mul_a
 	call	ell_add32
-	; x = 0, y = ry, dx2 = 0
+	; x = 0, y = ry, dx 2 = 0
 	ld	hl,#0
 	ld	(ell_x),hl
 	ld	(ell_dx2),hl
@@ -398,9 +593,9 @@ ell_quarter:
 	ld	hl,(ell_ry)
 	ld	(ell_y),hl
 
-	; region 1: while dx2 <= dy2
+	; region 1: while dx 2 <= dy 2
 ell_region1:
-	ld	hl,#ell_dy2		; dy2 - dx2: a borrow ends the region
+	ld	hl,#ell_dy2		; dy 2 - dx 2: a borrow ends the region
 	ld	de,#ell_dx2
 	ld	a,(de)
 	ld	c,a
@@ -435,7 +630,7 @@ ell_region1:
 	ld	a,(ell_d+3)
 	rla
 	jr	nc,ell_r1_step_y
-	; d < 0: d += dx2 + ry2
+	; d < 0: d += dx 2 + ry 2
 	ld	de,#ell_d
 	ld	hl,#ell_dx2
 	call	ell_add32
@@ -444,7 +639,7 @@ ell_region1:
 	call	ell_add32
 	jr	ell_region1
 ell_r1_step_y:
-	; y--, dy2 -= 2rx2, d += dx2 + ry2 - dy2
+	; y--, dy 2 -= 2rx2, d += dx 2 + ry 2 - dy 2
 	ld	hl,(ell_y)
 	dec	hl
 	ld	(ell_y),hl
@@ -462,7 +657,7 @@ ell_r1_step_y:
 	call	ell_sub32
 	jr	ell_region1
 
-	; region 2: d = ry2 * (x - 1)^2 + rx2 * y^2 - rx2 * ry2
+	; region 2: d = ry 2 * (x - 1)^2 + rx 2 * y^2 - rx 2 * ry 2
 ell_region2:
 	ld	de,(ell_x)
 	dec	de
@@ -511,7 +706,7 @@ ell_region2_loop:
 	ld	de,#ell_dy2		; 2rx2 * y, y the new row
 	ld	hl,#ell_trx2
 	call	ell_sub32
-	; d > 0 (signed): d += rx2 - dy2; else also + dx2 (the old x), x++
+	; d > 0 (signed): d += rx 2 - dy 2; else also + dx 2 (the old x), x++
 	ld	a,(ell_d+3)
 	bit	7,a
 	jr	nz,ell_r2_step_x
@@ -546,6 +741,7 @@ ell_r2_step_x:
 	ld	hl,#ell_try2
 	call	ell_add32
 	jr	ell_region2_loop
+	; Phase 4 — Emit mirrored rows from recorded half-widths without overlapping XOR pixels.
 ell_walk_end:
 	call	ell_record		; the axis row, y = 0
 
@@ -606,6 +802,30 @@ ell_bottom:
 	jp	gfx_ret_zero
 
 ; One row: k in ell_k, the scanline in ell_line.
+; Routine: ell_row
+; Purpose:
+;   Read half-widths for ell_k, derive whole filled span or disjoint outline
+; pieces on ell_line and enter ell_span. The outermost row branches before
+; using the following width in outline calculations.
+; Entry:
+;   ell_k/ell_line and initialized half-width table from the midpoint walk.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
 ell_row:
 	ld	hl,(ell_k)
 	add	hl,hl
@@ -666,7 +886,37 @@ ell_row_whole:
 	; fall through
 
 ; ell_span: HL = the first dot, DE = the last, on ell_line.
+; Routine: ell_span
+; Purpose:
+;   HL/DE are inclusive first/last dots on ell_line. Choose logical XOR/YAE
+; or a byte fill, emitting G6 edge dots separately before its aligned
+; middle. Caller supplies ordered in-bounds span; scratch and command block
+; change.
+; Entry:
+;   HL=first inclusive dot,DE=last inclusive dot,ell_line=current row.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Command submission reached directly or through callees uses DI then
+; unconditional EI/RET, so disabled entry IFF is not preserved. Other paths
+; have no local DI/EI. Caller serializes VDP selectors/latches and shared
+; graphics state.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Retain inclusive endpoints and select logical versus byte-fill policy.
+; 2. Peel G6 odd edge dots before the aligned byte middle.
+; 3. Choose byte-fill colour/command, or fall into logical-span issue.
 ell_span:
+	; Phase 1 — Retain inclusive endpoints and select logical versus byte-fill policy.
 	ld	(ell_span_a),hl
 	ld	(ell_span_b),de
 	ld	a,(gfx_a_op)
@@ -688,6 +938,7 @@ ell_span:
 	ld	a,l
 	cp	#3
 	jr	c,ell_span_lmmv
+	; Phase 2 — Peel G6 odd edge dots before the aligned byte middle.
 ell_span_g6:
 	ld	a,(ell_span_a)
 	rrca
@@ -713,6 +964,7 @@ ell_span_g6_right:
 ell_span_g6_mid:
 	ld	hl,(ell_span_a)
 	ld	de,(ell_span_b)
+	; Phase 3 — Choose byte-fill colour/command, or fall into logical-span issue.
 ell_span_hmmv:
 	ld	a,(ell_hmmv_clr)
 	ld	(ell_clr),a
@@ -721,11 +973,43 @@ ell_span_hmmv:
 ell_span_lmmv:
 	ld	hl,(ell_span_a)
 	ld	de,(ell_span_b)
+; Routine: ell_issue_lmmv
+; Purpose:
+;   Build one logical span from HL..DE and shared colour/op, then enter
+; ell_issue. Immediate non-YAE output DI-streams R36..R46 and EI/RET;
+; queued/YAE output builds a block for commit. Entry IFF is not restored on
+; direct output.
+; Entry:
+;   HL..DE=inclusive span,ell_line=row,shared colour/op validated.
+; Exit:
+;   Shared state/register outputs are specified in Purpose; flags not
+; promised there are scratch.
+; Clobbers:
+;   AF, BC, DE, HL. Alternate registers are untouched by this assembly path.
+; IX/IY have no local assignments; any C callee follows its compiler ABI.
+; Stack:
+;   Caller return frame and temporary pushed words on the same live stack;
+; no SP switch.
+; Interrupts:
+;   Immediate non-YAE command output executes DI then unconditional EI/RET;
+; queued/YAE commit has equivalent submit behavior. Entry IFF is not
+; saved/restored.
+; Mapping:
+;   Live code, shared data, arguments and stack remain mapped across every
+; direct access; no DAT mapping transition occurs in these assembly bodies.
+; Implementation walkthrough:
+; 1. Derive logical colour/op before the shared issue body.
+; 2. Calculate inclusive width and select queued/YAE versus direct output.
+; 3. Mask IRQ during immediate contiguous R36..R46 writes.
+; 4. Enable IRQ before return; queued/YAE paths instead use the command
+; block.
 ell_issue_lmmv:
+	; Phase 1 — Derive logical colour/op before the shared issue body.
 	ld	a,(gfx_a_c)
 	ld	(ell_clr),a
 	call	gfx_op_nibble
 	or	#GFX_CMD_LMMV
+	; Phase 2 — Calculate inclusive width and select queued/YAE versus direct output.
 ; ell_issue: A = the command code, HL..DE the dots on ell_line.  Outside
 ; a batch the span goes to the port from the registers (R#36..R#46,
 ; NY 1 and ARG 0); inside one it is built and queued.
@@ -746,6 +1030,7 @@ ell_issue:
 	out	(c),a
 	ld	a,#0x91
 	out	(c),a
+	; Phase 3 — Mask IRQ during immediate contiguous R36..R46 writes.
 	ld	a,(_gfx_v9958_port_indirect)
 	ld	c,a
 	ld	b,#0
@@ -766,6 +1051,7 @@ ell_issue:
 	out	(c),b			; ARG
 	ld	a,(ell_cmd)		; CMD: the command starts
 	out	(c),a
+	; Phase 4 — Enable IRQ before return; queued/YAE paths instead use the command block.
 	ei
 	ret
 ell_issue_queue:

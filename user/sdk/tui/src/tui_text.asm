@@ -51,7 +51,33 @@ tui_text_attr:   .ds 1 ; the attribute in both nibbles
 
 	.area _CODE
 
+; Routine: _tui_put_text
+; Purpose: Store one clipped literal glyph row with packed attributes and dirty/invert tracking.
+; Entry: A=x,L=y, stack text16/length8/attr8; nonnull text even length0. Exit: DE0 or EINVAL,
+; callee removes four argument bytes, IX retained; AF/BC/HL, main and alternate BC/DE/HL
+; modified, IY untouched. Attribute narrows to low nibble without0/1 validation; caller supplies
+; supported attr. No DI/EI; interrupt paths must preserve alternate set, shared scratch is
+; nonreentrant.
+; Entry: A=x,L=y, stack text16/length8/attr8; nonnull text even length0.
+; Exit: DE0 or EINVAL, callee removes four argument bytes, IX retained; AF/BC/HL, main and
+; alternate BC/DE/HL modified, IY untouched.
+; Preserves: IX and IY; alternate set selection is balanced, alternate BC/DE/HL values are
+; scratch.
+; Clobbers: AF, BC, DE, HL and alternate BC/DE/HL; DE is result.
+; Stack: Current caller stack; saves/restores IX, balances temporary words, then removes four
+; stacked argument bytes and jumps to return address.
+; Mapping: No DAT writes; process model arrays and code stay mapped; console calls use SDK
+; crossing contract.
+; Interrupts: No DI/EI; interrupt entry must preserve alternate register values across
+; interruption.
+; Implementation walkthrough:
+; 1. Capture ABI arguments and validate state/nonnull source.
+; 2. Clip row, derive cell/attribute/bitmap addresses.
+; 3. Walk paired nibble loops with alternate bitmap registers.
+; 4. Publish row hint once for changed non-model-only cells, restore IX and consume four stacked
+; argument bytes.
 _tui_put_text::
+; Phase 1: Capture ABI arguments and validate state/nonnull source.
 	ld	(tui_text_x),a
 	ld	a,l
 	ld	(tui_text_y),a
@@ -103,6 +129,7 @@ _tui_put_text::
 	cp	c
 	jr	c,tui_text_len_ok
 	ld	a,c
+; Phase 2: Clip row, derive cell/attribute/bitmap addresses.
 tui_text_len_ok:
 	ld	(tui_text_remain),a
 	push	de			; the text pointer
@@ -214,6 +241,7 @@ tui_text_mask_live:
 ; The whole attribute byte is tested first: when it already holds the
 ; attribute in both nibbles (unchanged text), the pair's odd cell needs
 ; only its character compared.
+; Phase 3: Walk paired nibble loops with alternate bitmap registers.
 tui_text_even:
 	ld	a,0(ix)
 	cp	c
@@ -403,6 +431,7 @@ tui_text_odd_flagged:
 	ld	0(ix),a
 	jp	tui_text_odd_next
 
+; Phase 4: Publish row hint once for changed non-model-only cells, restore IX and consume four stacked argument bytes.
 tui_text_done:
 	; The row's pending flag, once, when a cell changed outside
 	; model_only.

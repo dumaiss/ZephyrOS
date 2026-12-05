@@ -1,31 +1,4 @@
-; -----------------------------------------------------------------------------
-; KonaOS libkos: the device-event trampoline.
-;
-; The nucleus delivers an event by RETI-ing into this entry: the frame of the
-; interrupted code is already stacked on the program's own stack, BC = the
-; application handler, HL = count and DE = missed (sdcccall(1) argument
-; positions).  The trampoline calls the handler through the SDK's indirect
-; call helper and re-enters the nucleus with A = EVENT_RETURN.
-;
-; SYS_EVENT_RETURN never comes back: it either hands the next pending event
-; over through the same frame or unwinds the frame to the interrupted code.
-; The RST's own return address is discarded with the frame - the frame says
-; where the program was - so this is a signal, not a call: the handler's
-; return lands exactly at the interrupted instruction with the interrupted
-; registers (the syscall's, when the event arrived at a syscall return).
-;
-; The trampoline is libkos code in the program's primary image, never in a
-; far segment: the nucleus returns with the program's own bank selected and
-; only the page field cleared (docs/sdk.md section 7).
-;
-; Every SDK call marshals through the same low-window argument blocks - they
-; must lie in 0100h-1FFFh, so there is one shared area - and a delivery can
-; land between the program's staging of a block and its RST, or between a
-; syscall's return and the wrapper's reading of its reply.  The handler may
-; itself call the SDK, so the trampoline saves that whole area around the
-; handler and restores it: the interrupted call's staged block and its reply
-; survive whatever the handler does.
-; -----------------------------------------------------------------------------
+; Event trampoline backs up low SDK marshaling around a nonnested permanent callback.
 
 	.module kos_event_trampoline
 	.globl _kos_event_entry
@@ -37,9 +10,48 @@ SYS_EVENT_RETURN = 0x0E
 
 	.area _CODE
 
-; The SDCC indirect call through IY: exactly what the compiler emits for a
-; call through a function pointer (the handler is in BC, the RETI argument).
+; ----------------------------------------------------------------------
+; Routine: _kos_event_entry
+; Purpose:
+;   Protect low SDK marshaling around one nonnested event callback and
+;   request event-frame return.
+; Entry:
+;   Nucleus event frame on permanent program stack; BC=permanent handler,
+;   HL=count, DE=missed; IRQs enabled.
+; Exit:
+;   Handler returns locally; EVENT_RETURN redelivers/unwinds interrupted
+;   frame, no ordinary return.
+; Clobbers:
+;   AF, BC, DE, HL, IY locally; interrupted registers restored by nucleus
+; Stack:
+;   Nucleus retained event frame and handler calls use permanent program
+;   stack. Singleton93-byte save relies on nonnested event delivery.
+; Mapping:
+;   Trampoline,handler and save buffer remain permanent. Save nonzero linker
+;   low-data extent, which must fit fixed93-byte capacity; accepted maps
+;   use5Dh.
+; Interrupts:
+;   Entry IRQs enabled; normal path has no DI/EI. Unexpected EVENT_RETURN
+;   return traps DI/HALT. Other SDK globals are not backed up.
+; Invariants:
+;   Save/restore linker-sized nonzero _KOS_SDK_DATA around handler; fixed
+;   save capacity93bytes must cover linked length (accepted maps5Dh).
+;   Singleton save relies on nonnested events. No normal-path DI/EI. Other
+;   SDK globals are NOT preserved; handler avoids interrupted
+;   parser/stdio/console state. Unexpected syscall return traps DI/HALT.
+; Implementation walkthrough:
+;   1. Preserve handler/count/missed while copying entire nonzero low-data
+;   section to singleton save.
+;   2. Recover arguments and invoke permanent handler through IY on program
+;   stack.
+;   3. Restore only marshaling bytes before EVENT_RETURN can resume
+;   interrupted wrapper.
+;   4. Ask nucleus to unwind/redeliver retained event frame; unexpected
+;   return traps DI/HALT.
+; ----------------------------------------------------------------------
 _kos_event_entry::
+	; Phase 1 — Preserve handler/count/missed while copying entire nonzero
+	; low-data section to singleton save.
 	push	hl			; count, for the handler
 	push	de			; missed
 	push	bc			; the handler itself
@@ -49,6 +61,8 @@ _kos_event_entry::
 	ld	de,#_kos_event_block_save
 	ld	bc,#l__KOS_SDK_DATA
 	ldir
+	; Phase 2 — Recover arguments and invoke permanent handler through IY on
+	; program stack.
 	pop	bc
 	pop	de
 	pop	hl
@@ -57,10 +71,14 @@ _kos_event_entry::
 	call	___sdcc_call_iy		; handler(count, missed)
 	; Put the interrupted call's blocks back before it resumes: its
 	; staged request, or the reply it is about to read.
+	; Phase 3 — Restore only marshaling bytes before EVENT_RETURN can resume
+	; interrupted wrapper.
 	ld	hl,#_kos_event_block_save
 	ld	de,#s__KOS_SDK_DATA
 	ld	bc,#l__KOS_SDK_DATA
 	ldir
+	; Phase 4 — Ask nucleus to unwind/redeliver retained event frame;
+	; unexpected return traps DI/HALT.
 	ld	a,#SYS_EVENT_RETURN
 	rst	0x30
 	; SYS_EVENT_RETURN never returns; trap a kernel contract violation.
@@ -69,7 +87,7 @@ _kos_event_entry::
 	halt
 	jr	001$
 
-; The save area is exactly the argument-block area (l__KOS_SDK_DATA bytes).
+; Fixed93-byte save capacity must cover nonzero l__KOS_SDK_DATA; accepted linked extent is93. All marshaling bytes are saved; other SDK globals are not.
 	.area _DATA
 _kos_event_block_save::
 	.ds	93

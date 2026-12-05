@@ -24,13 +24,13 @@ import snd_harness as H  # noqa: E402
 from ztr_state_diff import parse_line, oracle_state  # noqa: E402
 from z80sim import read_symbols  # noqa: E402
 
-PROGRAM = os.path.join(ROOT, "build", "user", "sndtest.exe")
-MAPFILE = os.path.join(ROOT, "build", "user", "sndtest", "sndtest.map")
+PROGRAM = os.path.join(ROOT, "build-mk2", "sys", "user", "sndtest.exe")
+MAPFILE = os.path.join(ROOT, "build-mk2", "sys", "user", "sndtest", "sndtest.map")
 SYMS = read_symbols(MAPFILE)
 
 
 def app_mapped(z):
-    return (z.latch & 0x18) == 0x10
+    return (z.mapper.map_enable and z.mapper.dat_bank == 1)
 
 
 def engine_snapshot(z, tick):
@@ -77,11 +77,17 @@ def engine_run(song_name, ticks, batch=False, profile=False):
     stack_min = [0xFFFF] * ticks
     original_write = z.sound_peer.write
 
+    # The program's own latch, from its first marker write: another
+    # process's code can sit at the tick's address under another latch.
+    program_latch = None
+
     def write(port, value):
-        nonlocal marker_count
+        nonlocal marker_count, program_latch
         original_write(port, value)
         if ((port & 0xFF, value & 0xFF) ==
                 (H.MARKER_PORT, H.MARKER_VALUE)):
+            if program_latch is None:
+                program_latch = z.mapper.entries[8]
             marker_count += 1
             if profile and marker_count % 2 == 1:
                 index = marker_count // 2
@@ -95,9 +101,8 @@ def engine_run(song_name, ticks, batch=False, profile=False):
     while steps < 300000000:
         pc_mapped = app_mapped(z)
         before = z.tstates
-        replay.skip_delay(z)
         replay.feed(z)
-        if app_mapped(z):
+        if app_mapped(z) and z.mapper.entries[8] == program_latch:
             if tick_return is None and z.pc == tick_entry:
                 tick_return = z.rd16(z.sp)
             elif tick_return is not None and z.pc == tick_return:

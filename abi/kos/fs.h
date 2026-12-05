@@ -35,10 +35,12 @@
  * mtime are exposed, not atime. */
 #define KFS_TIME_UNKNOWN 0u
 
-/* stat() result: 16 bytes, packed on the Z80 (SDCC inserts no padding for
- * these fields).  No inode numbers, clusters, sectors or modes are exposed.
- * There is no statfs/df: filesystem-wide accounting stays out of the
- * native ABI until a consumer exists. */
+/**
+ * Sixteen-byte FILE metadata snapshot: type/attributes, reserved0, byte size
+ * and ctime/mtime (unknown0 without RTC). Caller owns mutable output; no
+ * provider handle or media cluster exposed. Native SDCC layout is packed
+ * without inserted field padding; multibyte fields are little-endian. Size/offset assertions pin layout where present. This record owns no allocation.
+ */
 struct kfs_stat {
 	uint8_t  type;        /* KFS_TYPE_*                    */
 	uint8_t  attributes;  /* KFS_ATTR_*                    */
@@ -48,8 +50,14 @@ struct kfs_stat {
 	uint32_t mtime;       /* KFS_TIME_UNKNOWN              */
 };
 
-/* readdir() result: 80 bytes.  `name` is NUL-terminated and `name_length`
- * counts the terminating NUL, so it is 1..KFS_NAME_MAX for a real entry. */
+/**
+ * Eighty-byte directory record with FILE metadata plus64-byte NUL name;
+ * name_length includes NUL. Caller owns output copy, not provider storage.
+ * This record is distinct from28-byte namespace enumeration rows. Native SDCC
+ * layout is packed without inserted field padding; multibyte fields are
+ * little-endian. Size/offset assertions pin the layout where present. This
+ * record owns no allocation.
+ */
 struct kfs_dirent {
 	uint8_t  type;         /* KFS_TYPE_*                   */
 	uint8_t  attributes;   /* KFS_ATTR_*                   */

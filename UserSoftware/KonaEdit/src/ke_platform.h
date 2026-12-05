@@ -4,7 +4,6 @@
 #include "ke_types.h"
 
 #define KE_XMEM_NONE     0u
-#define KE_XMEM_MAPPABLE 1u
 
 #define KE_FS_READ   0x01u
 #define KE_FS_WRITE  0x02u

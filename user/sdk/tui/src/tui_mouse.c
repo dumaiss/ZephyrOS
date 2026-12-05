@@ -26,20 +26,72 @@
 #define TUI_CELL_PIXELS_X 6u
 #define TUI_CELL_PIXELS_Y 8u
 
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static struct mouse tui_mouse_track;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static int tui_mouse_video;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static uint8_t tui_mouse_flags;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static int tui_mouse_x;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static int tui_mouse_y;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static uint8_t tui_mouse_buttons;
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static struct tui_mouse tui_mouse_event;
 
 static int tui_mouse_poll(void);
 
+/**
+ * Optional mouse member singleton handles/tracking/immutable hook/event. Enable publishes hook
+ * after acquisition; disable clears it before ignored cleanup. Poll prioritizes one event and
+ * can update cell coordinates without updating prior kind/payload. Get copies event without
+ * consuming, relative to current window.
+ */
 static const struct tui_mouse_hook tui_mouse_ops = {
 	tui_mouse_poll, tui_mouse_disable, tui_mouse_get
 };
 
+/**
+ * @brief Convert a nonnegative tracked pixel to a byte cell and clamp to nonzero limit. Caller
+ * supplies nonzero pixel divisor and screen dimension; narrowing precedes clamp.
+ */
 static uint8_t tui_mouse_cell(int pixel, uint8_t size, uint8_t limit)
 {
 	uint8_t cell = (uint8_t)((unsigned int)pixel / size);
@@ -48,6 +100,16 @@ static uint8_t tui_mouse_cell(int pixel, uint8_t size, uint8_t limit)
 }
 
 /* One read: 1 when it made an event, else 0 (a read error is no event). */
+/**
+ * @brief Read tracked mouse, attempt pointer movement, prioritize press/release/wheel/motion and
+ * retain wheel for a later event. Read failures collapse to no event; pointer_move status is
+ * ignored. Updates screen cell even when no event is returned.
+ * Implementation walkthrough:
+ * 1. Collapse read refusal/no activity to no event.
+ * 2. Attempt pointer move then derive fixed6x8 cell and button transitions.
+ * 3. Prioritize press/release/wheel/motion; wheel can stay pending.
+ * 4. Publish event payload; no-event path already updated coordinates.
+ */
 static int tui_mouse_poll(void)
 {
 	struct mouse *m = &tui_mouse_track;
@@ -60,9 +122,11 @@ static int tui_mouse_poll(void)
 	int result = mouse_track(m);
 
 	/* A turn left pending by an earlier press or release is a change. */
+	/* Phase 1: Collapse read refusal/no activity to no event. */
 	if (result < 0 || (result == 0 && m->wheel == 0)) {
 		return 0;
 	}
+	/* Phase 2: Attempt pointer move then derive fixed6x8 cell and button transitions. */
 	if (m->x != tui_mouse_x || m->y != tui_mouse_y) {
 		tui_mouse_x = m->x;
 		tui_mouse_y = m->y;
@@ -78,6 +142,7 @@ static int tui_mouse_poll(void)
 	tui_mouse_buttons = m->buttons;
 	moved = (uint8_t)(col != tui_mouse_event.col ||
 			  row != tui_mouse_event.row);
+	/* Phase 3: Prioritize press/release/wheel/motion; wheel can stay pending. */
 	if (pressed != 0u) {
 		kind = TUI_MOUSE_PRESS;
 	} else if (released != 0u) {
@@ -96,6 +161,7 @@ static int tui_mouse_poll(void)
 	if (kind == TUI_MOUSE_NONE) {
 		return 0;
 	}
+	/* Phase 4: Publish event payload; no-event path already updated coordinates. */
 	tui_mouse_event.kind = kind;
 	tui_mouse_event.buttons = m->buttons;
 	tui_mouse_event.pressed = pressed;
@@ -109,12 +175,23 @@ static int tui_mouse_poll(void)
 	return 1;
 }
 
+/**
+ * @brief Require initialized render-capable console, store flags, acquire mouse/pointer and
+ * position pointer before publishing hook. Repeat enable retains handles and updates flags.
+ * Bind/move errors propagate; cleanup unbind errors are ignored and keyboard-only local state is
+ * retained.
+ * Implementation walkthrough:
+ * 1. Admit cached console capability and update flags.
+ * 2. Acquire mouse then pointer, attempt cleanup on refusal.
+ * 3. Initialize cached event before publishing optional hook.
+ */
 int tui_mouse_enable(uint8_t flags)
 {
 	int mouse;
 	int video;
 	int result;
 
+	/* Phase 1: Admit cached console capability and update flags. */
 	if (tui_state.initialized == 0u) {
 		return -KOS_EINVAL;
 	}
@@ -125,6 +202,7 @@ int tui_mouse_enable(uint8_t flags)
 	if (tui_mouse_hook != (const struct tui_mouse_hook *)0) {
 		return 0;
 	}
+	/* Phase 2: Acquire mouse then pointer, attempt cleanup on refusal. */
 	mouse = mouse_open();
 	if (mouse < 0) {
 		return mouse;
@@ -143,6 +221,7 @@ int tui_mouse_enable(uint8_t flags)
 		(void)unbind((unsigned char)mouse);
 		return result;
 	}
+	/* Phase 3: Initialize cached event before publishing optional hook. */
 	tui_mouse_video = video;
 	tui_mouse_buttons = 0u;
 	tui_mouse_event.kind = TUI_MOUSE_NONE;
@@ -158,6 +237,10 @@ int tui_mouse_enable(uint8_t flags)
 	return 0;
 }
 
+/**
+ * @brief Clear the installed hook before best-effort pointer hide and both unbinds. Disabled is
+ * a no-op; no provider cleanup acknowledgment is returned.
+ */
 void tui_mouse_disable(void)
 {
 	if (tui_mouse_hook == (const struct tui_mouse_hook *)0) {
@@ -169,6 +252,11 @@ void tui_mouse_disable(void)
 	(void)unbind((unsigned char)tui_mouse_track.handle);
 }
 
+/**
+ * @brief Copy latest retained event and compute coordinates against current active window;
+ * outside yields both -1. EINVAL rejects null/disabled. Does not consume event or perform a
+ * mouse read.
+ */
 int tui_mouse_get(struct tui_mouse *ev)
 {
 	const struct tui_rect *window = &tui_state.window;
@@ -194,6 +282,10 @@ int tui_mouse_get(struct tui_mouse *ev)
 	return 0;
 }
 
+/**
+ * @brief Return whether nonnegative event window coordinates fall inside rect; null
+ * pointers/outside coordinates return zero. Uses active-window coordinates already stored in ev.
+ */
 int tui_mouse_hit(const struct tui_mouse *ev, const struct tui_rect *rect)
 {
 	uint8_t col;

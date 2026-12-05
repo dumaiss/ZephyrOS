@@ -15,6 +15,11 @@
 
 #include "snd_private.h"
 
+/**
+ * Immutable library lookup data:96note divisors for3579545Hz PSG clock and256linear-level-to-
+ * attenuation bytes. Voice initialization copies level data to adjacent aligned page. No
+ * ownership transfer; custom table affects note compilation only.
+ */
 const uint16_t snd_a440_table[SND_NOTE_COUNT] = {
 
 	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
@@ -31,6 +36,11 @@ const uint16_t snd_a440_table[SND_NOTE_COUNT] = {
 	  25,   24,   22,   21,   20,   19,   18,   17,
 };
 
+/**
+ * Immutable library lookup data:96note divisors for3579545Hz PSG clock and256linear-level-to-
+ * attenuation bytes. Voice initialization copies level data to adjacent aligned page. No
+ * ownership transfer; custom table affects note compilation only.
+ */
 const uint8_t snd_level_table[256] = {
 
 	15, 15, 15, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 14,

@@ -1,14 +1,15 @@
-/* KonaOS libkos: console byte/string I/O and bounded line editing.
- *
- * All ordinary I/O goes through the console-driver wrappers
- * (console_proto.c); nothing here knows which driver a byte came from
- * or went to - the console driver composes that.  The output buffer and
- * its flush live there too.  The reads (getchar, console_readline) are
- * console_line.c.  See kos/console.h.
+/**
+ * console_io.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
+/**
+ *  Require readable NUL-terminated text; scan its length before console_write,
+ * omitting the terminator.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_puts(const char *text)
 {
 	const char *scan = text;

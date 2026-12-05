@@ -1,25 +1,23 @@
-/* KonaOS VFS part: /system, the ROMFS provider. */
-/* The ROMFS FILE provider (architecture 4.10).
- *
- * The static `/system` namespace provider: nucleus code over the one
- * ROMFS reader (kernel/romfs), usable before any resident driver exists.
- * `bind("/system/name", flags)` resolves the flat name with
- * `romfs_lookup_ci` and creates a FILE instance inline in the handle
- * entry, so the ROMFS provider needs no second table; `bind("/system", 0)`
- * yields the filesystem-namespace handle the name operations use
- * (`fs.h`'s `stat`; every mutation is `-KOS_EROFS`), and the namespace
- * operations themselves are routed by kernel/vfs/router.c.  The FILE
- * endpoint
- * is an in-process *nucleus* endpoint installed by `vfs_ns_init()`, and a
- * call reaches `vfs_ns_file_dispatch()` through the same handle-call path
- * as a bank-6 endpoint (frame staging, descriptor capture, nesting and
- * re-entrancy all belong to the fixed-core IPC substrate).
- *
- * The dispatch serves the FILE protocol's read, seek and metadata
- * operations (abi/kos/protocol.h KFILE_OP_*).  Data moves from ROM to the
- * caller's buffer through the ROMFS reader's staging and the checked
- * descriptor copy, one bounded chunk at a time.  The store is read-only,
- * so write is KOS_EROFS.
+/*
+ * KonaOS VFS part: /system, the ROMFS provider.
+ */
+/*
+ * The ROMFS FILE provider. The static `/system` namespace provider: nucleus
+ * code over the one ROMFS reader (kernel/romfs), usable before any resident
+ * driver exists. `bind("/system/name", flags)` resolves the flat name with
+ * `romfs_lookup_ci` and creates a FILE instance inline in the handle entry, so
+ * the ROMFS provider needs no second table; `bind("/system", 0)` yields the
+ * filesystem-namespace handle the name operations use (`fs.h`'s `stat`; every
+ * mutation is `-KOS_EROFS`), and the namespace operations themselves are
+ * routed by kernel/vfs/router.c. The FILE endpoint is an in-process *nucleus*
+ * endpoint installed by `vfs_ns_init()`, and a call reaches
+ * `vfs_ns_file_dispatch()` through the same handle-call path as a
+ * driver-domain endpoint (frame staging, descriptor capture, nesting and
+ * re-entrancy all belong to the fixed-core IPC substrate). The dispatch serves
+ * the FILE protocol's read, seek and metadata operations (abi/kos/protocol.h
+ * KFILE_OP_*). Data moves from ROM to the caller's buffer through the ROMFS
+ * reader's staging and the checked descriptor copy, one bounded chunk at a
+ * time. The store is read-only, so write is KOS_EROFS.
  */
 
 #include "kernel/vfs/vfs.h"
@@ -34,16 +32,26 @@
 #include "process.h"
 #include "romfs.h"
 
-/* Largest transfer per ROM staging/copy chunk (the common staging block
- * both primitives use). */
+/*
+ * Largest transfer per ROM staging/copy chunk (the common staging block both
+ * primitives use).
+ */
 #define NS_FILE_CHUNK KOS_SYSCALL_STAGE_SIZE
 
+/**
+ * Decode four borrowed readable bytes little-endian; no alignment, bounds or
+ * ownership checks and no state mutation.
+ */
 static uint32_t ns_file_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/**
+ * Write value little-endian into four writable borrowed bytes; caller
+ * validates capacity and mapping lifetime.
+ */
 static void ns_file_store32(uint8_t *p, uint32_t value)
 {
 	p[0] = (uint8_t)(value & 0xFFu);
@@ -52,6 +60,14 @@ static void ns_file_store32(uint8_t *p, uint32_t value)
 	p[3] = (uint8_t)((value >> 24) & 0xFFu);
 }
 
+/**
+ * Validate borrowed provider-relative name/non-null type and legal open flags.
+ * Mutating modes EROFS; empty name reserves synthetic namespace handle. Other
+ * name requires slash then ROMFS lookup; ENOENT mapping except retained EBUSY
+ * branch, EMFILE pool full. On success copy inline metadata/position/flags and
+ * write type. No persistent controller token or partial allocated row on
+ * lookup refusal.
+ */
 int vfs_ns_file_bind(uint8_t pid, const char *name, uint16_t flags,
 		     uint8_t *type)
 {
@@ -71,8 +87,10 @@ int vfs_ns_file_bind(uint8_t pid, const char *name, uint16_t flags,
 		return -KOS_EROFS; /* ROMFS is read-only */
 	}
 	if (name[0] == '\0') {
-		/* `/system` itself: the filesystem-namespace handle
-		 * (`fs.h`'s `stat` and the mutations it refuses). */
+		/*
+		 * `/system` itself: the filesystem-namespace handle (`fs.h`'s `stat` and the
+		 * mutations it refuses).
+		 */
 		struct vfs_handle_entry *root =
 			vfs_handle_alloc(pid, KOS_HANDLE_FIRST_BOUND);
 
@@ -93,8 +111,9 @@ int vfs_ns_file_bind(uint8_t pid, const char *name, uint16_t flags,
 		int found = romfs_lookup_ci(&name[1], &romfs);
 
 		if (found != 0) {
-			/* Busy (the real-time interrupt holds the ROM mode)
-			 * is not absence. */
+			/*
+			 * Busy (the real-time interrupt holds the ROM mode) is not absence.
+			 */
 			return found == -KOS_EBUSY ? -KOS_EBUSY : -KOS_ENOENT;
 		}
 	}
@@ -113,9 +132,14 @@ int vfs_ns_file_bind(uint8_t pid, const char *name, uint16_t flags,
 	return (int)entry->number;
 }
 
-/* KFILE_OP_READ: `arg0` = offset inside the caller buffer, `arg1` =
- * length; the descriptor is an OUT capture.  Returns the bytes
- * transferred (0 at end of file). */
+/**
+ * Read frame arg1 from nonnull inline ROMFS file at current position into OUT
+ * descriptor arg0 in staging-sized chunks. No descriptor EINVAL; exact EOF
+ * returns 0, otherwise count; negative reader/copy error returns immediately
+ * even after prior output/position advance. A position beyond EOF can reach
+ * reader EINVAL rather than clean EOF. Shared nucleus staging serialized and
+ * length bounded by chunk; no atomic output.
+ */
 static int16_t ns_file_read(struct vfs_ns_file *file,
 			    const struct kos_ipc_frame *frame)
 {
@@ -161,8 +185,12 @@ static int16_t ns_file_read(struct vfs_ns_file *file,
 	return (int16_t)done;
 }
 
-/* KFILE_OP_SEEK: `arg0` = whence, payload[1..4] = signed 32-bit offset;
- * the reply payload carries the resulting position at the same place. */
+/**
+ * Choose signed 32-bit SET/CUR/END base and add payload[1..4] offset, reject
+ * negative result/unknown whence with EINVAL; then publish position/reply and
+ * return 0. No explicit signed-overflow check or EOF clamp; caller keeps
+ * arithmetic representable. No storage I/O or descriptor lifetime.
+ */
 static int16_t ns_file_seek(struct vfs_ns_file *file,
 			    struct kos_ipc_frame *frame)
 {
@@ -188,7 +216,11 @@ static int16_t ns_file_seek(struct vfs_ns_file *file,
 	return 0;
 }
 
-/* KFILE_OP_META: the reply payload holds a packed `struct kfs_stat`. */
+/**
+ * Fill borrowed frame payload with packed FILE stat using inline size and
+ * unknown times/zero attributes, return 0. Nonnull file/frame required; no
+ * medium query, allocation or offset change.
+ */
 static int16_t ns_file_meta(struct vfs_ns_file *file,
 			    struct kos_ipc_frame *frame)
 {
@@ -208,9 +240,12 @@ static int16_t ns_file_meta(struct vfs_ns_file *file,
 	return 0;
 }
 
-/* `KFS_OP_STAT` for one `/system` path: `rel` is the provider-relative
- * remainder ("" for the ROMFS root).  The reply payload holds the packed
- * `struct kfs_stat`, exactly like the driver's STAT. */
+/**
+ * Fill packed stat for flat /system relative path: empty is directory, named
+ * file via ROMFS lookup. Return 0 or lookup/shape error; input and frame
+ * nonnull caller-owned. Reply copies on successful metadata construction; no
+ * bound handle allocated.
+ */
 int vfs_ns_file_meta(const char *rel, struct kos_ipc_frame *frame)
 {
 	struct kfs_stat st;
@@ -249,6 +284,12 @@ int vfs_ns_file_meta(const char *rel, struct kos_ipc_frame *frame)
 	return 0;
 }
 
+/**
+ * Resolve current-owner FILE handle for installed ROMFS endpoint, object
+ * unused. Refuse invalid/mistyped row EINVAL; route READ/SEEK/META, WRITE
+ * EROFS, SYNC 0 and unsupported op EINVAL. Borrowed frame/descriptor valid
+ * through call, inline offset changes per read/seek; no pointer retained.
+ */
 int16_t vfs_ns_file_dispatch(uint8_t handle, uint8_t object,
 			     struct kos_ipc_frame *frame)
 {
@@ -280,6 +321,13 @@ int16_t vfs_ns_file_dispatch(uint8_t handle, uint8_t object,
 	}
 }
 
+/**
+ * Enumerate flat ROMFS directory into caller map using shared staging/path
+ * scratch. cookie/count nonnull; caller validates output extent and count
+ * initialization. Return 0 or emit error; any directory-reader refusal becomes
+ * clean end, update count/cookie after completed rows; copied output persists
+ * on later refusal. No FILE token retained.
+ */
 int vfs_enum_romfs(uint8_t bank, uint16_t *cookie, uint16_t out,
 			 uint16_t out_size, uint16_t *count)
 {
@@ -298,7 +346,9 @@ int vfs_enum_romfs(uint8_t bank, uint16_t *cookie, uint16_t out,
 		while (name[length] != '\0') {
 			++length;
 		}
-		/* ROMFS is flat: every entry is a bindable FILE. */
+		/*
+		 * ROMFS is flat: every entry is a bindable FILE.
+		 */
 		result = vfs_emit(bank, out, slot, name, length, KOS_TYPE_FILE,
 				 0u);
 		if (result != 0) {

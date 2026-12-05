@@ -7,6 +7,7 @@
     "iocfat_memo.rel",
     "iocfat_cfile.rel",
     "iocfat_trunc.rel",
+    "iocfat_read.rel",
     "sdcc_indirect_calls.rel"
   ],
   "init": "iocfat_init",

@@ -1,7 +1,10 @@
 /* KonaOS far-code outcome program: the far half
  * of segment 2.
  *
- * Built with bank 2 and `--codeseg FAR2` through the SDK's FAR2= option
+ * On Zephyr-80 Mk2 the module is the CODE segment far2 of the CODE zone
+ * `exec` at 8000h (OVERLAYS=, PLACE=), entered through veneers and the
+ * `__banked` adapter.  On Zephyr-80 it is
+ * built with bank 2 and `--codeseg FAR2` through the SDK's FAR2= option
  * and linked at 8000h, so this module becomes the `_FAR2` area and the
  * container loads it into its own auxiliary bank, as segment 2: the
  * primary half maps it and calls `xmem_far_entry2` with `farcall`, and
@@ -21,9 +24,29 @@
 
 #include "kos.h"
 
+#if defined(KOS_BOARD_MK2)
+/* Zephyr-80 Mk2 reads back no latch: the sum of the CODE zone's first 16
+ * bytes names what the zone shows - this segment's own pages while its
+ * code runs (the primary half sums the same bytes of each segment's
+ * object, and zeroes its own page there). */
+static unsigned char window_token(void)
+{
+	const volatile unsigned char *p = (const volatile unsigned char *)0x8000u;
+	unsigned char sum = 0u;
+	unsigned char i;
+
+	for (i = 0u; i < 64u; ++i) {
+		sum = (unsigned char)(sum + p[i]);
+	}
+	return sum;
+}
+#define WINDOW_TOKEN() window_token()
+#else
 /* The banking latch (port 00h): mode in D4-D3, bank in D2-D0, page in
  * D7-D5.  Read directly. */
 __sfr __at 0x00 latch_port;
+#define WINDOW_TOKEN() latch_port
+#endif
 
 /* The primary half: a function and the far module of segment 1. */
 extern int xmem_far_primary(int value);
@@ -37,7 +60,7 @@ static const char far2_text[] = "far2";
 
 int xmem_far_entry2(int seed, int unused)
 {
-	unsigned char latch = latch_port;
+	unsigned char latch = WINDOW_TOKEN();
 	int value;
 
 	/* Primary data, then primary code: two bumps per far call. */
@@ -52,7 +75,7 @@ int xmem_far_entry2(int seed, int unused)
 unsigned int xmem_bk2(unsigned int seed) __banked
 {
 	unsigned int value = xmem_bk_16(seed);
-	unsigned char latch = latch_port;
+	unsigned char latch = WINDOW_TOKEN();
 
 	return (unsigned int)(((unsigned int)latch << 8) |
 			      ((value +

@@ -107,7 +107,25 @@ _snd_due_work::
 ; snd_voice_init: the descriptor page, the level page and every
 ; descriptor's invariant half, after the ports are loaded.  Foreground.
 ; ---------------------------------------------------------------------------
+; Routine: _snd_voice_init
+; Purpose: Align descriptor/level pages, copy lookup and initialize sixteen descriptors with
+; port/latch/register pointers. Entry: loaded ports and allocated static area. Exit: AF/BC/DE/HL
+; modified; waits idle, work clear. Does not clear the separate C active flags/instrument
+; registry.
+; Entry: loaded ports and allocated static area.
+; Exit: AF/BC/DE/HL modified; waits idle, work clear.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Align descriptor base and populate adjacent level lookup.
+; 2. Initialize each descriptor and derive chip/latch/desired-shadow pointers.
+; 3. Store register pointers and advance nibble index until page wraps.
 _snd_voice_init::
+; Phase 1: Align descriptor base and populate adjacent level lookup.
 	ld	hl, #_snd_desc_area + 255
 	ld	a, h
 	ld	(_snd_desc_page), a
@@ -129,6 +147,7 @@ _snd_voice_init::
 	ld	h, a
 	ld	l, #0
 	ld	c, #0			; C = the voice
+; Phase 2: Initialize each descriptor and derive chip/latch/desired-shadow pointers.
 _vi_loop:
 	ld	(hl), #0		; VD_FLAGS
 	inc	l
@@ -203,6 +222,7 @@ _vi_noise:
 	push	hl
 	ld	hl, #_snd_shadow_noise
 	add	hl, de
+; Phase 3: Store register pointers and advance nibble index until page wraps.
 _vi_store:
 	ex	de, hl			; DE = &shadow
 	pop	bc			; BC = &desired
@@ -230,7 +250,28 @@ _vi_store:
 ; ---------------------------------------------------------------------------
 ; snd_engine: HL = elapsed ticks (already capped by snd_tick).
 ; ---------------------------------------------------------------------------
+; Routine: _snd_engine
+; Purpose: Accumulate bounded HL ticks until earliest wait or forced work, then walk descriptors
+; in voice order and execute resident programs. Exit: AF/BC/DE/HL modified,
+; pending/countdown/work updated. Fresh programs use this call's count; period/noise precede
+; attenuation, no source I/O. Valid compiled programs and serialized foreground publication are
+; required.
+; Entry: HL = elapsed ticks already bounded by dispatcher; initialized aligned descriptors and complete resident voice programs.
+; Exit: AF/BC/DE/HL modified, pending/countdown/work updated.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
+; Implementation walkthrough:
+; 1. Skip no-work ticks and accumulate elapsed until countdown.
+; 2. Reset traversal totals and select direct/valid fast path.
+; 3. Consume forced/silence state then active waits/programs in voice order.
+; 4. Decode resident opcodes and consume bounded remaining tick budget.
+; 5. Commit period/noise before attenuation; preserve countdown minimum.
 _snd_engine::
+; Phase 1: Skip no-work ticks and accumulate elapsed until countdown.
 	ld	a, (_snd_voice_work)
 	or	a
 	ret	z
@@ -247,6 +288,7 @@ _snd_engine::
 	sbc	hl, de
 	ret	c
 	ld	hl, (_snd_pending)
+; Phase 2: Reset traversal totals and select direct/valid fast path.
 _engine_walk:
 	ld	(_snd_elapsed), hl
 	ld	hl, #0
@@ -273,6 +315,7 @@ _voice_skip:				; L = the descriptor base
 	add	a, #16
 	ld	l, a
 	jr	z, _walk_done
+; Phase 3: Consume forced/silence state then active waits/programs in voice order.
 _voice_loop:
 	ld	a, (hl)
 	or	a
@@ -365,6 +408,7 @@ _ops:					; L = VD_WAIT + 1
 	inc	l			; VD_LEVEL
 	xor	a
 	ld	(_snd_touched), a
+; Phase 4: Decode resident opcodes and consume bounded remaining tick budget.
 _op_loop:
 	ld	a, (de)
 _op_dispatch:
@@ -538,6 +582,7 @@ _op_end:
 
 ; Commit this voice's changes: the period, the noise, then the
 ; attenuation.  L = VD_CURSOR + 1.
+; Phase 5: Commit period/noise before attenuation; preserve countdown minimum.
 _commit:
 	ld	a, (_snd_touched)
 	or	a
@@ -578,6 +623,18 @@ _commit_touched:
 	jr	_commit_atten
 
 ; The touched period and noise: A = the touch bits.  Keeps HL.
+; Routine: _commit_regs
+; Purpose: Commit touched period then forced noise through output primitives. Entry: A=touch
+; bits, HL within current descriptor. Exit: HL retained; AF/BC/DE modified. Used before
+; attenuation, no independent validation.
+; Entry: A=touch bits, HL within current descriptor.
+; Exit: HL retained; AF/BC/DE modified.
+; Preserves: HL, IX, IY and alternate registers.
+; Clobbers: AF, BC, DE.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _commit_regs:
 	push	hl
 	ld	c, a
@@ -624,6 +681,17 @@ _commit_regs:
 
 ; The countdown keeps the earliest active wait: BC = a voice's wait.
 ; Keeps HL, BC, DE.
+; Routine: _track_min
+; Purpose: Lower earliest wait when BC is smaller. Entry: BC=voice wait; Exit: HL/BC/DE
+; retained, AF modified. Countdown is engine-owned shared state.
+; Entry: BC=voice wait; Exit: HL/BC/DE retained, AF modified.
+; Exit: HL/BC/DE retained, AF modified.
+; Preserves: BC, DE, HL, IX, IY and alternate registers.
+; Clobbers: AF.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _track_min:
 	push	hl
 	ld	hl, (_snd_countdown)
@@ -635,6 +703,17 @@ _track_min:
 	ret
 
 ; A = voice.  HL = its descriptor base.
+; Routine: _descriptor_for_a
+; Purpose: Map A voice to descriptor base using nibble rotation. Entry: caller proves voice0..15
+; and descriptor page initialized. Exit: HL=base, A modified; BC/DE retained. No range check.
+; Entry: caller proves voice0.
+; Exit: HL=base, A modified; BC/DE retained.
+; Preserves: BC, DE, IX, IY and alternate registers.
+; Clobbers: AF, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _descriptor_for_a:
 	rlca
 	rlca
@@ -647,6 +726,17 @@ _descriptor_for_a:
 	ret
 
 ; uint8_t snd_voice_level(uint8_t voice): A = voice -> A = its level.
+; Routine: _snd_voice_level
+; Purpose: Read descriptor linear level. Entry: A=validated voice0..15; Exit: A=level, HL
+; modified, BC/DE retained. No session or active-state check.
+; Entry: A=validated voice0.
+; Exit: A=level, HL modified, BC/DE retained.
+; Preserves: BC, DE, IX, IY and alternate registers.
+; Clobbers: AF, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: No local DI/EI; serialized shared foreground/tick state, no reentrant use.
 _snd_voice_level::
 	call	_descriptor_for_a
 	ld	a, l
@@ -656,12 +746,33 @@ _snd_voice_level::
 	ret
 
 ; A = voice.  Publish a freshly compiled program atomically.
+; Routine: _snd_voice_install
+; Purpose: DI, compute compiled program address, publish descriptor active/cursor/wait/level and
+; shared active/work flags, then unconditional EI/RET. Entry: A=validated voice, complete
+; resident program. Exit: AF/BC/DE/HL modified; IX/IY untouched. Does not restore entry IFF; NMI
+; is not masked and must not consume half-published descriptor state.
+; Entry: A=validated voice, complete resident program.
+; Exit: AF/BC/DE/HL modified; IX/IY untouched.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: DI around descriptor writes, unconditional EI immediately before RET; does not
+; restore entry IFF. NMI is not masked and must not consume partial descriptor state.
+; Implementation walkthrough:
+; 1. Mask IRQ before multi-byte program publication.
+; 2. Compute fixed86-byte program base for validated voice.
+; 3. Publish descriptor and shared active/work flags.
+; 4. Unconditionally enable IRQ before return; entry IFF is not restored.
 _snd_voice_install::
+; Phase 1: Mask IRQ before multi-byte program publication.
 	di
 	ld	c, a			; C = the voice
 	call	_descriptor_for_a
 	push	hl
 	; cursor = programs + voice * 86
+; Phase 2: Compute fixed86-byte program base for validated voice.
 	ld	l, c
 	ld	h, #0
 	add	hl, hl			; * 2
@@ -686,6 +797,7 @@ _snd_voice_install::
 	add	hl, de
 	ex	de, hl			; DE = the program
 	pop	hl			; the descriptor
+; Phase 3: Publish descriptor and shared active/work flags.
 	ld	a, (hl)
 	and	#VF_FORCE
 	or	#VF_ACTIVE
@@ -708,14 +820,35 @@ _snd_voice_install::
 	ld	hl, #_snd_voice_active
 	add	hl, de
 	ld	(hl), #1
+; Phase 4: Unconditionally enable IRQ before return; entry IFF is not restored.
 	ei
 	ret
 
 ; A = voice.  Idle it and publish a pending attenuation-15 write.
+; Routine: _snd_voice_clear
+; Purpose: DI, idle descriptor, set pending silence/current level0 and active/work flags, then
+; unconditional EI/RET. Entry: A=validated voice; Exit: AF/BC/DE/HL modified, IX/IY untouched.
+; No immediate OUT, preserves force flag. Does not restore entry IFF or mask NMI.
+; Entry: A=validated voice; Exit: AF/BC/DE/HL modified, IX/IY untouched.
+; Exit: AF/BC/DE/HL modified, IX/IY untouched.
+; Preserves: IX, IY and alternate registers.
+; Clobbers: AF, BC, DE, HL.
+; Stack: Current caller stack; balanced temporary saves and CALL/RET frames, no SP switch.
+; Mapping: No DAT writes. Caller keeps code, referenced arrays and current stack mapped; direct
+; ports require live exclusive card.
+; Interrupts: DI around descriptor writes, unconditional EI immediately before RET; does not
+; restore entry IFF. NMI is not masked and must not consume partial descriptor state.
+; Implementation walkthrough:
+; 1. Mask IRQ before descriptor/active updates.
+; 2. Preserve force while replacing active with pending silence.
+; 3. Clear level, set desired mute and signal work.
+; 4. Unconditionally enable IRQ before return; NMI was never masked.
 _snd_voice_clear::
+; Phase 1: Mask IRQ before descriptor/active updates.
 	di
 	ld	c, a
 	call	_descriptor_for_a
+; Phase 2: Preserve force while replacing active with pending silence.
 	ld	a, (hl)
 	and	#VF_FORCE
 	or	#VF_ATTEN_PENDING
@@ -727,6 +860,7 @@ _snd_voice_clear::
 	inc	l
 	inc	l
 	inc	l
+; Phase 3: Clear level, set desired mute and signal work.
 	ld	(hl), #0		; VD_LEVEL
 	inc	l
 	ld	(hl), #0x0F		; VD_ATT_DESIRED
@@ -738,5 +872,6 @@ _snd_voice_clear::
 	ld	hl, #_snd_voice_active
 	add	hl, de
 	ld	(hl), #0
+; Phase 4: Unconditionally enable IRQ before return; NMI was never masked.
 	ei
 	ret

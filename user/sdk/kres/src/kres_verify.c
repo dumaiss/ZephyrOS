@@ -18,10 +18,17 @@
 /* Records one bitmap window covers: the shared buffer's bits. */
 #define WINDOW_RECORDS ((uint32_t)KRES_RECORD_SIZE * 8u)
 
+/**
+ * Current 4096-record overlap-bitmap origin, shared by verification helpers
+ * and serialized by the caller.
+ */
 static uint32_t window_base;
 
-/* Mark the records of [start, start + count) inside the window;
- * -KRES_E_BAD when one is marked already (an overlap). */
+/**
+ * Mark the intersection of an extent with the current 4096-record bitmap
+ * window. Return BAD on a previously marked record; earlier marks remain,
+ * and the caller bounds extent arithmetic.
+ */
 static int window_mark(uint32_t start, uint32_t count)
 {
 	uint32_t low = start;
@@ -46,7 +53,11 @@ static int window_mark(uint32_t start, uint32_t count)
 	return 0;
 }
 
-/* Verify one entry's fields, returning 0 or a negated error. */
+/**
+ * Validate catalog name/padding/flags, nonzero allocation, extent below
+ * next_record and physical used-byte availability. Empty resources need no
+ * payload bytes; success is not an overlap or name-order check.
+ */
 static int entry_check(const uint8_t *entry, const kres_container *c,
 		       uint32_t file_size)
 {
@@ -83,7 +94,11 @@ static int entry_check(const uint8_t *entry, const kres_container *c,
 	return 0;
 }
 
-/* The header bytes the parser does not read must be zero. */
+/**
+ * Require the reserved selector byte and unused header tail to be zero,
+ * returning boolean validity. The main parser handles the other reserved
+ * fixed field.
+ */
 static int header_reserved_zero(const uint8_t *header)
 {
 	uint16_t i;
@@ -99,6 +114,19 @@ static int header_reserved_zero(const uint8_t *header)
 	return 1;
 }
 
+/**
+ * Check sealed geometry and every ordered entry, then detect overlap with
+ * bounded bitmap windows before publishing optional usage totals. Reads use
+ * a separate record cache so the shared bitmap survives catalog access.
+ * Failure leaves usage untouched.
+ *
+ * Implementation walkthrough:
+ * 1. Check sealed catalog termination and active catalog physical presence.
+ * 2. Validate entry fields and strictly increasing names while totaling
+ * live records.
+ * 3. Scan bitmap windows for header/catalog/resource overlap.
+ * 4. Publish accounting only after every validation pass succeeds.
+ */
 static int verify_open(kres_container *c, uint32_t size,
 		       struct kres_usage *usage)
 {
@@ -112,6 +140,7 @@ static int verify_open(kres_container *c, uint32_t size,
 
 	/* The sealed layout: the catalog fills exactly its records and
 	 * ends the container. */
+	/* Phase 1 — Check sealed catalog termination and active catalog physical presence. */
 	if (c->sealed != 0u &&
 	    (c->catalog_records[0] != fill ||
 	     (uint32_t)c->catalog_start[0] + fill != c->next_record)) {
@@ -123,6 +152,7 @@ static int verify_open(kres_container *c, uint32_t size,
 	}
 	/* The entry pass: fields, and names strictly increasing (sorted
 	 * and unique at once). */
+	/* Phase 2 — Validate entry fields and strictly increasing names while totaling live records. */
 	for (index = 0u; index < c->resource_count; ++index) {
 		const uint8_t *entry = kres_entry_at(c, index, scratch);
 
@@ -143,6 +173,7 @@ static int verify_open(kres_container *c, uint32_t size,
 		live += kres_get32(entry + KRES_ENT_ALLOCATED);
 	}
 	/* The overlap pass, one bitmap window at a time. */
+	/* Phase 3 — Scan bitmap windows for header/catalog/resource overlap. */
 	catalog = (uint32_t)c->catalog_records[0] + c->catalog_records[1];
 	for (window_base = 0u; window_base < c->next_record;
 	     window_base += WINDOW_RECORDS) {
@@ -168,6 +199,7 @@ static int verify_open(kres_container *c, uint32_t size,
 			}
 		}
 	}
+	/* Phase 4 — Publish accounting only after every validation pass succeeds. */
 	if (usage != (struct kres_usage *)0) {
 		usage->resources = c->resource_count;
 		usage->catalog_capacity =
@@ -182,12 +214,28 @@ static int verify_open(kres_container *c, uint32_t size,
 	return 0;
 }
 
+/**
+ * Open through installed context, validate header/reserved bytes, entry
+ * geometry/order and live-extent overlap, then attempt close. Return the
+ * validation result while ignoring close status; successful verification
+ * depends on a stable file during the pass.
+ *
+ * Implementation walkthrough:
+ * 1. Validate install/path, open backing file and initialize local read
+ * descriptor.
+ * 2. Check physical header, parse geometry and inspect reserved bytes.
+ * 3. Run ordered-entry/overlap passes before optional accounting
+ * publication.
+ * 4. Drop borrowed cache and attempt close without overriding verification
+ * status.
+ */
 int kres_verify(const char *path, struct kres_usage *usage)
 {
 	kres_container c;
 	uint32_t size;
 	int result;
 
+	/* Phase 1 — Validate install/path, open backing file and initialize local read descriptor. */
 	if (kres_io == (const struct kres_io *)0 || path == (const char *)0) {
 		return -KOS_EINVAL;
 	}
@@ -198,6 +246,7 @@ int kres_verify(const char *path, struct kres_usage *usage)
 	memset(&c, 0, sizeof(c));
 	c.io_ctx = kres_ctx;
 	c.opened = 1u;
+	/* Phase 2 — Check physical header, parse geometry and inspect reserved bytes. */
 	result = kres_io->size(kres_ctx, &size);
 	if (result < 0) {
 		goto out;
@@ -218,7 +267,9 @@ int kres_verify(const char *path, struct kres_usage *usage)
 		result = -KRES_E_BAD;
 		goto out;
 	}
+	/* Phase 3 — Run ordered-entry/overlap passes before optional accounting publication. */
 	result = verify_open(&c, size, usage);
+	/* Phase 4 — Drop borrowed cache and attempt close without overriding verification status. */
 out:
 	kres_record_cache_drop(&c);
 	(void)kres_io->close(kres_ctx);

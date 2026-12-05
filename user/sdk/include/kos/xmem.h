@@ -1,20 +1,6 @@
-/* KonaOS SDK: extended-memory objects and the far aperture.
- *
- * The native family is the ABI's kos/xmem.h (SYS_XMEM_ALLOC / _FREE / _READ /
- * _WRITE / _INFO / _MAP).  These wrappers return a non-negative result or
- * the negated native error code, exactly like the other libkos clients.
- *
- * A mappable object can be opened through the mode-10 aperture:
- * `xmap` returns the token and the object's address, and
- * `aperture_open` writes the token to the memory-control port
- * (saving the previous latch), `aperture_close` restores it.  While
- * the aperture is open, plain pointer accesses in 8000h-BFFFh reach the
- * object - and every syscall buffer in that range belongs to the far bank
- * too (the buffer-identity rule), so a path or read/write buffer inside
- * the aperture names the object, not the program's own memory.
- *
- * Ordinary programs that never map anything keep their whole 56 KiB and
- * need none of this.
+/**
+ * xmem.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SDK_XMEM_H
@@ -23,33 +9,113 @@
 #include "kos/types.h"
 #include "kos/xmem.h"
 
-/* Reserve `size` bytes (KOS_XMEM_FLAG_*).  Returns the object handle
- * (>= 1) or -errno (KOS_EINVAL for a bad size or flag, KOS_ENOSPC when no
- * bank has room).  Contents are undefined. */
+/**
+ * Allocate undefined-content process-owned object using shared scratch; size
+ * counts bytes or8KiB units under UNITS. Return positive handle or negative
+ * errno; EINVAL bad zero/flags, ENOSPC exhausted size/pages/table. Caller
+ * releases runtime object with xfree after closing views; rounded capacity
+ * differs from request.
+ */
 int xalloc(unsigned int size, unsigned int flags);
 
-/* Release an object.  Returns 0 or -KOS_EINVAL (stale, foreign or
- * unknown handle). */
+/**
+ * Release owned runtime object; return0 or negative EINVAL for
+ * stale/foreign/segment handle, EBUSY while any referring view is open. EBUSY
+ * preserves object/descriptors. Success invalidates closed prepared views
+ * before freeing pages; generations wrap, no permanent uniqueness guarantee.
+ */
 int xfree(unsigned int handle);
 
-/* Copy `length` bytes between the object at `offset` and the program's
- * `buffer` (its bank follows the buffer-identity rule).  Returns the
- * bytes moved or -errno. */
-int xread(unsigned int handle, unsigned int offset, void *buffer,
+/**
+ * Copy between owned object at24-bit offset and current mapped caller buffer
+ * through shared scratch; return transferred count or negative errno. High
+ * byte rejects EINVAL locally; kernel bounds against ALLOCATED page capacity,
+ * not requested logical bytes. length0 can use exact end and ignore buffer.
+ * Source/destination bytes remain accessible for call; no alias/atomicity
+ * guarantee.
+ */
+int xread(unsigned int handle, unsigned long offset, void *buffer,
 		  unsigned int length);
-int xwrite(unsigned int handle, unsigned int offset,
+/**
+ * Copy between owned object at24-bit offset and current mapped caller buffer
+ * through shared scratch; return transferred count or negative errno. High
+ * byte rejects EINVAL locally; kernel bounds against ALLOCATED page capacity,
+ * not requested logical bytes. length0 can use exact end and ignore buffer.
+ * Source/destination bytes remain accessible for call; no alias/atomicity
+ * guarantee.
+ */
+int xwrite(unsigned int handle, unsigned long offset,
 		   const void *buffer, unsigned int length);
 
-/* The object's logical description into `out`.  Returns 0 or -errno. */
+/**
+ * Require nonnull writable native info record, else EINVAL; invoke INFO using
+ * shared scratch. Return0 or negative syscall result. Reports
+ * requested/rounded capacity in bytes or UNITS, no object ownership transfer.
+ */
 int xinfo(unsigned int handle, struct kos_xmem_info *out);
 
-/* Map a mappable object: returns the aperture token or -errno, and
- * `*address` receives the object's address in the aperture. */
-int xmap(unsigned int handle, unsigned int *address);
+/**
+ * Stage borrowed8page list/count/entry through shared scratch for one-way
+ * takeover. Kernel validates before DI; accepted call abandons KonaOS and
+ * never returns, refusal is negative error. Stop/reset requests may be ignored
+ * failures, so do not infer every source/hardware device is acknowledged
+ * quiescent. Prepare display before takeover; no returning bridge.
+ */
+int personality(const struct kos_personality_page *pages, unsigned char count,
+		unsigned int entry);
 
-/* Open the aperture onto a mapped object: writes `token` and returns the
- * previous latch.  Close restores that latch exactly. */
-unsigned char aperture_open(unsigned char token);
-void aperture_close(unsigned char previous);
+/**
+ * Caller-owned DATA-view descriptor borrowing object and kernel prepared id.
+ * ptr/length describe prepared span, valid to access only while opened on top
+ * of zone. xview does not activate; vfree clears ONLY id on success, retaining
+ * stale other fields. Object,descriptor and each mapping activation have
+ * distinct lifetimes.
+ */
+struct kview {
+	unsigned char id;
+	unsigned char zone;
+	void *ptr;
+	unsigned int length;
+};
+
+/**
+ * Require nonnull writable v and offset high24..31 zero, else EINVAL without
+ * output. Stage PREPARE through shared scratch, copy id/zone/address/span only
+ * on nonnegative id, return0. Own prepared descriptor until vfree/object
+ * free/exit; it does NOT map or activate it. Object, descriptor and activation
+ * lifetimes are distinct.
+ */
+int xview(unsigned int handle, unsigned long offset, unsigned int length,
+	  unsigned char zone, struct kview *v);
+/**
+ * Require nonnull prepared-view descriptor pointer. RST28 opens DATA view or
+ * closes zone top, restoring predecessor/home map; return0 or negative
+ * EINVAL/EBUSY. ptr valid for object span only while that view is top; caller
+ * code/stack/data used across transition must remain mapped. Does not
+ * allocate/free object or descriptor.
+ */
+int vopen(const struct kview *v);
+/**
+ * Require nonnull prepared-view descriptor pointer. RST28 opens DATA view or
+ * closes zone top, restoring predecessor/home map; return0 or negative
+ * EINVAL/EBUSY. ptr valid for object span only while that view is top; caller
+ * code/stack/data used across transition must remain mapped. Does not
+ * allocate/free object or descriptor.
+ */
+int vclose(const struct kview *v);
+/**
+ * Require nonnull top/v prepared descriptors for same DATA zone. Atomically
+ * replace top mapping with v via RST28; return0 or negative error, refusal
+ * preserves mapping. Caller code/stack must survive map change; descriptor
+ * lifetime unchanged, old top becomes closed on success.
+ */
+int vreplace(const struct kview *top, const struct kview *v);
+/**
+ * Require nonnull accessible v (not checked), release v.id through shared
+ * scratch. On exact0 clear ONLY id; ptr/zone/length remain stale. On refusal
+ * retain id. Return result; close an open DATA view first, loader CODE
+ * descriptors are pinned. Serialized scratch use required.
+ */
+int vfree(struct kview *v);
 
 #endif /* KOS_SDK_XMEM_H */

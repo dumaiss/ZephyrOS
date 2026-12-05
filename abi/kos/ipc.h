@@ -1,77 +1,17 @@
-/* KonaOS native IPC syscall interface (public native ABI).
- *
- * The IPC substrate is the nucleus mechanism behind architecture sections
- * 4.9: drivers export endpoints, clients hold opaque handles, and a
- * call is one bounded 32-byte frame copied in at entry and back on reply.
- * Large payloads move through nucleus-issued buffer descriptors, never
- * through caller addresses: the ABI has no raw cross-domain pointer.
- *
- * Argument-block placement: both blocks live in the caller *window*,
- * 0100h-1FFFh (KOS_USER_BUFFER_BASE .. KOS_SYSCALL_WINDOW_END).  The
- * P-normalizing gate (kernel/syscall/entry.asm) leaves only that part of
- * the caller's bank visible while the nucleus runs, so a block anywhere
- * else is refused with carry set and A = KOS_EINVAL before the IPC layer
- * is entered.  A caller therefore marshals through a low-window scratch:
- * libkos exports `kos_scratch` (shared, 16 bytes, pinned by the program
- * manifest) and its own `kos_ipc_call_block` / `kos_ipc_raw_req` for the
- * IPC calls (docs/sdk.md).
- *
- * Native syscalls (docs/abi.md section 6):
- *
- *   RST 30h, A = KOS_SYSCALL_CALL, HL = &struct kos_ipc_call_args
- *       carry clear: the call was dispatched (or refused by the IPC
- *       layer); HL = the IPC status: 0 or positive from the driver,
- *       negative -KOS_E* for a refusal (unknown handle or descriptor,
- *       forged descriptor id, copy bounds, nesting depth, re-entrancy).
- *       The reply frame and the status are written back into the block.
- *       carry set:  A = KOS_EINVAL, the request never reached the IPC
- *       layer (block outside the caller window, bad frame length, bad
- *       reserved byte).
- *
- * Descriptor convention: one optional caller buffer per call, named by
- * `buffer`/`length`/`direction` in the call block.  The nucleus captures
- * it at entry from the caller's saved execution latch (bank and page) as
- * a small id, hands the id to the driver in the frame's `desc` field,
- * and refuses (KOS_EINVAL) any address outside the caller buffer window
- * 0100h-DFFFh (the caller's own bank) plus the common window
- * E000h-FFFFh, which every mapping shows at the same address, or any
- * length above KOS_IPC_DESC_MAX.  Drivers reach the buffer only through
- * the nucleus copies, with bounds checked on every use:
- *
- *   copy_in (id, offset, driver_buffer, length)   caller -> driver
- *   copy_out(id, offset, driver_buffer, length)   driver -> caller
- *
- * `offset + length` may never exceed the captured descriptor length.
- * A caller address in 8000h-BFFFh with a nonzero saved page names the
- * far bank shown by the mode-10 aperture (architecture 7.2); the copy
- * resolvers use the resolved bank, not the primary one.
- *
- * Copy paths (architecture 4.9).  Which mapping moves
- * the bytes is picked per request, and all three paths are correct for
- * every accepted descriptor; only the first two are fast:
- *
- *   A  the caller buffer is in 0000h-1FFFh (the caller window mode 11
- *      shows) or in the common window: one LDIR in the driver mapping.
- *   B  the caller buffer is in the caller's bank clear of 8000h-BFFFh
- *      and the driver buffer lies in bank 6's 8000h-BFFFh: one LDIR
- *      with mode 10 selected over the caller's bank and page 1, so the
- *      aperture shows bank 6 at the address the driver named.  The
- *      primitive restores the latch exactly and is interruptible; page 1
- *      is nucleus-internal and never appears in a caller's latch.
- *   C  everything else, including a driver buffer outside
- *      8000h-BFFFh: chunked through the nucleus's application-bank copy
- *      gate, and counted as slow.
- *
- * A driver buffer that is the source or target of copy_in/copy_out
- * therefore belongs in bank 6's 8000h-BFFFh: that is the one bank-6
- * range the mode-11 window and the mode-10 aperture both show at the
- * same address.  A driver that places one elsewhere still works, on
- * path C.
- *
- * The frame is fixed at 32 bytes and is the only request/reply envelope:
- * 8-byte header plus 24 payload bytes.  Operation numbers, flags and
- * payload encodings belong to the versioned driver protocols, never to
- * this header.
+/**
+ * Native synchronous IPC ABI. RST30 CALL uses a low0100h..1FFFh argument
+ * block; current caller-map buffers are captured as bounded descriptors, not
+ * cross-domain raw pointers. The common syscall gate saves caller SP/map/IFF,
+ * selects system context on its common stack and restores caller context on
+ * return. Carry-set structural error uses A errno; carry-clear HL is SIGNED
+ * provider/nucleus result and can be negative. Completed endpoint invocation
+ * writes frame.status at30, and CALL separately writes argument-block status
+ * at42; early refusal can retain either stored value. Frame is6-byte
+ * prefix+24payload+2status. Descriptor copies check direction/identity/extents
+ * and use nucleus copy windows/borrowed spans; no mode10/11 aperture or fixed
+ * driver bank model applies. Internal uint16 driver-window arithmetic has a
+ * separately recorded wrap limitation; no universal arbitrary-pointer safety
+ * guarantee. Native records below own the exact packing and values.
  */
 
 #ifndef KOS_IPC_H
@@ -79,8 +19,10 @@
 
 #include "kos/types.h"
 
-/* Native syscall numbers.  A client reaches a provider through a bound
- * namespace handle (the ABI's kos/object.h), never by class/instance. */
+/**
+ * RST30 selector for call; native syscall input/output blocks and
+ * carry/primary-result rules are documented in this header. This is the current native selector; it allocates no storage.
+ */
 #define KOS_SYSCALL_CALL   0x07u
 
 /* The request/reply frame: fixed size, copied at every crossing. */
@@ -105,6 +47,16 @@
 /* Endpoint registration flags (driver bootstrap interface). */
 #define KOS_IPC_EP_REENTRANT 0x01u /* a call into an active endpoint runs */
 
+/**
+ * Fixed32-byte request/reply envelope: op/flags/desc/arg0/arg1,24 payload
+ * bytes, signed status at offset30. Caller owns request copy, nucleus captures
+ * descriptor identity for synchronous lifetime. Completed endpoint writes
+ * status; early refusal may leave incoming status unchanged. The six-byte
+ * prefix plus24 payload plus2status is32, not8+24. Native SDCC layout is
+ * packed without inserted field padding; multibyte fields are little-endian.
+ * Size/offset assertions pin the layout where present. This record owns no
+ * allocation.
+ */
 struct kos_ipc_frame {
 	uint8_t op;                        /* protocol operation number  */
 	uint8_t flags;                     /* protocol flags             */
@@ -115,12 +67,16 @@ struct kos_ipc_frame {
 	int16_t status;                    /* call status, filled by the nucleus */
 };
 
-/* 07h CALL {handle, op, flags, frame_length, buffer, length, direction,
- * reserved, frame, status}.  `frame_length` is the protocol frame size
- * (1..32); `buffer`/`length`/`direction` name the one optional caller
- * buffer (length 0 means no descriptor and `buffer` is ignored), and
- * `reserved` must be zero.  The driver's reply frame and status land
- * back in the block. */
+/**
+ * Forty-four-byte low-window CALL block:10-byte wrapper prefix,32-byte frame
+ * and DISTINCT signed status at42. frame.status at30 within frame is
+ * separately written on completed endpoint invocation. Carry-clear signed
+ * primary result can be negative and early refusals can leave either stored
+ * status unchanged. SDK serializes this global block. Native SDCC layout is
+ * packed without inserted field padding; multibyte fields are little-endian.
+ * Size/offset assertions pin the layout where present. This record owns no
+ * allocation.
+ */
 struct kos_ipc_call_args {
 	uint8_t handle;
 	uint8_t op;

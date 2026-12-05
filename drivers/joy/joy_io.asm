@@ -33,11 +33,35 @@ KOS_JOY_EINVAL    = 0xFFFE		; -KOS_EINVAL
 
 	.area _CODE
 
-; ---------------------------------------------------------------------------
-; int16_t joy_driver_dispatch(struct kos_ipc_frame *frame);
-;   sdcccall(1): HL = frame, the result in DE.  Non-zero flags, an
-;   unknown operation and a pad above 1 are -KOS_EINVAL.
-; ---------------------------------------------------------------------------
+; ----------------------------------------------------------------------
+; Routine: _joy_driver_dispatch
+;
+; Purpose:
+;   Serve raw pad read/info.
+; Entry:
+;   HL visible mutable frame, flags 0; READ arg0 pad 0/1.
+; Exit:
+;   DE 0 with payload, EINVAL flags/op/pad refusal; no state or IRQ
+;   ownership.
+; Clobbers:
+;   AF/BC/DE/HL and callback caller-saved registers may change; no
+;   additional register preservation is promised beyond explicit saves.
+; Stack:
+;   Current mapped driver stack, normal CALL/RET; no SP switch.
+; Mapping:
+;   Driver code/state and all borrowed buffers remain mapped; no local DAT
+;   write.
+; Interrupts:
+;   No local DI/EI; caller supplies foreground serialization. Called
+;   callbacks/port primitives follow their stated entry-IFF policy.
+;
+;
+; Algorithm details:
+;   int16_t joy_driver_dispatch(struct kos_ipc_frame *frame);
+;     sdcccall(1): HL = frame, the result in DE.  Non-zero flags, an
+;     unknown operation and a pad above 1 are -KOS_EINVAL.
+;
+; ----------------------------------------------------------------------
 _joy_driver_dispatch::
 	ld	de,#KOS_JOY_EINVAL
 	ld	a,(hl)			; op

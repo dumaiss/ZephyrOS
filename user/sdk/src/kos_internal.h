@@ -1,9 +1,6 @@
-/* KonaOS libkos internal: the shared argument-block overlay.
- *
- * The FS/exec wrappers and the extended-memory wrappers build every
- * packed block here and marshal it through the
- * shared low-window scratch defined in runtime.asm.  This header is
- * private to user/sdk/src and is never installed.
+/**
+ * kos_internal.h: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #ifndef KOS_SRC_INTERNAL_H
@@ -17,6 +14,12 @@
 #include "kos/xmem.h"
 #include "kos/rt.h"
 
+/**
+ * SDK-private typed overlay over runtime.asm16-byte low-data scratch. Every
+ * union alternative borrows input/output buffers only during synchronous
+ * crossing; wrappers overwrite one another. Event trampoline saves the
+ * low-data section only, not arbitrary SDK globals; serialize ordinary use.
+ */
 union kos_syscall_block {
 	struct kfs_path_args    path;
 	struct kfs_open_args    open;
@@ -33,28 +36,44 @@ union kos_syscall_block {
 	struct kos_xmem_free_args  xmem_free;
 	struct kos_xmem_io_args    xmem_io;
 	struct kos_xmem_info_args  xmem_info;
-	struct kos_xmem_map_args   xmem_map;
+	struct kos_view_prepare_args view_prepare;
+	struct kos_view_release_args view_release;
+	struct kos_personality_args personality;
 	struct kos_seg_info_args   seg_info;
-	struct kos_seg_map_args    seg_map;
 	struct kos_rt_register_args rt_register;
 	struct kos_rt_info_args     rt_info;
 };
 
+/**
+ * runtime.asm-owned16-byte low-window union scratch overwritten by syscall
+ * wrappers; arguments/replies live only through serialized call. Event
+ * trampoline backs up marshaling section, not all SDK state.
+ */
 extern union kos_syscall_block kos_scratch;
 
-/* Low-level gate stub (ipcgate.asm): one RST 30h with the request's
- * number and block.  Carry-set nucleus errors map to -errno. */
+/**
+ * Require accessible four-byte request {number,block,error}; gate block must
+ * be low0100h..1FFFh. Clear error, preserve its address on stack, RST30 and
+ * return signed primary DE with error0. On carry set store error1 and tail-map
+ * A errno to negativeDE. Distinguishes carried structural errors from signed
+ * carry-clear provider status.
+ */
 int kos_ipc_raw_call(struct kos_ipc_call_req *req);
 
-/* One raw syscall through the shared gate stub: `number` with `block` as
- * the packed argument block.  Returns the syscall result or the negated
- * error code; the block is always this program's low-window scratch. */
+/**
+ * Stage syscall number/block in shared raw request, clear error then invoke
+ * raw gate. Return signed primary result or negative carried errno; inspect
+ * raw_req.error to distinguish structural rejection from carry-clear negative
+ * provider status. Serialized wrapper use required.
+ */
 int kos_ipc_raw(unsigned char number, void *block);
 
-/* The stream layer's exit hook, defined by the console client and set by
- * `fopen`: `exit` flushes the console and, when the stream layer is
- * linked, every open stream - while a program that never opens a stream
- * links none of the stream code.  It is NULL until the first `fopen`. */
+/**
+ * Optional process-lifetime stream-exit hook kos_stream_flush:NULL until
+ * fopen, then kos_stdio_flush_all. Called after console flush; failures
+ * ignored. This row is a function-pointer variable declaration, not a callable
+ * void routine.
+ */
 extern void (*kos_stream_flush)(void);
 
 #endif /* KOS_SRC_INTERNAL_H */

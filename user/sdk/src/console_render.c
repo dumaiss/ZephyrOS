@@ -1,15 +1,16 @@
-/* One versioned console render stream as a single descriptor transaction.
- *
- * The stream layout is the public kos/console_render.h ABI.  Pending
- * buffered output is flushed before the request so bytes already accepted
- * by the console keep their order.  A backend without the extension
- * answers -KOS_ENOTSUP; libtui then uses its ANSI renderer.
+/**
+ * console_render.c: native SDK implementation/contracts. Public declarations
+ * own caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 #include "kos/protocol.h"
 #include "kos/console_render.h"
 
+/**
+ *  Require nonnull stream and header-size..4096 length, else EINVAL.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_render(const void *stream, unsigned int length)
 {
 	struct kos_ipc_request req;

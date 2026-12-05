@@ -1,21 +1,25 @@
-/* KonaOS libkos: idle, the wait for the next interrupt.
- *
- * A program waiting on input calls idle() between empty polls: it then
- * polls once per interrupt and the CPU is halted in between, which keeps
- * the bus activity of a polling loop out of the audio band (the sound
- * card picks it up).  A HALT needs an interrupt to end it: the one source
- * every system that has it keeps running is the timer driver's tick, so
- * idle() halts only where `/dev/timer` exists (asked once) and returns at
- * once elsewhere.  The RT clock's NMIs end a HALT too; the halt waits on
- * through them for a maskable interrupt (kos/rt.h, KOS_IRQ_LAST_SOURCE).
+/**
+ * idle.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
 
+/** Private assembly wait: last points to common IRQ-source marker; future maskable IRQ is caller precondition. Returns immediately if IFF disabled; NMI-only wakes repeat HALT. No local SP/map switch. */
 void kos_idle_halt(volatile uint8_t *last);
 
+/**
+ * Program-lifetime cached timer-probe
+ * state:0unasked,1halt-capable,2never-halt. idle alone writes; it does not
+ * track later source liveness.
+ */
 static unsigned char idle_mode; /* 0 = not asked yet, 1 = halt, 2 = never */
 
+/**
+ *  Cache one timer bind/type probe as halt-capable or never-halt; unbind
+ * errors ignored.
+ * @see user/sdk/include/kos/process.h for caller contract.
+ */
 void idle(void)
 {
 	if (idle_mode == 0u) {

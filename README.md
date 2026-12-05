@@ -1,111 +1,65 @@
 # KonaOS
 
-KonaOS is the native operating system of the Zephyr-80, a Z80 machine with
-banked SRAM, a V9958 video card, an I/O controller for USB keyboards and an
-SD card. It is a trusted, single-tasking system: a small nucleus in one
-bank, resident drivers in a second, and programs in the rest, with one
-namespace (`/fs`, `/system`, `/dev`), typed handles, extended memory and
-far code for programs that need more than 56 KiB.
+KonaOS is the native operating system for the Zephyr-80 Mk2: a trusted,
+single-tasking Z80 system with LS612 mapped memory, resident drivers, typed
+handles and one namespace (`/system`, `/fs`, `/dev`). The production system
+starts the shell; the monitor is a diagnostic program and boot fallback.
 
 ## Where to start
 
-| you want to | read |
-|---|---|
-| **write a program** | [`docs/sdk.md`](docs/sdk.md): the SDK, the build rule, the API, far code and data, the standalone SDK. Then [`docs/abi.md`](docs/abi.md) and [`docs/filesystem.md`](docs/filesystem.md) |
-| **write or change a driver** | [`docs/devices.md`](docs/devices.md): the drivers and their protocols. Then [`docs/module-format.md`](docs/module-format.md) for the image and the loader |
-| **work on the OS itself** | [`docs/architecture.md`](docs/architecture.md): the contract. Then [`docs/memory.md`](docs/memory.md), [`docs/boot.md`](docs/boot.md), [`docs/vfs.md`](docs/vfs.md), [`docs/exe-format.md`](docs/exe-format.md), [`docs/romfs-format.md`](docs/romfs-format.md) |
-| **use the machine** | [`docs/monitor.md`](docs/monitor.md): the monitor and the production exerciser |
+| Task | Practical route | Contracts and explanation |
+|---|---|---|
+| Understand the operating system | [KonaOS architecture](docs/architecture.md) | [Glossary and reading map](docs/architecture.md#17-glossary-and-reading-map) |
+| Write an application | [Tutorials](docs/tutorials.md), then [application development](docs/development.md#application-development) | [SDK](docs/sdk.md), public headers linked there |
+| Write or change a driver | [Driver development](docs/driver-development.md) | [Devices](docs/devices.md), [module format](docs/module-format.md), [driver callbacks](drivers/include/driver.h) |
+| Work on the kernel | [Kernel development](docs/development.md#kernel-development) | [Architecture](docs/architecture.md), [memory](docs/memory.md), [ABI](docs/abi.md) |
+| Build or diagnose an image | [Build and debug](docs/development.md#build-and-debug) | [Boot](docs/boot.md), [monitor](docs/monitor.md) |
+| Maintain documentation | [Structure](docs/documentation/STRUCTURE.md), [style](docs/documentation/STYLE.md) | [Templates](docs/documentation/TEMPLATES.md), [traceability](docs/documentation/TRACEABILITY.md) |
 
-## Requirements
+## Requirements and build
 
-- SDCC 4.5 (`sdcc`, `sdasz80`, `sdldz80`) with the Z80 target
-- GNU Make
-- Python 3 (standard library only)
-
-## Building
+Use GNU Make, SDCC 4.5 with Z80 tools (`sdcc`, `sdasz80`, `sdldz80`,
+`sdar`, `makebin`), Python 3 and a host C compiler for native host utilities
+and the simulator library. Run these commands from the source checkout:
 
 ```sh
-make                  # the production image: build/konaos.bin (and build/zephyr80.bin)
-make check            # clean rebuild, reproducibility, layout checks, host tests,
-                      # the production replay in the simulator
-make sdk              # the standalone SDK: build/kos-sdk-<version>/ and its tarball
-make SYSTEM=<name>    # any image described by systems/<name>.json
-make clean            # remove build*/
+make KOS_JOBS=1                         # build-mk2/konaos-mk2.bin
+make sdk KOS_JOBS=1                     # build-mk2/sys/kos-sdk-0.2.0-mk2.tar.gz
 ```
 
-Acceptance images, each with its simulator replay:
+The SDK version is selected by [config/sdk.mk](config/sdk.mk). Its unpacked
+root is `build-mk2/sys/kos-sdk-0.2.0-mk2/`. Follow the
+[standalone tutorial](docs/tutorials.md#1-build-and-run-a-program) to build a
+program without rebuilding the OS. Emulator execution additionally needs MAME,
+a compatible image/map and the KonaOS plugin; ordinary compilation does not.
 
-| target | image |
-|---|---|
-| `make subsystem-selftest` | the ROMFS reader and the monitor |
-| `make process-selftest` | the process/EXE lifecycle: exec/exit, malformed containers, the allocator |
-| `make exe2-selftest` | the EXE v2 loader outcomes: BSS, DATA segments, large containers, rollback |
-| `make ipc-selftest` | the IPC substrate: copy paths, nesting, driver IRQs |
-| `make ns-selftest` | the namespace, the standard handles and publications |
-| `make fs-selftest` | files on `/fs` and `/system`, nested exec, with and without a card |
-| `make xmem-selftest` | extended memory, far code and banked calls |
-| `make console-serial-selftest` | the serial-console build, and the missing-driver boot failure |
-| `make helloworld-image` | the SDK demo image |
-
-Focused host checks: `make mod-test`, `make romfs-test`, `make exe-test`,
-`make monitor-test`, `make ioc-test`, `make hid-test`, `make v9958-test`.
+[Image selection](docs/development.md#image-selection) explains isolated
+`BUILD`/`MK2_DIR` outputs and focused image targets. `make check` performs a
+clean rebuild and broad validation, including an external WestOfHouse application
+prerequisite. `make clean` deletes `build*` directories. Preserve required
+artifacts and read the [validation workflow](docs/development.md#validation-and-measurement)
+before either command. A build target's existence is not hardware acceptance.
 
 ## Running on a board
 
-Program `build/konaos.bin` (512 KiB) into the ROM, connect a 115,200 8N1
-terminal to SIO channel B, and reset: the banner, the drivers and the
-monitor prompt appear. `X /system/hwtest.exe` at the prompt runs the
-production exerciser.
-
-To check a board automatically, build the image, flash it, start the tool
-and press RESET:
-
-```sh
-make smoke-hardware SERIAL_PORT=/dev/ttyUSB0          # production boot
-make smoke-hardware-hwtest SERIAL_PORT=/dev/ttyUSB0   # the exerciser
-make hardware-images                                  # every acceptance image
-```
-
-Each `smoke-hardware-*` target prints the image and SHA-256 it expects
-(`docs/boot.md` section 8).
-
-### Measuring the read path
-
-`make phase-image` builds a measurement image (`KOS_IOC_PHASES=1`) whose
-IOC driver records the clock at every step of a `/fs` block read, plus
-the card program that fetches and reports it.  The measurement is
-side-effect free and no shipped target defines the option:
-
-```sh
-make phase-image                     # build-phase/konaos.bin + build/user/readphase.exe
-# flash build-phase/konaos.bin, copy readphase.exe to the card as READPH.EXE
-readph BIG.BIN 256                   # a report per pass: min/mean/max per phase
-```
-
-The report's rows are the phases of one read (the transport, the cache,
-the staging copy, the caller copy) in 25.6 us counts, with the timer
-driver's own reading of the same read as a cross-check; `docs/validation/`
-has the replay that fixes the semantics.
+The production image is a 512 KiB ROM image. Follow
+[board bring-up](docs/development.md#board-bring-up) to identify and hash the
+exact file, program the board with its appropriate external programmer, and
+capture reset and device results. Physical board validation remains **PENDING**.
+Production uses the video/HID console; serial diagnostics and a serial-console
+image have distinct roles. Do not expect a production monitor prompt on serial.
 
 ## Tree
 
-```text
-boot/         reset and the ROM-to-RAM copy
-kernel/       the nucleus
-drivers/      resident drivers, and the driver kit (drivers/include/)
-formats/      the on-media formats: ROMFS, EXE, MOD
-abi/kos/      the public native ABI
-platform/     the machine description (constants only)
-systems/      one description per image
-config/       residency and SDK configuration
-linker/       the link script
-mk/kos.mk     the program build rule
-user/         the SDK, the monitor, the demo
-tools/        host packers, validators, the smoke tool
-tests/        host tests, simulator replays, target test code
-docs/         the documentation above
-```
+| Path | Purpose |
+|---|---|
+| `boot/`, `kernel/` | Reset/bootstrap and nucleus |
+| `drivers/` | Resident drivers, manifests and driver callback interface |
+| `abi/kos/`, `formats/` | Public native records and container layouts |
+| `platform/`, `config/`, `linker/`, `systems/` | Board, residency, link and image selection |
+| `mk/kos.mk`, `user/sdk/` | Native program rule, libraries, headers and examples |
+| `user/`, `UserSoftware/` | System programs and applications |
+| `tools/`, `tests/` | Host utilities and software validation |
+| `docs/` | Architecture, practical guides and validation records |
 
-## License
-
-See [`LICENSE`](LICENSE).
+See [LICENSE](LICENSE).

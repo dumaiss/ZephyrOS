@@ -1,15 +1,33 @@
-/* KonaOS VFS part: path normalization. */
-/* VFS path normalization.
- *
- * Absolute/relative paths, `.`, `..`, repeated slashes and traversal above
- * `/` are handled here.  No state is kept: the caller provides the output
- * buffer, so the function is safe from both the boot stack and the gate
- * stack.  Name comparison lives in one shared kernel helper
+/*
+ * KonaOS VFS part: path normalization.
+ */
+/*
+ * VFS path normalization. Absolute/relative paths, `.`, `..`, repeated slashes
+ * and traversal above `/` are handled here. No state is kept: the caller
+ * provides the output buffer, so the function is safe from both the boot stack
+ * and the gate stack. Name comparison lives in one shared kernel helper
  * (`kernel/lib/name.c`).
  */
 
 #include "kernel/vfs/vfs.h"
 
+/**
+ * Normalize borrowed NUL-terminated path against absolute canonical base into
+ * distinct writable out. Preserve case, collapse separators/dot, clamp parent
+ * at root. Return 0 or EINVAL for tested null/base/path/component/capacity
+ * refusals; partial output remains. out must not overlap base or path. Caller
+ * provides capacity for separator and NUL: component guard counts one byte
+ * although nonroot append uses two, so it does not reject every one-byte-short
+ * buffer. Serialized caller workspace owns lifetime; no allocation.
+ *
+ * Implementation walkthrough:
+ * 1. Validate pointers/base and seed output from root or distinct canonical
+ * base.
+ * 2. Bound input before interpreting components; earlier output may remain on
+ * refusal.
+ * 3. Consume components, clamp parent traversal at root and append using the
+ * component-capacity guard.
+ */
 int vfs_path_normalize_at(const char *base, const char *path, char *out,
 			  uint16_t out_size)
 {
@@ -17,6 +35,10 @@ int vfs_path_normalize_at(const char *base, const char *path, char *out,
 	uint16_t i = 0;
 	uint16_t n = 0;
 
+	/*
+	 * Phase 1 — Validate pointers/base and seed output from root or distinct
+	 * canonical base.
+	 */
 	if (base == (const char *)0 || path == (const char *)0 ||
 	    out == (char *)0 || out_size < 2u) {
 		return -KOS_EINVAL;
@@ -24,8 +46,10 @@ int vfs_path_normalize_at(const char *base, const char *path, char *out,
 	if (base[0] != '/') {
 		return -KOS_EINVAL;
 	}
-	/* A relative path resolves against `base`; an absolute one ignores
-	 * it, exactly like a filesystem root. */
+	/*
+	 * A relative path resolves against `base`; an absolute one ignores it,
+	 * exactly like a filesystem root.
+	 */
 	if (path[0] == '/') {
 		out[0] = '/';
 		out[1] = '\0';
@@ -41,7 +65,13 @@ int vfs_path_normalize_at(const char *base, const char *path, char *out,
 		}
 		out[olen] = '\0';
 	}
-	/* KOS_PATH_MAX counts the terminating NUL: 127 usable bytes. */
+	/*
+	 * KOS_PATH_MAX counts the terminating NUL: 127 usable bytes.
+	 */
+	/*
+	 * Phase 2 — Bound input before interpreting components; earlier output may
+	 * remain on refusal.
+	 */
 	while (n < KOS_PATH_MAX && path[n] != '\0') {
 		++n;
 	}
@@ -52,6 +82,10 @@ int vfs_path_normalize_at(const char *base, const char *path, char *out,
 		return 0; /* empty relative path is the base itself */
 	}
 
+	/*
+	 * Phase 3 — Consume components, clamp parent traversal at root and append
+	 * using the component-capacity guard.
+	 */
 	while (path[i] != '\0') {
 		uint16_t start;
 		uint16_t clen;
@@ -104,15 +138,20 @@ int vfs_path_normalize_at(const char *base, const char *path, char *out,
 	return 0;
 }
 
-/* --- ASCII helpers ------------------------------------------------------ */
-
+/**
+ * Fold ASCII lowercase byte to uppercase, preserving all other byte values; no
+ * locale or state.
+ */
 uint8_t vfs_fold(uint8_t c)
 {
 	return (uint8_t)((c >= 'a' && c <= 'z') ? (c - 32u) : c);
 }
 
-/* Case-insensitive equality of a `length`-byte span against the
- * NUL-terminated `word`, which must be exactly `length` bytes long. */
+/**
+ * Compare length-byte borrowed span p to exactly length bytes of
+ * NUL-terminated word with ASCII case folding. Return 1 equal else 0;
+ * word[length] must be readable.
+ */
 uint8_t vfs_component_eq(const char *p, uint16_t length,
 			       const char *word)
 {
@@ -127,8 +166,10 @@ uint8_t vfs_component_eq(const char *p, uint16_t length,
 	return (uint8_t)(word[length] == '\0');
 }
 
-/* Length of the first path component of a normalized path fragment that
- * does not begin with '/'. */
+/**
+ * Return length to first slash or NUL in borrowed readable path fragment; no
+ * bound is imposed here.
+ */
 uint16_t vfs_component_length(const char *p)
 {
 	uint16_t length = 0;
@@ -139,7 +180,11 @@ uint16_t vfs_component_length(const char *p)
 	return length;
 }
 
-/* The normalized path names the `root` provider (and no other)? */
+/**
+ * Return whether borrowed normalized norm equals root case-insensitively or
+ * has slash immediately after it. Inputs are canonical NUL-terminated paths;
+ * no ownership/mapping change.
+ */
 uint8_t vfs_path_under(const char *norm, const char *root)
 {
 	uint8_t length = 0;

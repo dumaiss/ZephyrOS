@@ -36,17 +36,18 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import pack_image  # noqa: E402
 import romfspack  # noqa: E402
+from replay import splice_store  # noqa: E402
 from fontpack import parse_font  # noqa: E402
 from replay import ConsoleReplay, STEP_LIMIT, v9958_screen  # noqa: E402
 from test_tui_sim import ROWS, COLS  # noqa: E402
 from z80sim import Ctc, read_symbols  # noqa: E402
 
-IMAGE = os.path.join(ROOT, "build", "konaos.bin")
-PROGRAM = os.path.join(ROOT, "build", "user", "textbench.exe")
-PROGRAM_MAP = os.path.join(ROOT, "build", "user", "textbench",
+IMAGE = os.path.join(ROOT, "build-mk2", "konaos-mk2.bin")
+PROGRAM = os.path.join(ROOT, "build-mk2", "sys", "user", "textbench.exe")
+PROGRAM_MAP = os.path.join(ROOT, "build-mk2", "sys", "user", "textbench",
                           "textbench.map")
-MODULES = os.path.join(ROOT, "build", "modules")
-KERNEL_MAP = os.path.join(ROOT, "build", "konaos.map")
+MODULES = os.path.join(ROOT, "build-mk2", "sys", "modules")
+KERNEL_MAP = os.path.join(ROOT, "build-mk2", "konaos-mk2.map")
 
 ROW_NAMES = ("txt.console", "txt.glyph1", "txt.glyph6", "txt.run1",
              "txt.run6")
@@ -71,29 +72,12 @@ EXPECTED_SIZES = {
 }
 
 
-def _splice_store(image, stream):
-    data = bytearray(image)
-    window = pack_image.ROMFS_WINDOW_SIZE
-    for page in range(pack_image.ROMFS_FIRST_PAGE,
-                      pack_image.ROMFS_FIRST_PAGE +
-                      pack_image.ROMFS_PAGE_COUNT):
-        base = page * pack_image.PAGE_SIZE
-        data[base:base + window] = bytes([pack_image.FILL]) * window
-    logical = 0
-    while logical < len(stream):
-        page = pack_image.ROMFS_FIRST_PAGE + logical // window
-        offset = logical % window
-        chunk = min(window - offset, len(stream) - logical)
-        base = page * pack_image.PAGE_SIZE + offset
-        data[base:base + chunk] = stream[logical:logical + chunk]
-        logical += chunk
-    return bytes(data)
 
 
 class _Replay(ConsoleReplay):
     def __init__(self, image):
         self.root = ROOT
-        self.subdir = "build"
+        self.subdir = "build-mk2"
         self.image_name = "textbench-replay.bin"
         self.image = image
         self.syms = read_symbols(KERNEL_MAP)
@@ -121,15 +105,15 @@ class TestDirectTextSpike(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not os.path.isfile(PROGRAM):
-            raise unittest.SkipTest(
+            raise AssertionError(
                 "build/user/textbench.exe has not been built")
         if not os.path.isfile(IMAGE):
-            raise unittest.SkipTest("build/konaos.bin has not been built")
+            raise AssertionError("build/konaos.bin has not been built")
         cls.font = parse_font(os.path.join(
             ROOT, "drivers", "v9958", "assets", "font_cp850_6x8.inc"))
         tmp = tempfile.mkdtemp(prefix="textbench-replay-")
         manifest = json.loads(
-            Path(os.path.join(ROOT, "build", "store.json")).read_text())
+            Path(os.path.join(ROOT, "build-mk2", "sys", "store.json")).read_text())
         manifest["files"] = [entry for entry in manifest["files"]
                              if entry["name"].lower() != "textbench.exe"]
         manifest["files"].append({"name": "textbench.exe", "type": "EXE",
@@ -138,13 +122,13 @@ class TestDirectTextSpike(unittest.TestCase):
         Path(out_json).write_text(json.dumps(manifest))
         stream, _report = romfspack.pack(
             out_json, os.path.join(tmp, "store.romfs"), objdir=MODULES)
-        cls.image = _splice_store(Path(IMAGE).read_bytes(), stream)
+        cls.image = splice_store(Path(IMAGE).read_bytes(), stream)
         cls.program_syms = read_symbols(PROGRAM_MAP)
         for name in ("_console_read", "_textbench_render_glyph1",
                      "_textbench_render_glyph6", "_textbench_render_run1",
                      "_textbench_render_run6"):
             if name not in cls.program_syms:
-                raise unittest.SkipTest("the textbench map has no %s" % name)
+                raise AssertionError("the textbench map has no %s" % name)
 
     def _boot(self):
         replay = _Replay(self.image)
@@ -200,7 +184,6 @@ class TestDirectTextSpike(unittest.TestCase):
                     "reg23": z.vdp.regs[23],
                 }
                 break
-            replay.skip_delay(z)
             replay.feed(z)
             z.step()
             if _step % 0x1FFF == 0:
@@ -213,7 +196,6 @@ class TestDirectTextSpike(unittest.TestCase):
         z.hid.hid_queue.extend(b"x")
         line = None
         for _step in range(STEP_LIMIT):
-            replay.skip_delay(z)
             replay.feed(z)
             z.step()
             if _step % 0x1FFF == 0:

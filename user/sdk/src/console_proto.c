@@ -1,36 +1,6 @@
-/* KonaOS libkos: console client over the console driver.
- *
- * The console is a bank-6 driver (abi/kos/protocol.h, class
- * KOS_CLASS_CONSOLE) and the three SYS_CONSOLE_* syscalls are gone, so the
- * SDK's console functions are ordinary driver clients:
- *
- *   console_write()/console_read()
- *                           one descriptor-bearing WRITE/READ call, with
- *                           the caller's buffer named by the request's
- *                           descriptor (the nucleus captures it from the
- *                           syscall gate's latch, architecture 4.9);
- *   console_poll()          the descriptor-less POLL operation;
- *   putchar()               one byte into the output buffer;
- *   console_flush()         write the output buffer out now.
- *
- * Output is line-buffered: one 128-byte buffer per program.  putchar,
- * console_puts and printf append to it; a console_write longer than the
- * free space flushes it first and then writes directly.  The buffer is
- * written out on '\n', when it fills, before every console read, before
- * `run` and at exit (the exit path calls the flush; console_flush is the
- * explicit call).  An error in the flushed write is returned by the call
- * that flushed, except putchar, which keeps returning its byte.  A
- * program that faults loses whatever is still buffered.
- *
- * The console is the `/dev/console` object and the two standard handles
- * every process starts with (architecture 4.10): KOS_HANDLE_STDOUT for
- * output, KOS_HANDLE_STDIN for input, bound fresh at process start - a
- * child started by SYS_EXEC gets its own.  There is no lookup and no
- * cache; a program whose build published no console gets -KOS_EINVAL
- * from the call, because the standard handles are then absent.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * console_proto.c: native SDK implementation/contracts. Public declarations
+ * own caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -44,16 +14,31 @@
  * well inside the 4,096 bytes the protocol allows. */
 #define KOS_CONSOLE_BUF_SIZE 128u
 
+/**
+ * Per-program singleton128-byte output batch and valid length. console_append
+ * writes; console_flush clears length before send even on failure. Serialized
+ * callers only; no sticky output-error state.
+ */
 static char console_buf[KOS_CONSOLE_BUF_SIZE];
+/**
+ * Per-program singleton128-byte output batch and valid length. console_append
+ * writes; console_flush clears length before send even on failure. Serialized
+ * callers only; no sticky output-error state.
+ */
 static unsigned int console_len;
 
 /* The stream layer's exit hook: `fopen` sets it, so a program that never
  * opens a stream links none of the stream code while exit still flushes
  * whatever a program did open. */
+/** Optional program-lifetime stream exit hook, NULL until fopen installs kos_stdio_flush_all. Exit calls it after console flush and ignores failures; it is shared mutable SDK state. */
 void (*kos_stream_flush)(void);
 
-/* One descriptor-bearing write: the path every flush and every write
- * longer than the buffer takes. */
+/**
+ * Send one IN descriptor through the standard stdout handle, setting WRITE
+ * length/offset. Caller owns readable bytes until synchronous reply; return
+ * signed call result. Uses shared IPC marshaling; no retry of a short provider
+ * write.
+ */
 static int console_send(const char *buf, unsigned int len)
 {
 	struct kos_ipc_request req;
@@ -70,6 +55,11 @@ static int console_send(const char *buf, unsigned int len)
 	return call((unsigned char)handle, &req);
 }
 
+/**
+ *  Clear console_len BEFORE sending buffered bytes, so failures and short
+ * writes discard that batch.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_flush(void)
 {
 	int result = 0;
@@ -87,9 +77,11 @@ int console_flush(void)
 	return result;
 }
 
-
-/* Append one byte, flushing the buffer when the byte fills it and at a
- * line's end.  Returns 0 or the error of a flush this byte caused. */
+/**
+ * Append one byte to the program buffer, flushing when full or newline; return
+ * the triggered flush error or0. Caller maintains console_len below128; flush
+ * consumes the batch even on failure.
+ */
 static int console_append(char c)
 {
 	int result = 0;
@@ -102,6 +94,11 @@ static int console_append(char c)
 	return result;
 }
 
+/**
+ *  Return0 for length0 before pointer validation; NULL with nonzero length is
+ * EINVAL.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_write(const char *buf, unsigned int len)
 {
 	unsigned int i;
@@ -130,6 +127,10 @@ int console_write(const char *buf, unsigned int len)
 	return result == 0 ? (int)len : result;
 }
 
+/**
+ *  Return0 for length0; reject NULL nonempty buffer with EINVAL.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_read(char *buf, unsigned int len)
 {
 	struct kos_ipc_request req;
@@ -153,6 +154,11 @@ int console_read(char *buf, unsigned int len)
 	return call((unsigned char)handle, &req);
 }
 
+/**
+ *  Ignore pending-output flush errors and issue descriptor-free POLL through
+ * stdin; return provider readiness or negative call result.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int console_poll(void)
 {
 	struct kos_ipc_request req;
@@ -170,20 +176,22 @@ int console_poll(void)
 	return call((unsigned char)handle, &req);
 }
 
-/* One console byte without a descriptor, through the output buffer:
- * `putchar` returns the byte, as ISO requires.  A failed flush this byte
- * caused is not reported here - the bytes are already gone - so a
- * caller that must see the error flushes explicitly
- * (kos/console.h). */
+/**
+ *  Append the low byte to shared console output and ignore any flush error;
+ * return that byte as0..255.
+ * @see user/sdk/include/kos/console.h for caller contract.
+ */
 int putchar(int ch)
 {
 	(void)console_append((char)(unsigned char)ch);
 	return (int)(unsigned char)ch;
 }
 
-/* Exit-path flush: the console buffer and, when the stream layer is
- * linked, every open stream.  `exit` and the startup code's return call
- * it before the SYS_EXIT that ends the process. */
+/**
+ * Attempt console flush, then invoke the stream hook when installed; ignore
+ * all results. The hook is installed by fopen; exit flushing does not prove
+ * delivery.
+ */
 void kos_exit_flush(void)
 {
 	(void)console_flush();

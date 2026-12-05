@@ -1,17 +1,20 @@
-# ZTR v1 file format
+# ZTR v1 format and admission
 
-ZTR is the native, little-endian song format used by Zephyr-80 SNTracker. It
-stores tracker rows and instrument macros, not a pre-rendered stream of
-SN76489 writes. All offsets are absolute from byte zero of the file. Version 1
-files are limited to 65,535 bytes so every offset can be handled directly by a
-Z80.
+## Song representation
 
-Multi-byte integers are unsigned unless explicitly described as signed.
-Reserved bytes and bits must be zero. A player checks the signature, the
-capacities it can hold, and the content CRC at `16h`; the full structural
-validation lives in ztrcheck (UserSoftware/ZTRCheck).
+ZTR stores tracker rows and instrument macros for sixteen fixed SN76489 logical voices, rather than prerendered register writes. This is the file-format reference. [Audio architecture](snd-sdk.md) owns player resources and publication; public playback API contracts live in [snd.h](../user/sdk/include/kos/snd.h).
 
-## Header
+## Producers and players
+
+Host CSM/Furnace converters emit bytes and round-trip them through the host decoder. Native libsnd loads resident sections and streams raw pattern data; ZTRCheck performs a fuller structural pass. Format representation, host producer admission and player capacity are separate constraints.
+
+## Encoding and consumption
+
+[fur2ztr](../UserSoftware/SNTracker/tools/fur2ztr.py) owns host encoding/decoding; [csmc](../UserSoftware/SNTracker/tools/csmc.py) supplies score compilation. [ZTRCheck](../UserSoftware/ZTRCheck/ztrcheck_core.c) checks target geometry/events/CRC. [The libsnd loader](../user/sdk/snd/src/snd_ztr.c) and [resident decoder](../user/sdk/snd/src/snd_ztr_dec.asm) own playback.
+
+## Binary records
+
+### Header
 
 The header is exactly 64 bytes.
 
@@ -57,46 +60,7 @@ header, strings, orders, instrument directory, macro data,
 pattern directory, pattern data, note divisor table
 ```
 
-## Content CRC
-
-Offset `16h` holds a CRC-16 (CCITT-FALSE: polynomial `1021h`, initial value
-`FFFFh`) over everything the player reads at open:
-
-- `[0, 16h)` and `[18h, 40h)`: the header around the CRC field itself;
-- `[40h, pattern-data offset)`: strings, orders, instrument directory,
-  macro data and pattern directory;
-- `[note-table offset, +192)`: the note divisor table.
-
-The pattern-data streams are not covered; the player streams and decodes
-them during playback. Producers stamp the field after assembly: zero it,
-compute, store. The player feeds the bytes it already reads while loading
-and refuses the song when a nonzero stored value mismatches. `0000h` means
-unprotected and always passes; a file whose computed CRC is `0000h` is
-stored as-is, so that file is indistinguishable from an unprotected one.
-
-## Strings
-
-Strings are NUL-terminated UTF-8. Offset zero within the pool is a single NUL,
-so an absent string may point to the first pool byte. Instrument directory
-entries contain absolute offsets into the same pool.
-
-## Orders and fixed channel mapping
-
-Each order is exactly 16 bytes, one pattern number per logical channel. `FFh`
-means the channel is unused in that order. The logical-to-physical mapping is
-fixed:
-
-| Channels | Physical voices |
-| --- | --- |
-| `00h`-`03h` | SN0 Tone 0, Tone 1, Tone 2, Noise |
-| `04h`-`07h` | SN1 Tone 0, Tone 1, Tone 2, Noise |
-| `08h`-`0Bh` | SN2 Tone 0, Tone 1, Tone 2, Noise |
-| `0Ch`-`0Fh` | SN3 Tone 0, Tone 1, Tone 2, Noise |
-
-No dynamic voice allocation is implied by the format. A one-chip Furnace song
-uses channels `00h`-`03h`; the remaining order bytes are `FFh`.
-
-## Instruments
+### Instrument and macro records
 
 The instrument directory has one 16-byte entry per instrument:
 
@@ -151,7 +115,33 @@ Tone 2 as the noise clock, retaining the hardware coupling. A nonzero
 phase-reset macro value causes the noise control byte to be rewritten; the
 SN76489 has no equivalent tone phase-reset command.
 
-## Sparse channel-patterns
+## Song sections
+
+All offsets are absolute from file byte zero and multibyte fields are little-endian. Reserved fields/bits are zero. The logical file length fits a 16-bit field (at most 65535 bytes); individual consumers can accept a larger backing reader with the logical end recorded in the header.
+
+### Strings
+
+Strings are NUL-terminated UTF-8. Offset zero within the pool is a single NUL,
+so an absent string may point to the first pool byte. Instrument directory
+entries contain absolute offsets into the same pool.
+
+### Orders and fixed channel mapping
+
+Each order is exactly 16 bytes, one pattern number per logical channel. `FFh`
+means the channel is unused in that order. The logical-to-physical mapping is
+fixed:
+
+| Channels | Physical voices |
+| --- | --- |
+| `00h`-`03h` | SN0 Tone 0, Tone 1, Tone 2, Noise |
+| `04h`-`07h` | SN1 Tone 0, Tone 1, Tone 2, Noise |
+| `08h`-`0Bh` | SN2 Tone 0, Tone 1, Tone 2, Noise |
+| `0Ch`-`0Fh` | SN3 Tone 0, Tone 1, Tone 2, Noise |
+
+No dynamic voice allocation is implied by the format. A one-chip Furnace song
+uses channels `00h`-`03h`; the remaining order bytes are `FFh`.
+
+### Sparse channel-patterns
 
 Pattern identity is the pair `(logical channel, pattern number)`. Each
 eight-byte directory entry is:
@@ -195,7 +185,7 @@ Normal note, OFF, and release are mutually exclusive. A legato event is a note
 event and therefore cannot also be OFF or release. An empty pattern needs only
 its directory entry; empty rows consume no bytes.
 
-### Persistent notation modifiers
+#### Persistent notation modifiers
 
 When mask bit `01h` is present, the payload begins with one flags byte. Any
 additional values follow in the order shown here:
@@ -232,7 +222,26 @@ The importer reports any other Furnace effect with order, row, and channel. It
 does not put an undefined command in the ZTR stream; `--strict` turns such a
 warning into conversion failure.
 
-## Note divisor table
+## Checksums and pitch data
+
+### Content CRC
+
+Offset `16h` holds a CRC-16 (CCITT-FALSE: polynomial `1021h`, initial value
+`FFFFh`) over everything the player reads at open:
+
+- `[0, 16h)` and `[18h, 40h)`: the header around the CRC field itself;
+- `[40h, pattern-data offset)`: strings, orders, instrument directory,
+  macro data and pattern directory;
+- `[note-table offset, +192)`: the note divisor table.
+
+The pattern-data streams are not covered; the player streams and decodes
+them during playback. Producers stamp the field after assembly: zero it,
+compute, store. The player feeds the bytes it already reads while loading
+and refuses the song when a nonzero stored value mismatches. `0000h` means
+unprotected and always passes; a file whose computed CRC is `0000h` is
+stored as-is, so that file is indistinguishable from an unprotected one.
+
+### Note divisor table
 
 The file ends with 96 little-endian 16-bit SN76489 tone divisors indexed by the
 source notes C-0 through B-7. The converter applies the signed target playback
@@ -244,8 +253,25 @@ period = 3579545 / (32 * note_frequency)
 ```
 
 This table preserves non-A440 songs without floating-point work on the Z80.
-The supplied TI-99/4A Furnace export uses a divided PSG clock whose register
-periods play two octaves higher on Afternoon Blend's direct 3.579545 MHz
-SN76489AN. Its ZTR therefore records a target transpose of +24 semitones. Note
-events keep their original Furnace names; the generated divisors carry the
-hardware adaptation.
+
+## Encoding invariants
+
+The record-size bytes, contiguous section order, stream extents, event masks and macro indices must agree. Player raw pattern streams are not covered by content CRC. CRC zero means unprotected, including a legitimately computed zero result. A full-size valid file still has to fit fixed player orders/patterns/macros and each whole-order buffer.
+
+The host compiler property range is not a player-rate guarantee: host decode admits at most 1000 Hz and native ZTRCheck admits 1–180 Hz. The manual `snd_set_rate` API enforces 1–180, but libsnd song open copies the 16-bit header rate without that range check. Target byte row/order counters and low-byte comparisons require supported geometry. ADSR/LFO mode tags are reserved container forms; host conversion emits ordinary sequences rather than claiming native generator execution.
+
+## Decoder refusals
+
+Host and native validation report different categories/offsets according to their contracts. Open validates layout/capacity/optional resident CRC, not every later stream event. Runtime service can latch read errors while returning zero, and partial buffers/state/output remain. Run full structural validation for untrusted files; a successful CRC or open alone does not prove playback safety.
+
+## Player capacities
+
+The native directory drops on-disk event-count bytes into a six-byte entry; two 1024-byte buffers hold raw order streams after 64 bytes of channel cursor bounds. Supported resident capacities are in [snd_private.h](../user/sdk/snd/src/snd_private.h). These are implementation limits beyond wire widths; no timing guarantee follows from a sparse encoding.
+
+## Implementation locator
+
+[Host encoding/decoding](../UserSoftware/SNTracker/tools/fur2ztr.py) · [Native admission/refill](../user/sdk/snd/src/snd_ztr.c) · [Event/effect/macros](../user/sdk/snd/src/snd_ztr_dec.asm) · [Full structural checker](../UserSoftware/ZTRCheck/ztrcheck_core.c) · [Public playback API](../user/sdk/include/kos/snd.h)
+
+## Further reading
+
+[Audio](snd-sdk.md) · [CSM language](csm-language.md) · [Viewer](sntrack-ui.md) · [Readers](filesystem.md)

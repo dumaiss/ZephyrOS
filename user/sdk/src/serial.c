@@ -1,14 +1,6 @@
-/* KonaOS libkos: the serial port held for direct I/O.
- *
- * `/dev/serial/0` (abi/kos/protocol.h, class KOS_CLASS_SERIAL).
- * serial_hold binds it exclusively and asks KSIO_OP_INFO once for the
- * data and control ports, which serial_io.asm then reads and writes
- * directly; serial_release unbinds, and the driver restores the channel.
- * A port of 0 marks "not held": the board's memory latch is port 0, so
- * the byte routines refuse it.
- *
- * Return convention matches kos/console.h: a non-negative result, or the
- * negated native error code.
+/**
+ * serial.c: native SDK implementation/contracts. Public declarations own
+ * caller-facing behavior; definitions document local state and ordering.
  */
 
 #include "kos.h"
@@ -16,10 +8,36 @@
 #include "kos/serial.h"
 #include "kos/protocol.h"
 
+/**
+ * Per-program direct-serial hold cache,0disabled. serial_hold publishes after
+ * INFO; release clears before unbind result. Assembly borrows ports only under
+ * exclusive live ownership; register selection requires serialization.
+ */
 uint8_t serial_data_port;
+/**
+ * Per-program direct-serial hold cache,0disabled. serial_hold publishes after
+ * INFO; release clears before unbind result. Assembly borrows ports only under
+ * exclusive live ownership; register selection requires serialization.
+ */
 uint8_t serial_ctrl_port;
+/**
+ * Per-program direct-serial hold cache,0disabled. serial_hold publishes after
+ * INFO; release clears before unbind result. Assembly borrows ports only under
+ * exclusive live ownership; register selection requires serialization.
+ */
 static int serial_handle;
 
+/**
+ *  Reject existing local hold, bind exclusive serial endpoint, validate type
+ * and DIRECT_IO INFO capability.
+ * @see user/sdk/include/kos/serial.h for caller contract.
+ *
+ * Implementation walkthrough:
+ * 1. Refuse local duplicate hold before binding.
+ * 2. Take exclusive handle and query INFO only for SERIAL type.
+ * 3. Publish ports/handle only after DIRECT_IO capability; refused paths
+ * attempt unbind.
+ */
 int serial_hold(void)
 {
 	struct kos_ipc_request req;
@@ -27,9 +45,12 @@ int serial_hold(void)
 	int handle;
 	int result;
 
+	/* Phase 1 — Refuse local duplicate hold before binding. */
 	if (serial_handle != 0) {
 		return -KOS_EBUSY;
 	}
+	/* Phase 2 — Take exclusive handle and query INFO only for SERIAL
+	 * type. */
 	handle = bind("/dev/serial/0", KOS_BIND_EXCLUSIVE, &type);
 	if (handle < 0) {
 		return handle;
@@ -49,6 +70,9 @@ int serial_hold(void)
 			result = -KOS_ENOTSUP;
 			if ((req.frame.payload[KSIO_INFO_FLAGS] &
 			     KSIO_CAP_DIRECT_IO) != 0u) {
+				/* Phase 3 — Publish ports/handle only after
+				 * DIRECT_IO capability; refused paths attempt
+				 * unbind. */
 				serial_data_port =
 				    req.frame.payload[KSIO_INFO_DATA];
 				serial_ctrl_port =
@@ -62,6 +86,11 @@ int serial_hold(void)
 	return result;
 }
 
+/**
+ *  Require local held handle; clear handle and port caches BEFORE unbind,
+ * returning its result.
+ * @see user/sdk/include/kos/serial.h for caller contract.
+ */
 int serial_release(void)
 {
 	int handle = serial_handle;

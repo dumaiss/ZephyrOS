@@ -13,6 +13,12 @@
 #include "kos.h"
 #include "kos/fs.h"
 
+/**
+ * Borrow a named resource, create/truncate a destination file, copy
+ * record-sized chunks and close both paths. Source/read or nonexact output
+ * errors retain a partial destination; close failure becomes EIO only if no
+ * earlier error. Resource-close status is ignored.
+ */
 int kres_extract(kres_container *c, const char *name, const char *path)
 {
 	kres_resource r;
@@ -56,6 +62,12 @@ int kres_extract(kres_container *c, const char *name, const char *path)
 
 #include <stdio.h>
 
+/**
+ * Borrow a named resource, create/truncate a destination file, copy
+ * record-sized chunks and close both paths. Source/read or nonexact output
+ * errors retain a partial destination; close failure becomes EIO only if no
+ * earlier error. Resource-close status is ignored.
+ */
 int kres_extract(kres_container *c, const char *name, const char *path)
 {
 	kres_resource r;

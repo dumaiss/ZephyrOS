@@ -1,0 +1,16 @@
+[
+  {
+    "source": "README.md",
+    "archive": "docs/archive/developer-guides-owner-review/README.md",
+    "sha256": "b54bc8c74e60910abe2c60b3b482c08930ff72954255328ab3ad76e7b865105a",
+    "provenance": "fresh206 inherited baseline after accepted205; temporary owner-review original",
+    "replacement": "README.md"
+  },
+  {
+    "source": "docs/sdk.md",
+    "archive": "docs/archive/developer-guides-owner-review/docs__sdk.md",
+    "sha256": "de28377cff9f463430ab3f99f7615f269b753eb7df0f08796a3bc17b6b270ddb",
+    "provenance": "fresh206 inherited baseline after accepted205; temporary owner-review original",
+    "replacement": "docs/sdk.md"
+  }
+]
